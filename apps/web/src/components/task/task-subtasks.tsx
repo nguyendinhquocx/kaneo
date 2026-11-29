@@ -38,6 +38,7 @@ import useGetTaskRelations from "@/hooks/queries/task-relation/use-get-task-rela
 import useActiveWorkspace from "@/hooks/queries/workspace/use-active-workspace";
 import { useGetActiveWorkspaceUsers } from "@/hooks/queries/workspace-users/use-get-active-workspace-users";
 import { useWorkspacePermission } from "@/hooks/use-workspace-permission";
+import { normalizeErrorDetail } from "@/lib/normalize-error-detail";
 import { toast } from "@/lib/toast";
 import { normalizeWorkMarkerCounts } from "@/lib/work-markers";
 import queryClient from "@/query-client";
@@ -412,28 +413,12 @@ export default function TaskSubtasks({
         }
       }
       // Normalize the server body before surfacing: HTTPException responses
-      // are plain text, but the 500 fallback is JSON ("message": ...). Prefer
-      // a parsed message, cap the length, keep the localized label as title
-      // with the raw reason as the description line.
-      const reason =
-        error instanceof Error && error.message ? error.message : undefined;
-      let detail: string | undefined;
-      if (reason) {
-        detail = reason;
-        if (detail.startsWith("{")) {
-          try {
-            const parsed = JSON.parse(detail) as {
-              message?: unknown;
-              error?: unknown;
-            };
-            if (typeof parsed.message === "string") detail = parsed.message;
-            else if (typeof parsed.error === "string") detail = parsed.error;
-          } catch {
-            // Plain text or non-JSON body — keep as-is.
-          }
-        }
-        if (detail.length > 300) detail = `${detail.slice(0, 300)}…`;
-      }
+      // are plain text, but the 500 fallback is JSON ("message": ...). Keep
+      // the localized label as the toast title with the normalized reason as
+      // the description line.
+      const detail = normalizeErrorDetail(
+        error instanceof Error ? error.message : undefined,
+      );
       toast.error(
         t("tasks:subtasks.createError"),
         detail ? { description: detail } : undefined,
