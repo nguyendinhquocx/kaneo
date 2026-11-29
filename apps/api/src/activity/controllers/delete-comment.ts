@@ -5,12 +5,12 @@ import { activityTable, taskTable } from "../../database/schema";
 import { publishEvent } from "../../events";
 import { deleteOrphanedAssets } from "../../storage/cleanup-assets";
 import { markQueuedCommentDeliveriesStaleWith } from "../../agent-session/delivery-service";
+import { lockBindingProjectScope } from "../../task/lock-binding-project-scope";
 
 async function deleteComment(userId: string, id: string) {
   const [existing] = await db
     .select({
       id: activityTable.id,
-      content: activityTable.content,
       taskId: activityTable.taskId,
     })
     .from(activityTable)
@@ -29,9 +29,30 @@ async function deleteComment(userId: string, id: string) {
     });
   }
 
+  const [taskSnapshot] = await db
+    .select({ projectId: taskTable.projectId })
+    .from(taskTable)
+    .where(eq(taskTable.id, existing.taskId))
+    .limit(1);
+  if (!taskSnapshot)
+    throw new HTTPException(404, { message: "Task not found" });
+
   // A deleted comment must invalidate queued Send-to-Pi receipts in the
   // same transaction, or a claim could still pin the just-deleted content.
   const deletedComment = await db.transaction(async (tx) => {
+    // Match claim/update ordering: project scope -> task -> activity -> delivery.
+    await lockBindingProjectScope(tx, [taskSnapshot.projectId]);
+    const [lockedTask] = await tx
+      .select({ projectId: taskTable.projectId })
+      .from(taskTable)
+      .where(eq(taskTable.id, existing.taskId))
+      .for("update")
+      .limit(1);
+    if (!lockedTask || lockedTask.projectId !== taskSnapshot.projectId) {
+      throw new HTTPException(409, {
+        message: "Task changed; refresh and retry",
+      });
+    }
     const [row] = await tx
       .delete(activityTable)
       .where(
@@ -70,8 +91,8 @@ async function deleteComment(userId: string, id: string) {
     });
   }
 
-  deleteOrphanedAssets(existing.content, null, {
-    taskId: existing.taskId,
+  deleteOrphanedAssets(deletedComment.content, null, {
+    taskId: deletedComment.taskId,
   }).catch(() => {});
 
   return deletedComment;

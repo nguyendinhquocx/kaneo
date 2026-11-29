@@ -20,6 +20,7 @@ import updateComment from "./controllers/update-comment";
 const activity = new Hono<{
   Variables: {
     userId: string;
+    apiKey?: { id: string };
   };
 }>()
   .get(
@@ -80,6 +81,7 @@ const activity = new Hono<{
         userId,
         message,
         eventData,
+        { userId: c.get("userId"), apiKeyId: c.get("apiKey")?.id },
       );
       return c.json(activity);
     },

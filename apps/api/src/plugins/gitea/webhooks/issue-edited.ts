@@ -1,6 +1,8 @@
 import { eq, sql } from "drizzle-orm";
 import db from "../../../database";
 import { taskTable } from "../../../database/schema";
+import { assertContentAssetReferencesAvailable } from "../../../storage/cleanup-assets";
+import { lockBindingProjectScope } from "../../../task/lock-binding-project-scope";
 import {
   findExternalLink,
   updateExternalLink,
@@ -144,17 +146,37 @@ export async function handleGiteaIssueEdited(
     }
 
     if (Object.keys(updateData).length > 0) {
-      await db
-        .update(taskTable)
-        .set({
-          ...updateData,
-          // Webhook sync writes are ordinary content edits: advance the
-          // content CAS token so stale clients conflict instead of silently
-          // overwriting the synced fields. Atomic increment: concurrent
-          // webhook events must not lose a revision bump.
-          contentRevision: sql`${taskTable.contentRevision} + 1`,
-        })
-        .where(eq(taskTable.id, task.id));
+      await db.transaction(async (tx) => {
+        await lockBindingProjectScope(tx, [task.projectId]);
+        const [lockedTask] = await tx
+          .select({ projectId: taskTable.projectId })
+          .from(taskTable)
+          .where(eq(taskTable.id, task.id))
+          .for("update")
+          .limit(1);
+        if (!lockedTask || lockedTask.projectId !== task.projectId) {
+          throw new Error("Task changed during Gitea issue sync");
+        }
+        const description = updateData.description;
+        if (typeof description === "string") {
+          await assertContentAssetReferencesAvailable(
+            description,
+            { taskId: task.id },
+            tx,
+          );
+        }
+        await tx
+          .update(taskTable)
+          .set({
+            ...updateData,
+            // Webhook sync writes are ordinary content edits: advance the
+            // content CAS token so stale clients conflict instead of silently
+            // overwriting the synced fields. Atomic increment: concurrent
+            // webhook events must not lose a revision bump.
+            contentRevision: sql`${taskTable.contentRevision} + 1`,
+          })
+          .where(eq(taskTable.id, task.id));
+      });
 
       await updateExternalLink(externalLink.id, {
         title: issue.title,

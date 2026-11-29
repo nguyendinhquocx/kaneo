@@ -9,11 +9,11 @@ import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
 import { resolveTaskSubtreeScope } from "../share/task-share-access";
 import { extractAssetIds } from "../storage/cleanup-assets";
+import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
 import { assertUserWorkspacePermission } from "../utils/require-workspace-permission";
 import { getOwnedAgentPrincipal } from "./binding-service";
 
-const staleBinding = () =>
-  new HTTPException(409, { message: "stale_binding" });
+const staleBinding = () => new HTTPException(409, { message: "stale_binding" });
 const formalRunActive = () =>
   new HTTPException(409, { message: "formal-run-active" });
 
@@ -61,6 +61,11 @@ async function lockCurrentBinding(tx: DeliveryTransaction, input: ScopedInput) {
     .limit(1);
   if (!candidate) throw staleBinding();
 
+  // Join the common project-scope mutex before taking any task row. Otherwise
+  // delivery claims can lock the root first while a card operation locks the
+  // subtree, recreating a root-vs-descendant lock cycle.
+  await lockBindingProjectScope(tx, [candidate.projectId]);
+
   // Match formal-run/rebind lock order: card tree first, binding row second.
   const [task] = await tx
     .select({ projectId: schema.taskTable.projectId })
@@ -72,7 +77,11 @@ async function lockCurrentBinding(tx: DeliveryTransaction, input: ScopedInput) {
 
   let scope: DeliveryScope;
   try {
-    scope = await resolveTaskSubtreeScope(candidate.taskId, candidate.projectId, tx);
+    scope = await resolveTaskSubtreeScope(
+      candidate.taskId,
+      candidate.projectId,
+      tx,
+    );
     const lockedTaskIds = new Set<string>();
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const taskIds = scope.tasks
@@ -93,13 +102,18 @@ async function lockCurrentBinding(tx: DeliveryTransaction, input: ScopedInput) {
         candidate.projectId,
         tx,
       );
-      const unlocked = refreshed.tasks.some((item) => !lockedTaskIds.has(item.id));
+      const unlocked = refreshed.tasks.some(
+        (item) => !lockedTaskIds.has(item.id),
+      );
       scope = refreshed;
       if (!unlocked) break;
       if (attempt === 3) throw staleBinding();
     }
   } catch (error) {
-    if (error instanceof HTTPException && [403, 404, 409].includes(error.status)) {
+    if (
+      error instanceof HTTPException &&
+      [403, 404, 409].includes(error.status)
+    ) {
       throw staleBinding();
     }
     throw error;
@@ -129,9 +143,12 @@ async function lockCurrentBinding(tx: DeliveryTransaction, input: ScopedInput) {
     .where(eq(schema.projectTable.id, binding.projectId))
     .limit(1);
   if (!project) throw staleBinding();
-  await assertUserWorkspacePermission(input.userId, project.workspaceId, {
-    task: ["update"],
-  });
+  await assertUserWorkspacePermission(
+    input.userId,
+    project.workspaceId,
+    { task: ["update"] },
+    tx,
+  );
 
   const [liveRun] = await tx
     .select({ id: schema.taskRunTable.id })
@@ -148,7 +165,13 @@ async function lockCurrentBinding(tx: DeliveryTransaction, input: ScopedInput) {
 }
 
 function isTerminal(state: string) {
-  return ["enqueued", "stale", "expired", "failed_before_send", "unknown"].includes(state);
+  return [
+    "enqueued",
+    "stale",
+    "expired",
+    "failed_before_send",
+    "unknown",
+  ].includes(state);
 }
 
 async function transitionExpiredRows(
@@ -185,6 +208,7 @@ async function markQueuedCommentStale(
   delivery: Delivery,
   now: Date,
   scope: DeliveryScope | null,
+  lockedComment?: typeof schema.activityTable.$inferSelect | null,
 ) {
   if (!delivery.commentId) {
     const [row] = await tx
@@ -199,20 +223,16 @@ async function markQueuedCommentStale(
       .returning();
     return row ?? delivery;
   }
-  const [comment] = await tx
-    .select({
-      id: schema.activityTable.id,
-      taskId: schema.activityTable.taskId,
-      content: schema.activityTable.content,
-      updatedAt: schema.activityTable.updatedAt,
-      type: schema.activityTable.type,
-      userId: schema.activityTable.userId,
-      externalSource: schema.activityTable.externalSource,
-    })
-    .from(schema.activityTable)
-    .where(eq(schema.activityTable.id, delivery.commentId))
-    .for("update")
-    .limit(1);
+  let comment = lockedComment;
+  if (comment === undefined) {
+    const [row] = await tx
+      .select()
+      .from(schema.activityTable)
+      .where(eq(schema.activityTable.id, delivery.commentId))
+      .for("update")
+      .limit(1);
+    comment = row ?? null;
+  }
   const content = comment?.content ?? "";
   const taskStillInScope = Boolean(
     scope?.tasks.some((task) => task.id === delivery.taskId),
@@ -240,10 +260,12 @@ async function markQueuedCommentStale(
   return row ?? delivery;
 }
 
-export async function queueCommentDelivery(input: ScopedInput & {
-  commentId: string;
-  clientActionKey: string;
-}) {
+export async function queueCommentDelivery(
+  input: ScopedInput & {
+    commentId: string;
+    clientActionKey: string;
+  },
+) {
   const key = input.clientActionKey.trim();
   if (!key || key.length > 128) {
     throw new HTTPException(400, {
@@ -336,7 +358,9 @@ export async function queueCommentDelivery(input: ScopedInput & {
       )
       .limit(1);
     if (!winner || winner.commentId !== input.commentId) {
-      throw new HTTPException(409, { message: "delivery idempotency conflict" });
+      throw new HTTPException(409, {
+        message: "delivery idempotency conflict",
+      });
     }
     return { duplicate: true, receipt: receipt(winner) };
   });
@@ -353,13 +377,18 @@ async function claimOneDelivery(input: ScopedInput) {
       .where(
         and(
           eq(schema.agentSessionDeliveryTable.bindingId, binding.id),
-          eq(schema.agentSessionDeliveryTable.bindingGeneration, binding.bindingGeneration),
+          eq(
+            schema.agentSessionDeliveryTable.bindingGeneration,
+            binding.bindingGeneration,
+          ),
           eq(schema.agentSessionDeliveryTable.state, "queued"),
           gt(schema.agentSessionDeliveryTable.expiresAt, now),
         ),
       )
-      .orderBy(asc(schema.agentSessionDeliveryTable.createdAt), asc(schema.agentSessionDeliveryTable.id))
-      .for("update")
+      .orderBy(
+        asc(schema.agentSessionDeliveryTable.createdAt),
+        asc(schema.agentSessionDeliveryTable.id),
+      )
       .limit(1);
     if (!delivery) return { kind: "empty" as const };
 
@@ -383,7 +412,10 @@ async function claimOneDelivery(input: ScopedInput) {
           .where(
             and(
               inArray(schema.assetTable.id, mentionedIds),
-              inArray(schema.assetTable.taskId, scope.tasks.map((task) => task.id)),
+              inArray(
+                schema.assetTable.taskId,
+                scope.tasks.map((task) => task.id),
+              ),
               eq(schema.assetTable.surface, "comment"),
             ),
           )
@@ -401,7 +433,10 @@ async function claimOneDelivery(input: ScopedInput) {
         and(
           eq(schema.agentSessionDeliveryTable.id, delivery.id),
           eq(schema.agentSessionDeliveryTable.state, "queued"),
-          eq(schema.agentSessionDeliveryTable.bindingGeneration, binding.bindingGeneration),
+          eq(
+            schema.agentSessionDeliveryTable.bindingGeneration,
+            binding.bindingGeneration,
+          ),
         ),
       )
       .returning();
@@ -425,10 +460,12 @@ async function claimOneDelivery(input: ScopedInput) {
   });
 }
 
-export async function claimNextCommentDelivery(input: ScopedInput & {
-  waitMs?: number;
-  signal?: AbortSignal;
-}) {
+export async function claimNextCommentDelivery(
+  input: ScopedInput & {
+    waitMs?: number;
+    signal?: AbortSignal;
+  },
+) {
   const waitMs = Math.min(
     Math.max(Math.floor(input.waitMs ?? DEFAULT_POLL_WAIT_MS), 0),
     MAX_POLL_WAIT_MS,
@@ -436,18 +473,25 @@ export async function claimNextCommentDelivery(input: ScopedInput & {
   const deadline = Date.now() + waitMs;
   do {
     if (input.signal?.aborted) return { delivery: null };
-    const result = await claimOneDelivery({ ...input, requirePrincipalOwner: true });
+    const result = await claimOneDelivery({
+      ...input,
+      requirePrincipalOwner: true,
+    });
     if (result.kind === "claimed") return { delivery: result.delivery };
     if (waitMs === 0 || Date.now() >= deadline) return { delivery: null };
-    await new Promise((resolve) => setTimeout(resolve, Math.min(POLL_INTERVAL_MS, deadline - Date.now())));
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.min(POLL_INTERVAL_MS, deadline - Date.now())),
+    );
   } while (Date.now() <= deadline);
   return { delivery: null };
 }
 
-export async function acknowledgeCommentDelivery(input: ScopedInput & {
-  deliveryId: string;
-  outcome: "enqueued" | "failed_before_send";
-}) {
+export async function acknowledgeCommentDelivery(
+  input: ScopedInput & {
+    deliveryId: string;
+    outcome: "enqueued" | "failed_before_send";
+  },
+) {
   return db.transaction(async (tx) => {
     const { binding } = await lockCurrentBinding(tx, {
       ...input,
@@ -479,7 +523,9 @@ export async function acknowledgeCommentDelivery(input: ScopedInput & {
           .set({ state: "unknown", updatedAt: now })
           .where(eq(schema.agentSessionDeliveryTable.id, delivery.id))
           .returning();
-        return { receipt: receipt(unknown ?? { ...delivery, state: "unknown" }) };
+        return {
+          receipt: receipt(unknown ?? { ...delivery, state: "unknown" }),
+        };
       }
       throw new HTTPException(409, { message: "delivery is not claimed" });
     }
@@ -494,7 +540,10 @@ export async function acknowledgeCommentDelivery(input: ScopedInput & {
         and(
           eq(schema.agentSessionDeliveryTable.id, delivery.id),
           eq(schema.agentSessionDeliveryTable.state, "claimed"),
-          eq(schema.agentSessionDeliveryTable.bindingGeneration, binding.bindingGeneration),
+          eq(
+            schema.agentSessionDeliveryTable.bindingGeneration,
+            binding.bindingGeneration,
+          ),
         ),
       )
       .returning();
@@ -505,6 +554,98 @@ export async function acknowledgeCommentDelivery(input: ScopedInput & {
 
 async function refreshDelivery(delivery: Delivery) {
   return db.transaction(async (tx) => {
+    const [snapshot] = await tx
+      .select()
+      .from(schema.agentSessionDeliveryTable)
+      .where(eq(schema.agentSessionDeliveryTable.id, delivery.id))
+      .limit(1);
+    if (!snapshot) throw new HTTPException(404, { message: "Not found" });
+
+    const [bindingSnapshot] = await tx
+      .select({
+        taskId: schema.agentSessionBindingTable.taskId,
+        projectId: schema.agentSessionBindingTable.projectId,
+      })
+      .from(schema.agentSessionBindingTable)
+      .where(eq(schema.agentSessionBindingTable.id, snapshot.bindingId))
+      .limit(1);
+    const [taskSnapshot] = await tx
+      .select({ projectId: schema.taskTable.projectId })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.id, snapshot.taskId))
+      .limit(1);
+    const projectIds = [
+      bindingSnapshot?.projectId,
+      taskSnapshot?.projectId,
+    ].filter((projectId): projectId is string => Boolean(projectId));
+    if (projectIds.length > 0) {
+      await lockBindingProjectScope(tx, projectIds);
+    }
+
+    const taskIds = [bindingSnapshot?.taskId, snapshot.taskId]
+      .filter((taskId): taskId is string => Boolean(taskId))
+      .sort();
+    for (const taskId of [...new Set(taskIds)]) {
+      await tx
+        .select({ id: schema.taskTable.id })
+        .from(schema.taskTable)
+        .where(eq(schema.taskTable.id, taskId))
+        .for("update")
+        .limit(1);
+    }
+
+    const [binding] = await tx
+      .select()
+      .from(schema.agentSessionBindingTable)
+      .where(eq(schema.agentSessionBindingTable.id, snapshot.bindingId))
+      .for("update")
+      .limit(1);
+    let scope: DeliveryScope | null = null;
+    if (binding?.status === "active") {
+      try {
+        scope = await resolveTaskSubtreeScope(
+          binding.taskId,
+          binding.projectId,
+          tx,
+        );
+      } catch (error) {
+        if (
+          !(error instanceof HTTPException) ||
+          ![403, 404, 409].includes(error.status)
+        ) {
+          throw error;
+        }
+      }
+    }
+
+    const [currentSnapshot] = await tx
+      .select()
+      .from(schema.agentSessionDeliveryTable)
+      .where(eq(schema.agentSessionDeliveryTable.id, delivery.id))
+      .limit(1);
+    if (!currentSnapshot)
+      throw new HTTPException(404, { message: "Not found" });
+    const now = new Date();
+    let lockedComment:
+      | typeof schema.activityTable.$inferSelect
+      | null
+      | undefined;
+    if (
+      currentSnapshot.state === "queued" &&
+      currentSnapshot.commentId &&
+      currentSnapshot.expiresAt.getTime() > now.getTime()
+    ) {
+      const [comment] = await tx
+        .select()
+        .from(schema.activityTable)
+        .where(eq(schema.activityTable.id, currentSnapshot.commentId))
+        .for("update")
+        .limit(1);
+      lockedComment = comment ?? null;
+    }
+
+    // Match comment edits: project/task → activity row → delivery row. Never
+    // hold the delivery row while waiting for the comment's FK owner row.
     const [current] = await tx
       .select()
       .from(schema.agentSessionDeliveryTable)
@@ -512,8 +653,10 @@ async function refreshDelivery(delivery: Delivery) {
       .for("update")
       .limit(1);
     if (!current) throw new HTTPException(404, { message: "Not found" });
-    const now = new Date();
-    if (current.state === "queued" && current.expiresAt.getTime() <= now.getTime()) {
+    if (
+      current.state === "queued" &&
+      current.expiresAt.getTime() <= now.getTime()
+    ) {
       const [updated] = await tx
         .update(schema.agentSessionDeliveryTable)
         .set({ state: "expired", updatedAt: now })
@@ -534,34 +677,7 @@ async function refreshDelivery(delivery: Delivery) {
       return updated ?? { ...current, state: "unknown" };
     }
     if (current.state === "queued") {
-      const [binding] = await tx
-        .select({
-          taskId: schema.agentSessionBindingTable.taskId,
-          projectId: schema.agentSessionBindingTable.projectId,
-          status: schema.agentSessionBindingTable.status,
-        })
-        .from(schema.agentSessionBindingTable)
-        .where(eq(schema.agentSessionBindingTable.id, current.bindingId))
-        .limit(1);
-      let scope: DeliveryScope | null = null;
-      if (binding?.status === "active") {
-        try {
-          scope = await resolveTaskSubtreeScope(
-            binding.taskId,
-            binding.projectId,
-            tx,
-          );
-        } catch (error) {
-          if (
-            !(error instanceof HTTPException) ||
-            ![403, 404, 409].includes(error.status)
-          ) {
-            throw error;
-          }
-        }
-      }
-      const refreshed = await markQueuedCommentStale(tx, current, now, scope);
-      return refreshed;
+      return markQueuedCommentStale(tx, current, now, scope, lockedComment);
     }
     return current;
   });

@@ -7,11 +7,14 @@ import {
   assertFinalTaskStatusGate,
   assertFullRunFieldsImmutable,
 } from "../../execution/finalization-gate";
-import { deleteOrphanedAssets } from "../../storage/cleanup-assets";
+import {
+  assertContentAssetReferencesAvailable,
+  deleteOrphanedAssets,
+} from "../../storage/cleanup-assets";
+import { assertTaskContentRevision } from "../content-revision";
 import { lockProjectTaskLanes } from "../lock-project-task-lanes";
 import { assertTaskAssigneeInWorkspace } from "../validate-task-assignee";
 import { assertValidTaskStatus } from "../validate-task-fields";
-import { assertTaskContentRevision } from "../content-revision";
 
 async function updateTask(
   id: string,
@@ -79,6 +82,12 @@ async function updateTask(
         message: "Task lane changed; refresh and retry the update",
       });
     }
+
+    await assertContentAssetReferencesAvailable(
+      description,
+      { taskId: id },
+      tx,
+    );
 
     // SPEC-kaneo-r10c-description-guard-v0-1 (Fix 1)
     await assertFullRunFieldsImmutable(tx, {

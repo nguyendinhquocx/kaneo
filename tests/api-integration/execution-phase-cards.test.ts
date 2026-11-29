@@ -79,15 +79,17 @@ function graphPublishBody(overrides?: Record<string, unknown>) {
     specId: "SPEC-kaneo-phase-cards-fixture",
     specSha256: canonicalSha256({ spec: "fixture" }),
     sourcePhaseMapSha256: computeSourcePhaseMapHash(
-      validatePhaseMapInput([0, 1, 2].map((index) => ({
-        phaseId: `P${index + 1}`,
-        parserTaskId: `T${index + 1}`,
-        ordinal: index + 1,
-        required: true,
-        title: `Phase ${index + 1}`,
-        files: [PHASE_FILES[index]],
-        verify: [`node --check ${PHASE_FILES[index]}`],
-      }))),
+      validatePhaseMapInput(
+        [0, 1, 2].map((index) => ({
+          phaseId: `P${index + 1}`,
+          parserTaskId: `T${index + 1}`,
+          ordinal: index + 1,
+          required: true,
+          title: `Phase ${index + 1}`,
+          files: [PHASE_FILES[index]],
+          verify: [`node --check ${PHASE_FILES[index]}`],
+        })),
+      ),
     ),
     baseBranch: "main",
     full: {
@@ -325,7 +327,9 @@ async function createPhaseCheckpointApi(
   );
 }
 
-async function createAgentApiKeyFixture(member: typeof schema.userTable.$inferSelect) {
+async function createAgentApiKeyFixture(
+  member: typeof schema.userTable.$inferSelect,
+) {
   const rawKey = `agent_key_${randomUUID()}`;
   const now = new Date();
   const hashedKey = await hashApiKeyForTest(rawKey);
@@ -384,18 +388,15 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
 
     const cards = await db.select().from(schema.executionPhaseCardTable);
     expect(cards).toHaveLength(3);
-    expect(
-      cards.every((card) => card.fullTaskId === receipt.fullTaskId),
-    ).toBe(true);
+    expect(cards.every((card) => card.fullTaskId === receipt.fullTaskId)).toBe(
+      true,
+    );
 
     const ledger = await db
       .select()
       .from(schema.executionPhaseProgressTable)
       .where(
-        eq(
-          schema.executionPhaseProgressTable.fullTaskId,
-          receipt.fullTaskId,
-        ),
+        eq(schema.executionPhaseProgressTable.fullTaskId, receipt.fullTaskId),
       );
     expect(ledger).toHaveLength(3);
     expect(ledger.every((row) => row.state === "pending")).toBe(true);
@@ -403,9 +404,7 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
     const relations = await db
       .select()
       .from(schema.taskRelationTable)
-      .where(
-        eq(schema.taskRelationTable.sourceTaskId, receipt.fullTaskId),
-      );
+      .where(eq(schema.taskRelationTable.sourceTaskId, receipt.fullTaskId));
     expect(relations).toHaveLength(3);
     expect(
       relations.every((relation) => relation.relationType === "subtask"),
@@ -467,6 +466,92 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
     expect(await byRequest.json()).toEqual(receipt);
   });
 
+  it("rejects asset references on tasks created by a FULL graph", async () => {
+    const workerOwner = await createWorkspaceMember({
+      userName: "Asset Graph Worker",
+      role: "admin",
+    });
+    const parentUser = await createWorkspaceMember({
+      userName: "Asset Graph Parent",
+      role: "admin",
+    });
+    await db
+      .update(schema.userTable)
+      .set({ role: "admin" })
+      .where(eq(schema.userTable.id, workerOwner.user.id));
+    await db
+      .update(schema.userTable)
+      .set({ role: "admin" })
+      .where(eq(schema.userTable.id, parentUser.user.id));
+    const { project } = await createProjectFixture({
+      workspaceId: workerOwner.workspace.id,
+    });
+    await db.insert(schema.githubIntegrationTable).values({
+      projectId: project.id,
+      repositoryOwner: "owner",
+      repositoryName: "repository",
+      isActive: true,
+    });
+    const [principal] = await db
+      .insert(schema.agentPrincipalTable)
+      .values({
+        userId: workerOwner.user.id,
+        runtimeId: "pi-prodesk",
+        hostId: "prodesk-home",
+        scopes: WORKER_SCOPES,
+      })
+      .returning();
+    if (!principal) throw new Error("principal fixture missing");
+    await db.insert(schema.executionManifestTable).values({
+      projectId: project.id,
+      repositoryOwner: "owner",
+      repositoryName: "repository",
+      baseBranch: "main",
+      verificationProfile: "kaneo-api-test",
+      allowedAgentIds: [principal.id],
+      policy: { allowMerge: true, allowPrCreate: true },
+    });
+
+    const body = graphPublishBody();
+    const phases = body.phases.map((phase, index) => ({
+      ...phase,
+      description:
+        index === 0
+          ? '<img src="/api/asset/notattached123" />'
+          : phase.description,
+    }));
+    const requestBody = {
+      ...body,
+      phases,
+      sourcePhaseMapSha256: computeSourcePhaseMapHash(
+        validatePhaseMapInput(phases),
+      ),
+    };
+    const { app } = createApp();
+    mockAuthenticatedSessions(workerOwner.user, {
+      "parent-token": parentUser.user,
+    });
+    const response = await app.request(
+      `/api/execution/project/${project.id}/full-run-graphs`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: "Bearer parent-token",
+          "Idempotency-Key": "graph-with-stale-asset",
+          "X-Kaneo-Change-Set": "cs-fixture-1",
+        },
+        body: JSON.stringify(requestBody),
+      },
+    );
+    expect(response.status).toBe(409);
+    const tasks = await db
+      .select({ id: schema.taskTable.id })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.projectId, project.id));
+    expect(tasks).toHaveLength(0);
+  });
+
   it("rejects a bad source phase map hash and the 31st phase without creating rows", async () => {
     const { workerOwner, parentUser } = await buildFullRunFixture();
     const { project } = await (async () => ({
@@ -492,11 +577,7 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
           "Idempotency-Key": "graph-bad-hash",
           "X-Kaneo-Change-Set": "cs-x",
         },
-        body: JSON.stringify(
-          graphPublishBody(
-            { changeSetId: "cs-x" },
-          ),
-        ),
+        body: JSON.stringify(graphPublishBody({ changeSetId: "cs-x" })),
       },
     );
     // changeSet header mismatch is rejected first (header must equal body).
@@ -593,9 +674,7 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
           "Idempotency-Key": "graph-elig",
           "X-Kaneo-Change-Set": "cs-elig",
         },
-        body: JSON.stringify(
-          graphPublishBody({ changeSetId: "cs-elig" }),
-        ),
+        body: JSON.stringify(graphPublishBody({ changeSetId: "cs-elig" })),
       },
     );
     expect(publish.status).toBe(200);
@@ -827,7 +906,9 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
       epoch,
     );
     expect(complete1WithP2Ck.status).toBe(409);
-    expect(await complete1WithP2Ck.text()).toContain("phase_checkpoint_mismatch");
+    expect(await complete1WithP2Ck.text()).toContain(
+      "phase_checkpoint_mismatch",
+    );
 
     // Complete P1 with the epoch-1 checkpoint from the epoch-2 lease.
     const complete1 = await postPhaseProgress(
@@ -875,7 +956,9 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
       epoch,
     );
     expect(begin3WhileActive.status).toBe(409);
-    expect(await begin3WhileActive.text()).toContain("phase_progress_one_active");
+    expect(await begin3WhileActive.text()).toContain(
+      "phase_progress_one_active",
+    );
     await db
       .update(schema.executionPhaseCardTable)
       .set({ required: true })
@@ -1034,9 +1117,7 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
       .select()
       .from(schema.taskRunEvidenceTable)
       .where(eq(schema.taskRunEvidenceTable.runId, fixture.run.id));
-    expect(
-      evidence.some((row) => row.kind === "phase_block"),
-    ).toBe(true);
+    expect(evidence.some((row) => row.kind === "phase_block")).toBe(true);
     const [phase1] = await db
       .select()
       .from(schema.executionPhaseProgressTable)
@@ -1121,7 +1202,11 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
     // report(blocked_*) -> use_phase_progress
     const reportBlocked = await fixture.app.request(`${runPath}/report`, {
       method: "POST",
-      headers: baseHeaders(fixture, `report-${randomUUID()}`, fixture.run.leaseToken),
+      headers: baseHeaders(
+        fixture,
+        `report-${randomUUID()}`,
+        fixture.run.leaseToken,
+      ),
       body: JSON.stringify({
         leaseEpoch: fixture.run.leaseEpoch,
         state: "blocked_quota",
@@ -1135,7 +1220,11 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
     // report(in_review) before required phases are done -> 409, lease alive.
     const reportReview = await fixture.app.request(`${runPath}/report`, {
       method: "POST",
-      headers: baseHeaders(fixture, `report-${randomUUID()}`, fixture.run.leaseToken),
+      headers: baseHeaders(
+        fixture,
+        `report-${randomUUID()}`,
+        fixture.run.leaseToken,
+      ),
       body: JSON.stringify({
         leaseEpoch: fixture.run.leaseEpoch,
         state: "in_review",
@@ -1153,7 +1242,11 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
     // release -> use_phase_progress
     const release = await fixture.app.request(`${runPath}/release`, {
       method: "POST",
-      headers: baseHeaders(fixture, `release-${randomUUID()}`, fixture.run.leaseToken),
+      headers: baseHeaders(
+        fixture,
+        `release-${randomUUID()}`,
+        fixture.run.leaseToken,
+      ),
       body: JSON.stringify({
         leaseEpoch: fixture.run.leaseEpoch,
         state: "failed",
@@ -1226,10 +1319,12 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
         state: "in_progress",
         leaseActive: true,
         leaseEpoch: fixture.run.leaseEpoch,
-        leaseTokenHash: (await db
-          .select({ hash: schema.taskRunTable.leaseTokenHash })
-          .from(schema.taskRunTable)
-          .where(eq(schema.taskRunTable.id, fixture.run.id)))[0]?.hash,
+        leaseTokenHash: (
+          await db
+            .select({ hash: schema.taskRunTable.leaseTokenHash })
+            .from(schema.taskRunTable)
+            .where(eq(schema.taskRunTable.id, fixture.run.id))
+        )[0]?.hash,
         leaseExpiresAt: new Date(Date.now() + 60_000),
       })
       .where(eq(schema.taskRunTable.id, fixture.run.id));
@@ -1293,17 +1388,20 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
     expect(scheduleChild.status).toBe(409);
 
     // Task status mutation on a child -> 409.
-    const statusChild = await fixture.app.request(`/api/task/status/${childId}`, {
-      method: "PUT",
-      headers: {
-        "content-type": "application/json",
-        Authorization: "Bearer worker-owner-token",
+    const statusChild = await fixture.app.request(
+      `/api/task/status/${childId}`,
+      {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          Authorization: "Bearer worker-owner-token",
+        },
+        body: JSON.stringify({
+          status: "done",
+          expectedContentRevision: await getTaskContentRevision(childId),
+        }),
       },
-      body: JSON.stringify({
-        status: "done",
-        expectedContentRevision: await getTaskContentRevision(childId),
-      }),
-    });
+    );
     expect(statusChild.status).toBe(409);
 
     // Comment on a child -> 409.
@@ -1375,17 +1473,20 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
 
     // Agent principal (API key) status mutation on the FULL task -> 409.
     const agentKey = await createAgentApiKeyFixture(fixture.workerOwner.user);
-    const agentStatus = await fixture.app.request(`/api/task/status/${fullId}`, {
-      method: "PUT",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": agentKey,
+    const agentStatus = await fixture.app.request(
+      `/api/task/status/${fullId}`,
+      {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": agentKey,
+        },
+        body: JSON.stringify({
+          status: "in-progress",
+          expectedContentRevision: await getTaskContentRevision(fullId),
+        }),
       },
-      body: JSON.stringify({
-        status: "in-progress",
-        expectedContentRevision: await getTaskContentRevision(fullId),
-      }),
-    });
+    );
     expect(agentStatus.status).toBe(409);
     expect(await agentStatus.text()).toContain("use_phase_progress");
 
@@ -1461,7 +1562,9 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
       SHA_A,
       `phase-checkpoint:${randomUUID()}`,
     );
-    const checkpointBody = (await checkpoint.json()) as { checkpointId: string };
+    const checkpointBody = (await checkpoint.json()) as {
+      checkpointId: string;
+    };
     const complete1 = await postPhaseProgress(
       fixture,
       {
@@ -1583,11 +1686,7 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
       `/api/execution/task/${fullTaskId}/runs/${fixture.run.id}/report`,
       {
         method: "POST",
-        headers: baseHeaders(
-          fixture,
-          `report-final-${randomUUID()}`,
-          token,
-        ),
+        headers: baseHeaders(fixture, `report-final-${randomUUID()}`, token),
         body: JSON.stringify({
           leaseEpoch: epoch,
           state: "in_review",
@@ -1619,9 +1718,7 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
     const ledger = await db
       .select()
       .from(schema.executionPhaseProgressTable)
-      .where(
-        eq(schema.executionPhaseProgressTable.fullTaskId, fullTaskId),
-      );
+      .where(eq(schema.executionPhaseProgressTable.fullTaskId, fullTaskId));
     expect(ledger).toHaveLength(3);
     expect(ledger.every((row) => row.state === "pending")).toBe(true);
     expect(
@@ -1655,7 +1752,9 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
       SHA_A,
       `phase-checkpoint:${randomUUID()}`,
     );
-    const checkpointBody = (await checkpoint.json()) as { checkpointId: string };
+    const checkpointBody = (await checkpoint.json()) as {
+      checkpointId: string;
+    };
     const complete1 = await postPhaseProgress(
       fixture,
       {

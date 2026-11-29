@@ -1,12 +1,52 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { beforeEach, describe, expect, it } from "vitest";
-import db, { schema } from "../../apps/api/src/database";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const deliveryStaleRace = vi.hoisted(() => ({
+  enabled: false,
+  commentId: null as string | null,
+  onBlocked: null as null | ((pid: number) => void),
+  waitForRelease: null as null | (() => Promise<void>),
+}));
+
+vi.mock(
+  "../../apps/api/src/agent-session/delivery-service",
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import("../../apps/api/src/agent-session/delivery-service")
+      >();
+    return {
+      ...actual,
+      markQueuedCommentDeliveriesStaleWith: async (
+        executor: Parameters<
+          typeof actual.markQueuedCommentDeliveriesStaleWith
+        >[0],
+        commentId: string,
+      ) => {
+        if (
+          deliveryStaleRace.enabled &&
+          deliveryStaleRace.commentId === commentId
+        ) {
+          const result = await executor.execute(
+            sql`select pg_backend_pid()::int as pid`,
+          );
+          const rows = (result as { rows?: Array<{ pid: number }> }).rows ?? [];
+          if (!rows[0])
+            throw new Error("Could not read comment transaction PID");
+          deliveryStaleRace.onBlocked?.(Number(rows[0].pid));
+          await deliveryStaleRace.waitForRelease?.();
+        }
+        return actual.markQueuedCommentDeliveriesStaleWith(executor, commentId);
+      },
+    };
+  },
+);
+
+import { claimNextCommentDelivery } from "../../apps/api/src/agent-session/delivery-service";
+import db, { getDatabasePool, schema } from "../../apps/api/src/database";
 import { createApp } from "../../apps/api/src/index";
-import {
-  mockAnonymousSession,
-  mockAuthenticatedSession,
-} from "./helpers/auth";
+import { mockAnonymousSession, mockAuthenticatedSession } from "./helpers/auth";
 import { resetTestDatabase } from "./helpers/database";
 import {
   createProjectFixture,
@@ -53,7 +93,10 @@ async function seedTask(projectId: string) {
   return task;
 }
 
-async function seedApiKey(userId: string, permissions: Record<string, string[]>) {
+async function seedApiKey(
+  userId: string,
+  permissions: Record<string, string[]>,
+) {
   const rawKey = `delivery_${randomUUID()}`;
   const now = new Date();
   await db.insert(schema.apikeyTable).values({
@@ -148,9 +191,41 @@ async function queueComment(
   );
 }
 
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function waitForSqlLockWaiter(queryFragment: string, blockerPid: number) {
+  const pool = getDatabasePool();
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    const result = await pool.query<{ count: string }>(
+      `SELECT count(*)::text AS count
+       FROM pg_stat_activity AS waiter
+       WHERE wait_event_type = 'Lock'
+         AND query ILIKE $1
+         AND $2::int = ANY(pg_blocking_pids(waiter.pid))`,
+      [`%${queryFragment}%`, blockerPid],
+    );
+    if (Number(result.rows[0]?.count ?? 0) > 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(
+    `Postgres did not report a waiting query blocked by PID ${blockerPid}`,
+  );
+}
+
 describe("API integration: durable comment-to-Pi delivery (SPEC T5)", () => {
   beforeEach(async () => {
     await resetTestDatabase();
+    deliveryStaleRace.enabled = false;
+    deliveryStaleRace.commentId = null;
+    deliveryStaleRace.onBlocked = null;
+    deliveryStaleRace.waitForRelease = null;
   });
 
   it("queues one pinned comment idempotently, claims it for the exact session, and acknowledges queued-to-Pi", async () => {
@@ -196,16 +271,28 @@ describe("API integration: durable comment-to-Pi delivery (SPEC T5)", () => {
       state: "queued",
     });
 
-    const duplicate = await queueComment(app, binding, comment.id, clientActionKey);
+    const duplicate = await queueComment(
+      app,
+      binding,
+      comment.id,
+      clientActionKey,
+    );
     expect(duplicate.status).toBe(200);
     const duplicateReceipt = (await duplicate.json()) as typeof firstReceipt;
     expect(duplicateReceipt.duplicate).toBe(true);
-    expect(duplicateReceipt.receipt.deliveryId).toBe(firstReceipt.receipt.deliveryId);
+    expect(duplicateReceipt.receipt.deliveryId).toBe(
+      firstReceipt.receipt.deliveryId,
+    );
 
     const [stored] = await db
       .select()
       .from(schema.agentSessionDeliveryTable)
-      .where(eq(schema.agentSessionDeliveryTable.id, firstReceipt.receipt.deliveryId));
+      .where(
+        eq(
+          schema.agentSessionDeliveryTable.id,
+          firstReceipt.receipt.deliveryId,
+        ),
+      );
     expect(stored.commentContentHash).toMatch(/^[a-f0-9]{64}$/);
     expect(stored.commentUpdatedAt).toBeTruthy();
     expect(stored.bindingGeneration).toBe(binding.bindingGeneration);
@@ -225,7 +312,10 @@ describe("API integration: durable comment-to-Pi delivery (SPEC T5)", () => {
       `?sessionId=${encodeURIComponent(binding.sessionId)}` +
       `&generation=${binding.bindingGeneration}&waitMs=0`;
     const wrongSession = await app.request(
-      claimPath.replace(encodeURIComponent(binding.sessionId), "another-pi-session"),
+      claimPath.replace(
+        encodeURIComponent(binding.sessionId),
+        "another-pi-session",
+      ),
       { headers: { authorization: `Bearer ${rawApiKey}` } },
     );
     expect(wrongSession.status).toBe(409);
@@ -279,7 +369,10 @@ describe("API integration: durable comment-to-Pi delivery (SPEC T5)", () => {
           "content-type": "application/json",
           "idempotency-key": "delivery-live-claim-1",
         },
-        body: JSON.stringify({ agentPrincipalId: principal.id, scope: ["README.md"] }),
+        body: JSON.stringify({
+          agentPrincipalId: principal.id,
+          scope: ["README.md"],
+        }),
       },
     );
     expect(liveClaim.status).toBe(409);
@@ -310,7 +403,9 @@ describe("API integration: durable comment-to-Pi delivery (SPEC T5)", () => {
     const resendReceipt = (await resend.json()) as {
       receipt: { deliveryId: string; state: string };
     };
-    expect(resendReceipt.receipt.deliveryId).not.toBe(firstReceipt.receipt.deliveryId);
+    expect(resendReceipt.receipt.deliveryId).not.toBe(
+      firstReceipt.receipt.deliveryId,
+    );
     expect(resendReceipt.receipt.state).toBe("queued");
   });
 
@@ -325,7 +420,12 @@ describe("API integration: durable comment-to-Pi delivery (SPEC T5)", () => {
     const { binding } = await bindTask(app, admin.user.id, task.id);
 
     const editComment = await createComment(app, task.id, "old text");
-    const queuedEdit = await queueComment(app, binding, editComment.id, randomUUID());
+    const queuedEdit = await queueComment(
+      app,
+      binding,
+      editComment.id,
+      randomUUID(),
+    );
     const editReceipt = (await queuedEdit.json()) as {
       receipt: { deliveryId: string };
     };
@@ -346,7 +446,12 @@ describe("API integration: durable comment-to-Pi delivery (SPEC T5)", () => {
     expect(await staleEditStatus.json()).toMatchObject({ state: "stale" });
 
     const deleteComment = await createComment(app, task.id, "delete me");
-    const queuedDelete = await queueComment(app, binding, deleteComment.id, randomUUID());
+    const queuedDelete = await queueComment(
+      app,
+      binding,
+      deleteComment.id,
+      randomUUID(),
+    );
     const deleteReceipt = (await queuedDelete.json()) as {
       receipt: { deliveryId: string };
     };
@@ -359,13 +464,24 @@ describe("API integration: durable comment-to-Pi delivery (SPEC T5)", () => {
     );
     expect(await deleteStatus.json()).toMatchObject({ state: "stale" });
 
-    const unknownComment = await createComment(app, task.id, "possibly delivered");
+    const unknownComment = await createComment(
+      app,
+      task.id,
+      "possibly delivered",
+    );
     const unknownKey = randomUUID();
-    const queuedUnknown = await queueComment(app, binding, unknownComment.id, unknownKey);
+    const queuedUnknown = await queueComment(
+      app,
+      binding,
+      unknownComment.id,
+      unknownKey,
+    );
     const unknownReceipt = (await queuedUnknown.json()) as {
       receipt: { deliveryId: string };
     };
-    const rawApiKey = await seedApiKey(admin.user.id, { task: ["read", "update"] });
+    const rawApiKey = await seedApiKey(admin.user.id, {
+      task: ["read", "update"],
+    });
     const claim = await app.request(
       `/api/agent-session/bindings/${binding.bindingId}/deliveries/claim?sessionId=${binding.sessionId}&generation=${binding.bindingGeneration}&waitMs=0`,
       { headers: { authorization: `Bearer ${rawApiKey}` } },
@@ -374,11 +490,18 @@ describe("API integration: durable comment-to-Pi delivery (SPEC T5)", () => {
     const claimPayload = (await claim.json()) as {
       delivery: { deliveryId: string };
     };
-    expect(claimPayload.delivery.deliveryId).toBe(unknownReceipt.receipt.deliveryId);
+    expect(claimPayload.delivery.deliveryId).toBe(
+      unknownReceipt.receipt.deliveryId,
+    );
     await db
       .update(schema.agentSessionDeliveryTable)
       .set({ claimedLeaseExpiresAt: new Date(Date.now() - 1) })
-      .where(eq(schema.agentSessionDeliveryTable.id, claimPayload.delivery.deliveryId));
+      .where(
+        eq(
+          schema.agentSessionDeliveryTable.id,
+          claimPayload.delivery.deliveryId,
+        ),
+      );
 
     const nextClaim = await app.request(
       `/api/agent-session/bindings/${binding.bindingId}/deliveries/claim?sessionId=${binding.sessionId}&generation=${binding.bindingGeneration}&waitMs=0`,
@@ -389,12 +512,157 @@ describe("API integration: durable comment-to-Pi delivery (SPEC T5)", () => {
       `/api/agent-session/bindings/${binding.bindingId}/deliveries/${claimPayload.delivery.deliveryId}`,
     );
     expect(await unknownStatus.json()).toMatchObject({ state: "unknown" });
-    const sameAction = await queueComment(app, binding, unknownComment.id, unknownKey);
+    const sameAction = await queueComment(
+      app,
+      binding,
+      unknownComment.id,
+      unknownKey,
+    );
     expect(await sameAction.json()).toMatchObject({
       duplicate: true,
-      receipt: { state: "unknown", deliveryId: claimPayload.delivery.deliveryId },
+      receipt: {
+        state: "unknown",
+        deliveryId: claimPayload.delivery.deliveryId,
+      },
     });
   });
+
+  it("serializes delivery refresh after comment update before locking delivery", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const task = await seedTask(project.id);
+    mockAuthenticatedSession(admin.user);
+    const { app } = createApp();
+    const { binding } = await bindTask(app, admin.user.id, task.id);
+    const comment = await createComment(
+      app,
+      task.id,
+      "old activity content",
+      "activity",
+    );
+    const queued = await queueComment(
+      app,
+      binding,
+      comment.id,
+      "refresh-order",
+    );
+    expect(queued.status).toBe(200);
+    const queuedReceipt = (await queued.json()) as {
+      receipt: { deliveryId: string };
+    };
+
+    const updatePid = deferred<number>();
+    const releaseUpdate = deferred();
+    deliveryStaleRace.enabled = true;
+    deliveryStaleRace.commentId = comment.id;
+    deliveryStaleRace.onBlocked = (pid) => updatePid.resolve(pid);
+    deliveryStaleRace.waitForRelease = () => releaseUpdate.promise;
+    let updateRequest: Promise<Response> | undefined;
+    let refreshRequest: Promise<Response> | undefined;
+    try {
+      updateRequest = app.request("/api/activity/comment", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          activityId: comment.id,
+          comment: "updated activity content",
+        }),
+      });
+      const commentWriterPid = await updatePid.promise;
+      refreshRequest = app.request(
+        `/api/agent-session/bindings/${binding.bindingId}/deliveries/${queuedReceipt.receipt.deliveryId}`,
+      );
+      await waitForSqlLockWaiter("pg_advisory_xact_lock", commentWriterPid);
+      releaseUpdate.resolve();
+      const [updated, refreshed] = await Promise.all([
+        updateRequest,
+        refreshRequest,
+      ]);
+      expect(updated.status).toBe(200);
+      expect(refreshed.status).toBe(200);
+      expect(await refreshed.json()).toMatchObject({
+        state: "stale",
+        commentId: comment.id,
+      });
+    } finally {
+      releaseUpdate.resolve();
+      deliveryStaleRace.enabled = false;
+      deliveryStaleRace.commentId = null;
+      deliveryStaleRace.onBlocked = null;
+      deliveryStaleRace.waitForRelease = null;
+      await updateRequest?.catch(() => {});
+      await refreshRequest?.catch(() => {});
+    }
+  }, 20_000);
+
+  it("serializes delivery claim behind comment deletion with the project-scope lock", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const task = await seedTask(project.id);
+    mockAuthenticatedSession(admin.user);
+    const { app } = createApp();
+    const { binding } = await bindTask(app, admin.user.id, task.id);
+    const comment = await createComment(
+      app,
+      task.id,
+      "comment being deleted",
+      "activity",
+    );
+    const queued = await queueComment(
+      app,
+      binding,
+      comment.id,
+      "delete-claim-order",
+    );
+    expect(queued.status).toBe(200);
+
+    const deletePid = deferred<number>();
+    const releaseDeliveryInvalidation = deferred();
+    deliveryStaleRace.enabled = true;
+    deliveryStaleRace.commentId = comment.id;
+    deliveryStaleRace.onBlocked = (pid) => deletePid.resolve(pid);
+    deliveryStaleRace.waitForRelease = () =>
+      releaseDeliveryInvalidation.promise;
+    let deleteRequest: Promise<Response> | undefined;
+    let claimRequest:
+      | Promise<Awaited<ReturnType<typeof claimNextCommentDelivery>>>
+      | undefined;
+    try {
+      deleteRequest = app.request("/api/activity/comment", {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ activityId: comment.id }),
+      });
+      const deleteTransactionPid = await deletePid.promise;
+      claimRequest = claimNextCommentDelivery({
+        userId: admin.user.id,
+        bindingId: binding.bindingId,
+        sessionId: binding.sessionId,
+        generation: binding.bindingGeneration,
+        waitMs: 0,
+      });
+      await waitForSqlLockWaiter("pg_advisory_xact_lock", deleteTransactionPid);
+      releaseDeliveryInvalidation.resolve();
+      const [deleted, claimed] = await Promise.all([
+        deleteRequest,
+        claimRequest,
+      ]);
+      expect(deleted.status).toBe(200);
+      expect(claimed.delivery).toBeNull();
+    } finally {
+      releaseDeliveryInvalidation.resolve();
+      deliveryStaleRace.enabled = false;
+      deliveryStaleRace.commentId = null;
+      deliveryStaleRace.onBlocked = null;
+      deliveryStaleRace.waitForRelease = null;
+      await deleteRequest?.catch(() => {});
+      await claimRequest?.catch(() => {});
+    }
+  }, 20_000);
 
   it("restores the latest receipt by comment for workspace members after reload", async () => {
     const admin = await createWorkspaceMember({ role: "admin" });
@@ -407,7 +675,12 @@ describe("API integration: durable comment-to-Pi delivery (SPEC T5)", () => {
     const { binding } = await bindTask(app, admin.user.id, task.id);
     const comment = await createComment(app, task.id, "restore receipt");
 
-    const queued = await queueComment(app, binding, comment.id, "restore-key-1");
+    const queued = await queueComment(
+      app,
+      binding,
+      comment.id,
+      "restore-key-1",
+    );
     expect(queued.status).toBe(200);
     const queuedPayload = (await queued.json()) as {
       receipt: { deliveryId: string; state: string };
@@ -460,12 +733,26 @@ describe("API integration: durable comment-to-Pi delivery (SPEC T5)", () => {
         leaseExpiresAt: new Date(Date.now() - 1),
       });
     }
-    const rawApiKey = await seedApiKey(admin.user.id, { task: ["read", "update"] });
+    const rawApiKey = await seedApiKey(admin.user.id, {
+      task: ["read", "update"],
+    });
     mockAuthenticatedSession(admin.user);
     const { app } = createApp();
 
-    await createComment(app, tasks[0]!.id, "agent should not steer", "comment", rawApiKey);
-    await createComment(app, tasks[1]!.id, "agent should not steer", "activity", rawApiKey);
+    await createComment(
+      app,
+      tasks[0]!.id,
+      "agent should not steer",
+      "comment",
+      rawApiKey,
+    );
+    await createComment(
+      app,
+      tasks[1]!.id,
+      "agent should not steer",
+      "activity",
+      rawApiKey,
+    );
     const attachmentOnly = `<kaneo-attachment url="/api/asset/asset-${randomUUID()}" filename="proof.png" mime-type="image/png" size="1" />`;
     await createComment(app, tasks[2]!.id, attachmentOnly, "comment");
     await createComment(app, tasks[3]!.id, attachmentOnly, "activity");
@@ -480,9 +767,14 @@ describe("API integration: durable comment-to-Pi delivery (SPEC T5)", () => {
             eq(schema.activityTable.type, "comment"),
           ),
         );
-      expect(Number(commentCount?.count), `task ${task!.title} (${task!.id})`).toBe(1);
+      expect(
+        Number(commentCount?.count),
+        `task ${task!.title} (${task!.id})`,
+      ).toBe(1);
     }
-    const controlRequests = await db.select().from(schema.executionControlRequestTable);
+    const controlRequests = await db
+      .select()
+      .from(schema.executionControlRequestTable);
     expect(controlRequests).toHaveLength(0);
   });
 });

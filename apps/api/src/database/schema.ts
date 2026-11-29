@@ -1732,6 +1732,14 @@ export const shareLinkTable = pgTable(
   ],
 );
 
+// Durable object-key fence for staged share uploads rejected before finalizing.
+// Intentionally has no user/share-link FK: an in-flight S3 DELETE must not
+// lose its fence when those ownership rows cascade away.
+export const shareUploadCleanupTable = pgTable("share_upload_cleanup", {
+  objectKey: text("object_key").primaryKey(),
+  createdAt: timestamp("created_at", { mode: "date" }).defaultNow().notNull(),
+});
+
 export const shareActionAuditTable = pgTable(
   "share_action_audit",
   {

@@ -1,9 +1,13 @@
 import { and, asc, eq, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import db, { schema } from "../../apps/api/src/database";
+import db, { getDatabasePool, schema } from "../../apps/api/src/database";
 import { executionControlRequestTable } from "../../apps/api/src/database/schema";
 import { createApp } from "../../apps/api/src/index";
+import { getFullLinkUploadUsage } from "../../apps/api/src/share/full-access";
 import { resetShareRateLimits } from "../../apps/api/src/share/rate-limit";
+import { deleteOrphanedAssets } from "../../apps/api/src/storage/cleanup-assets";
+import { lockBindingProjectScope } from "../../apps/api/src/task/lock-binding-project-scope";
+import { lockProjectTaskLanes } from "../../apps/api/src/task/lock-project-task-lanes";
 import { mockAnonymousSession, mockAuthenticatedSession } from "./helpers/auth";
 import { resetTestDatabase } from "./helpers/database";
 import {
@@ -54,6 +58,16 @@ vi.mock("../../apps/api/src/storage/s3", async (importOriginal) => {
 // Audit atomicity is driven through a mutable flag so individual tests can
 // simulate the audit insert failing mid-transaction.
 const auditMock = vi.hoisted(() => ({ fail: false }));
+const commentAuditRace = vi.hoisted(() => ({
+  enabled: false,
+  onBlocked: null as null | ((pid: number) => void),
+  waitForRelease: null as null | (() => Promise<void>),
+}));
+const documentAuditRace = vi.hoisted(() => ({
+  enabled: false,
+  onBlocked: null as null | ((pid: number) => void),
+  waitForRelease: null as null | (() => Promise<void>),
+}));
 const resourceCountRace = vi.hoisted(() => ({
   enabled: false,
   calls: 0,
@@ -113,7 +127,9 @@ vi.mock("../../apps/api/src/share/full-access", async (importOriginal) => {
       }
       return count;
     },
-    loadProjectTask: async (...args: Parameters<typeof actual.loadProjectTask>) => {
+    loadProjectTask: async (
+      ...args: Parameters<typeof actual.loadProjectTask>
+    ) => {
       const task = await actual.loadProjectTask(...args);
       if (relationRace.enabled) {
         relationRace.calls += 1;
@@ -138,7 +154,9 @@ vi.mock("../../apps/api/src/share/full-access", async (importOriginal) => {
       }
       return document;
     },
-    isTaskAgentControlled: async (...args: Parameters<typeof actual.isTaskAgentControlled>) => {
+    isTaskAgentControlled: async (
+      ...args: Parameters<typeof actual.isTaskAgentControlled>
+    ) => {
       const controlled = await actual.isTaskAgentControlled(...args);
       if (
         !controlled &&
@@ -224,6 +242,22 @@ vi.mock(
       ) => {
         if (auditMock.fail) {
           throw new Error("audit persistence unavailable");
+        }
+        if (
+          (commentAuditRace.enabled && action === "comment.create") ||
+          (documentAuditRace.enabled && action === "document.update")
+        ) {
+          if (!tx) throw new Error("Expected transactional share audit");
+          const result = await tx.execute(
+            sql`select pg_backend_pid()::int as pid`,
+          );
+          const rows = (result as { rows?: Array<{ pid: number }> }).rows ?? [];
+          if (!rows[0]) throw new Error("Could not read audit transaction PID");
+          const transactionPid = Number(rows[0].pid);
+          const barrier =
+            action === "comment.create" ? commentAuditRace : documentAuditRace;
+          barrier.onBlocked?.(transactionPid);
+          await barrier.waitForRelease?.();
         }
         return actual.appendShareActionAudit(
           link,
@@ -353,6 +387,50 @@ function createProjectLaneLockBarrier() {
       projectLaneLockRace.waitForFirstRelease = null;
     },
   };
+}
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+type ShareTestTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+async function transactionBackendPid(
+  tx: ShareTestTransaction,
+): Promise<number> {
+  const result = await tx.execute(sql`select pg_backend_pid()::int as pid`);
+  const rows = (result as { rows?: Array<{ pid: number }> }).rows ?? [];
+  if (!rows[0]) throw new Error("Could not read blocker transaction PID");
+  return Number(rows[0].pid);
+}
+
+async function waitForSqlLockWaiter(
+  queryFragment: string,
+  blockerPid: number,
+): Promise<number> {
+  const pool = getDatabasePool();
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    const result = await pool.query<{ pid: number }>(
+      `SELECT waiter.pid
+       FROM pg_stat_activity AS waiter
+       WHERE wait_event_type = 'Lock'
+         AND query ILIKE $1
+         AND $2::int = ANY(pg_blocking_pids(waiter.pid))
+       ORDER BY waiter.query_start
+       LIMIT 1`,
+      [`%${queryFragment}%`, blockerPid],
+    );
+    if (result.rows[0]) return Number(result.rows[0].pid);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(
+    `Postgres did not report a query blocked by PID ${blockerPid} containing ${queryFragment}`,
+  );
 }
 
 async function createLink(
@@ -755,7 +833,12 @@ describe("API integration: full project share capability", () => {
     await db
       .update(schema.taskTable)
       .set({
-        workMarkerCounts: { redCross: 3, boxedRedCross: 1, redCircle: 5, greenCheck: 0 },
+        workMarkerCounts: {
+          redCross: 3,
+          boxedRedCross: 1,
+          redCircle: 5,
+          greenCheck: 0,
+        },
       })
       .where(eq(schema.taskTable.id, createdTask.id));
     const boardAfterMarker = await app.request(
@@ -799,8 +882,16 @@ describe("API integration: full project share capability", () => {
       relationType: "subtask",
       position: 0,
     });
-    await db.update(schema.taskTable)
-      .set({ workMarkerCounts: { redCross: 4, boxedRedCross: 2, redCircle: 3, greenCheck: 1 } })
+    await db
+      .update(schema.taskTable)
+      .set({
+        workMarkerCounts: {
+          redCross: 4,
+          boxedRedCross: 2,
+          redCircle: 3,
+          greenCheck: 1,
+        },
+      })
       .where(eq(schema.taskTable.id, child.id));
 
     mockAuthenticatedSession(admin.user);
@@ -825,7 +916,12 @@ describe("API integration: full project share capability", () => {
     expect(sharedParent?.nextSubtaskPreview).toEqual({
       id: child.id,
       title: "Share child",
-      workMarkerCounts: { redCross: 0, boxedRedCross: 0, redCircle: 0, greenCheck: 0 },
+      workMarkerCounts: {
+        redCross: 0,
+        boxedRedCross: 0,
+        redCircle: 0,
+        greenCheck: 0,
+      },
     });
     expect(sharedChild?.isSubtask).toBe(true);
     expect(sharedChild).not.toHaveProperty("workMarkerCounts");
@@ -837,7 +933,9 @@ describe("API integration: full project share capability", () => {
       workspaceId: admin.workspace.id,
     });
     const root = await seedTask(project.id, { title: "Shared root" });
-    const unrelated = await seedTask(project.id, { title: "Unrelated sibling" });
+    const unrelated = await seedTask(project.id, {
+      title: "Unrelated sibling",
+    });
 
     mockAuthenticatedSession(admin.user);
     let { app } = createApp();
@@ -872,7 +970,9 @@ describe("API integration: full project share capability", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           patch: { status: targetStatus },
-          expectedContentRevision: (editPayload.root as { contentRevision: number }).contentRevision,
+          expectedContentRevision: (
+            editPayload.root as { contentRevision: number }
+          ).contentRevision,
         }),
       },
     );
@@ -884,12 +984,910 @@ describe("API integration: full project share capability", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           patch: { status: targetStatus },
-          expectedContentRevision: (payload.root as { contentRevision: number }).contentRevision,
+          expectedContentRevision: (payload.root as { contentRevision: number })
+            .contentRevision,
         }),
       },
     );
     expect(deniedViewWrite.status).toBe(404);
   });
+
+  it("finalizes task-share uploads after project locks and observes delete revocation", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const task = await seedTask(project.id, { title: "Upload/delete race" });
+    mockAuthenticatedSession(admin.user);
+    const { app } = createApp();
+    const link = await createLink(app, "task", task.id, "edit");
+    const ticketResponse = await app.request(
+      `/api/share/task/${link.token}/asset/upload-ticket`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_description",
+          ownerId: task.id,
+          filename: "race.png",
+          contentType: "image/png",
+          size: 100,
+        }),
+      },
+    );
+    expect(ticketResponse.status).toBe(200);
+    const ticket = (await ticketResponse.json()) as { key: string };
+
+    const deleteReady = deferred();
+    const deletePid = deferred<number>();
+    const releaseDelete = deferred();
+    const deleting = db.transaction(async (tx) => {
+      await lockProjectTaskLanes(tx, [project.id]);
+      await tx
+        .select({ id: schema.taskTable.id })
+        .from(schema.taskTable)
+        .where(eq(schema.taskTable.id, task.id))
+        .for("update")
+        .limit(1);
+      deletePid.resolve(await transactionBackendPid(tx));
+      deleteReady.resolve();
+      await releaseDelete.promise;
+      // Task deletion locks the card before revoking its task share link.
+      await tx
+        .update(schema.shareLinkTable)
+        .set({ revokedAt: new Date() })
+        .where(eq(schema.shareLinkTable.id, link.id));
+    });
+    let finalizeRequest: Promise<Response> | undefined;
+    try {
+      await deleteReady.promise;
+      finalizeRequest = app.request(
+        `/api/share/task/${link.token}/asset/finalize`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ownerType: "task_description",
+            ownerId: task.id,
+            key: ticket.key,
+            filename: "race.png",
+            contentType: "image/png",
+            size: 100,
+          }),
+        },
+      );
+      await waitForSqlLockWaiter("FOR KEY SHARE", await deletePid.promise);
+      releaseDelete.resolve();
+      await deleting;
+      const finalized = await finalizeRequest;
+      expect(finalized.status).toBe(404);
+      const [asset] = await db
+        .select({ id: schema.assetTable.id })
+        .from(schema.assetTable)
+        .where(eq(schema.assetTable.objectKey, ticket.key));
+      expect(asset).toBeUndefined();
+    } finally {
+      releaseDelete.resolve();
+      await deleting;
+      await finalizeRequest?.catch(() => {});
+    }
+  }, 20_000);
+
+  it("keeps full-share comment audit and upload finalization lock order acyclic", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const task = await seedTask(project.id, {
+      title: "Comment/finalize lock race",
+    });
+    mockAuthenticatedSession(admin.user);
+    let { app } = createApp();
+    const link = await createLink(app, "project", project.id, "full");
+    const ticketResponse = await app.request(
+      `/api/share/project/${link.token}/asset/upload-ticket`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_comment",
+          ownerId: task.id,
+          filename: "comment-lock.png",
+          contentType: "image/png",
+          size: 100,
+        }),
+      },
+    );
+    expect(ticketResponse.status).toBe(200);
+    const ticket = (await ticketResponse.json()) as { key: string };
+    mockAnonymousSession();
+    ({ app } = createApp());
+
+    const commentPid = deferred<number>();
+    const releaseComment = deferred();
+    commentAuditRace.enabled = true;
+    commentAuditRace.onBlocked = (pid) => commentPid.resolve(pid);
+    commentAuditRace.waitForRelease = () => releaseComment.promise;
+    let commentRequest: Promise<Response> | undefined;
+    let finalizeRequest: Promise<Response> | undefined;
+    try {
+      commentRequest = app.request(
+        `/api/share/project/${link.token}/task/${task.id}/comments`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ content: "Comment lock-order regression" }),
+        },
+      );
+      const blockerPid = await commentPid.promise;
+      finalizeRequest = app.request(
+        `/api/share/project/${link.token}/asset/finalize`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ownerType: "task_comment",
+            ownerId: task.id,
+            key: ticket.key,
+            filename: "comment-lock.png",
+            contentType: "image/png",
+            size: 100,
+          }),
+        },
+      );
+      await waitForSqlLockWaiter("pg_advisory_xact_lock", blockerPid);
+      releaseComment.resolve();
+      const [comment, finalized] = await Promise.all([
+        commentRequest,
+        finalizeRequest,
+      ]);
+      expect(comment.status).toBe(200);
+      expect(finalized.status).toBe(200);
+    } finally {
+      releaseComment.resolve();
+      commentAuditRace.enabled = false;
+      commentAuditRace.onBlocked = null;
+      commentAuditRace.waitForRelease = null;
+      await commentRequest?.catch(() => {});
+      await finalizeRequest?.catch(() => {});
+    }
+  }, 20_000);
+
+  it("serializes full-share document update audit before document deletion", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const document = await seedDocument(project.id, {
+      title: "Document audit/delete race",
+      content: "# Before",
+    });
+    mockAuthenticatedSession(admin.user);
+    let { app } = createApp();
+    const link = await createLink(app, "project", project.id, "full");
+    mockAnonymousSession();
+    ({ app } = createApp());
+
+    const updatePid = deferred<number>();
+    const releaseUpdate = deferred();
+    documentAuditRace.enabled = true;
+    documentAuditRace.onBlocked = (pid) => updatePid.resolve(pid);
+    documentAuditRace.waitForRelease = () => releaseUpdate.promise;
+    let updateRequest: Promise<Response> | undefined;
+    let deleteRequest: Promise<Response> | undefined;
+    try {
+      updateRequest = app.request(
+        `/api/share/project/${link.token}/document/${document.id}`,
+        {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            title: "Updated before delete",
+            content: "# After",
+            revision: 1,
+          }),
+        },
+      );
+      const blockerPid = await updatePid.promise;
+      deleteRequest = app.request(
+        `/api/share/project/${link.token}/document/${document.id}`,
+        { method: "DELETE" },
+      );
+      await waitForSqlLockWaiter("pg_advisory_xact_lock", blockerPid);
+      releaseUpdate.resolve();
+      const [updated, deleted] = await Promise.all([
+        updateRequest,
+        deleteRequest,
+      ]);
+      expect(updated.status).toBe(200);
+      expect(deleted.status).toBe(200);
+    } finally {
+      releaseUpdate.resolve();
+      documentAuditRace.enabled = false;
+      documentAuditRace.onBlocked = null;
+      documentAuditRace.waitForRelease = null;
+      await updateRequest?.catch(() => {});
+      await deleteRequest?.catch(() => {});
+    }
+  }, 20_000);
+
+  it("rechecks a full link revoked while upload finalization waits for scope", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const task = await seedTask(project.id, { title: "Revoked upload race" });
+    mockAuthenticatedSession(admin.user);
+    let { app } = createApp();
+    const link = await createLink(app, "project", project.id, "full");
+    const ticketResponse = await app.request(
+      `/api/share/project/${link.token}/asset/upload-ticket`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_comment",
+          ownerId: task.id,
+          filename: "revoked-race.png",
+          contentType: "image/png",
+          size: 100,
+        }),
+      },
+    );
+    expect(ticketResponse.status).toBe(200);
+    const ticket = (await ticketResponse.json()) as { key: string };
+    mockAnonymousSession();
+    ({ app } = createApp());
+
+    const blockerPid = deferred<number>();
+    const releaseScope = deferred();
+    const blockerReady = deferred();
+    const blocker = db.transaction(async (tx) => {
+      await lockBindingProjectScope(tx, [project.id]);
+      blockerPid.resolve(await transactionBackendPid(tx));
+      blockerReady.resolve();
+      await releaseScope.promise;
+    });
+    let finalizeRequest: Promise<Response> | undefined;
+    try {
+      await blockerReady.promise;
+      finalizeRequest = app.request(
+        `/api/share/project/${link.token}/asset/finalize`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ownerType: "task_comment",
+            ownerId: task.id,
+            key: ticket.key,
+            filename: "revoked-race.png",
+            contentType: "image/png",
+            size: 100,
+          }),
+        },
+      );
+      await waitForSqlLockWaiter(
+        "pg_advisory_xact_lock",
+        await blockerPid.promise,
+      );
+      await db
+        .update(schema.shareLinkTable)
+        .set({ revokedAt: new Date() })
+        .where(eq(schema.shareLinkTable.id, link.id));
+      releaseScope.resolve();
+      await blocker;
+      const response = await finalizeRequest;
+      expect(response.status).toBe(404);
+      const [asset] = await db
+        .select({ id: schema.assetTable.id })
+        .from(schema.assetTable)
+        .where(eq(schema.assetTable.objectKey, ticket.key));
+      expect(asset).toBeUndefined();
+    } finally {
+      releaseScope.resolve();
+      await blocker;
+      await finalizeRequest?.catch(() => {});
+    }
+  }, 20_000);
+
+  it("does not delete a task-share asset when stale full-share cleanup loses the race", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const task = await seedTask(project.id, {
+      title: "Cross-share cleanup race",
+    });
+    mockAuthenticatedSession(admin.user);
+    let { app } = createApp();
+    const fullLink = await createLink(app, "project", project.id, "full");
+    const taskLink = await createLink(app, "task", task.id, "edit");
+    const ticketResponse = await app.request(
+      `/api/share/project/${fullLink.token}/asset/upload-ticket`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_description",
+          ownerId: task.id,
+          filename: "cross-share.png",
+          contentType: "image/png",
+          size: 100,
+        }),
+      },
+    );
+    expect(ticketResponse.status).toBe(200);
+    const ticket = (await ticketResponse.json()) as { key: string };
+    mockAnonymousSession();
+    ({ app } = createApp());
+
+    const fullMetaReached = deferred();
+    const releaseFullMeta = deferred();
+    storageMocks.getPrivateObjectMeta
+      .mockImplementationOnce(async () => {
+        fullMetaReached.resolve();
+        await releaseFullMeta.promise;
+        return { contentType: "image/png", contentLength: 101 };
+      })
+      .mockImplementationOnce(async () => ({
+        contentType: "image/png",
+        contentLength: 100,
+      }));
+
+    let fullFinalize: Promise<Response> | undefined;
+    try {
+      fullFinalize = app.request(
+        `/api/share/project/${fullLink.token}/asset/finalize`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ownerType: "task_description",
+            ownerId: task.id,
+            key: ticket.key,
+            filename: "cross-share.png",
+            contentType: "image/png",
+            size: 100,
+          }),
+        },
+      );
+      await fullMetaReached.promise;
+      const taskFinalize = await app.request(
+        `/api/share/task/${taskLink.token}/asset/finalize`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ownerType: "task_description",
+            ownerId: task.id,
+            key: ticket.key,
+            filename: "cross-share.png",
+            contentType: "image/png",
+            size: 100,
+          }),
+        },
+      );
+      expect(taskFinalize.status).toBe(200);
+      releaseFullMeta.resolve();
+      const rejectedFullFinalize = await fullFinalize;
+      expect(rejectedFullFinalize.status).toBe(400);
+      expect(storageMocks.deleteS3Object).not.toHaveBeenCalled();
+      const [asset] = await db
+        .select({ id: schema.assetTable.id })
+        .from(schema.assetTable)
+        .where(eq(schema.assetTable.objectKey, ticket.key));
+      expect(asset).toBeDefined();
+    } finally {
+      releaseFullMeta.resolve();
+      await fullFinalize?.catch(() => {});
+    }
+  }, 20_000);
+
+  it("keeps the cleanup fence after its originating share link is deleted", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const task = await seedTask(project.id, {
+      title: "Cleanup marker lifecycle",
+    });
+    mockAuthenticatedSession(admin.user);
+    let { app } = createApp();
+    const taskLink = await createLink(app, "task", task.id, "edit");
+    const fullLink = await createLink(app, "project", project.id, "full");
+    const ticketResponse = await app.request(
+      `/api/share/task/${taskLink.token}/asset/upload-ticket`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_description",
+          ownerId: task.id,
+          filename: "marker-lifecycle.png",
+          contentType: "image/png",
+          size: 100,
+        }),
+      },
+    );
+    expect(ticketResponse.status).toBe(200);
+    const ticket = (await ticketResponse.json()) as { key: string };
+    mockAnonymousSession();
+    ({ app } = createApp());
+    storageMocks.getPrivateObjectMeta.mockResolvedValueOnce({
+      contentType: "image/png",
+      contentLength: 101,
+    });
+
+    const deleteStarted = deferred();
+    const releaseDelete = deferred();
+    const deleteFinished = deferred();
+    let deleteCalls = 0;
+    storageMocks.deleteS3Object.mockImplementation(async () => {
+      deleteCalls += 1;
+      if (deleteCalls === 1) {
+        deleteStarted.resolve();
+        await releaseDelete.promise;
+        deleteFinished.resolve();
+      }
+    });
+
+    const rejectedTaskFinalize = await app.request(
+      `/api/share/task/${taskLink.token}/asset/finalize`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_description",
+          ownerId: task.id,
+          key: ticket.key,
+          filename: "marker-lifecycle.png",
+          contentType: "image/png",
+          size: 100,
+        }),
+      },
+    );
+    expect(rejectedTaskFinalize.status).toBe(400);
+    await deleteStarted.promise;
+
+    await db
+      .delete(schema.shareLinkTable)
+      .where(eq(schema.shareLinkTable.id, taskLink.id));
+    const [durableMarker] = await db
+      .select({ objectKey: schema.shareUploadCleanupTable.objectKey })
+      .from(schema.shareUploadCleanupTable)
+      .where(eq(schema.shareUploadCleanupTable.objectKey, ticket.key));
+    expect(durableMarker?.objectKey).toBe(ticket.key);
+
+    storageMocks.getPrivateObjectMeta.mockResolvedValue({
+      contentType: "image/png",
+      contentLength: 100,
+    });
+    const rejectedFullFinalize = await app.request(
+      `/api/share/project/${fullLink.token}/asset/finalize`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_description",
+          ownerId: task.id,
+          key: ticket.key,
+          filename: "marker-lifecycle.png",
+          contentType: "image/png",
+          size: 100,
+        }),
+      },
+    );
+    expect(rejectedFullFinalize.status).toBe(409);
+
+    mockAuthenticatedSession(admin.user);
+    const { app: authenticatedApp } = createApp();
+    const rejectedAuthenticatedFinalize = await authenticatedApp.request(
+      "/api/content-asset/finalize",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_description",
+          ownerId: task.id,
+          key: ticket.key,
+          filename: "marker-lifecycle.png",
+          contentType: "image/png",
+          size: 100,
+        }),
+      },
+    );
+    expect(rejectedAuthenticatedFinalize.status).toBe(409);
+
+    releaseDelete.resolve();
+    await deleteFinished.promise;
+    const [asset] = await db
+      .select({ id: schema.assetTable.id })
+      .from(schema.assetTable)
+      .where(eq(schema.assetTable.objectKey, ticket.key));
+    expect(asset).toBeUndefined();
+    expect(durableMarker?.objectKey).toBe(ticket.key);
+  }, 20_000);
+
+  it("does not let stale task-share cleanup delete an authenticated asset", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const task = await seedTask(project.id, {
+      title: "Authenticated asset race",
+    });
+    mockAuthenticatedSession(admin.user);
+    let { app } = createApp();
+    const link = await createLink(app, "task", task.id, "edit");
+    const ticketResponse = await app.request(
+      `/api/share/task/${link.token}/asset/upload-ticket`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_description",
+          ownerId: task.id,
+          filename: "authenticated-race.png",
+          contentType: "image/png",
+          size: 100,
+        }),
+      },
+    );
+    expect(ticketResponse.status).toBe(200);
+    const ticket = (await ticketResponse.json()) as { key: string };
+
+    const authenticatedFinalize = await app.request(
+      "/api/content-asset/finalize",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_description",
+          ownerId: task.id,
+          key: ticket.key,
+          filename: "authenticated-race.png",
+          contentType: "image/png",
+          size: 100,
+        }),
+      },
+    );
+    expect(authenticatedFinalize.status).toBe(200);
+
+    mockAnonymousSession();
+    ({ app } = createApp());
+    storageMocks.deleteS3Object.mockClear();
+    storageMocks.getPrivateObjectMeta.mockResolvedValueOnce({
+      contentType: "image/png",
+      contentLength: 101,
+    });
+    const staleShareFinalize = await app.request(
+      `/api/share/task/${link.token}/asset/finalize`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_description",
+          ownerId: task.id,
+          key: ticket.key,
+          filename: "authenticated-race.png",
+          contentType: "image/png",
+          size: 100,
+        }),
+      },
+    );
+    expect(staleShareFinalize.status).toBe(400);
+    expect(storageMocks.deleteS3Object).not.toHaveBeenCalled();
+    const [asset] = await db
+      .select({ id: schema.assetTable.id })
+      .from(schema.assetTable)
+      .where(eq(schema.assetTable.objectKey, ticket.key));
+    expect(asset).toBeDefined();
+  }, 15_000);
+
+  it("does not let task-share cleanup delete an authenticated finalized asset", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const task = await seedTask(project.id, {
+      title: "Auth/share cleanup race",
+    });
+    mockAuthenticatedSession(admin.user);
+    let { app } = createApp();
+    const link = await createLink(app, "task", task.id, "edit");
+    const ticketResponse = await app.request(
+      `/api/share/task/${link.token}/asset/upload-ticket`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_description",
+          ownerId: task.id,
+          filename: "auth-share-race.png",
+          contentType: "image/png",
+          size: 100,
+        }),
+      },
+    );
+    expect(ticketResponse.status).toBe(200);
+    const ticket = (await ticketResponse.json()) as { key: string };
+
+    const authenticatedFinalize = await app.request(
+      "/api/content-asset/finalize",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_description",
+          ownerId: task.id,
+          key: ticket.key,
+          filename: "auth-share-race.png",
+          contentType: "image/png",
+          size: 100,
+        }),
+      },
+    );
+    expect(authenticatedFinalize.status).toBe(200);
+
+    mockAnonymousSession();
+    ({ app } = createApp());
+    storageMocks.deleteS3Object.mockClear();
+    storageMocks.getPrivateObjectMeta.mockResolvedValueOnce({
+      contentType: "image/png",
+      contentLength: 101,
+    });
+    const staleShareFinalize = await app.request(
+      `/api/share/task/${link.token}/asset/finalize`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_description",
+          ownerId: task.id,
+          key: ticket.key,
+          filename: "auth-share-race.png",
+          contentType: "image/png",
+          size: 100,
+        }),
+      },
+    );
+    expect(staleShareFinalize.status).toBe(400);
+    expect(storageMocks.deleteS3Object).not.toHaveBeenCalled();
+    const [asset] = await db
+      .select({ id: schema.assetTable.id })
+      .from(schema.assetTable)
+      .where(eq(schema.assetTable.objectKey, ticket.key));
+    expect(asset).toBeDefined();
+  }, 20_000);
+
+  it("fences orphan cleanup without blocking comments or authenticated finalize", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const task = await seedTask(project.id, { title: "Orphan cleanup fence" });
+    const [asset] = await db
+      .insert(schema.assetTable)
+      .values({
+        workspaceId: admin.workspace.id,
+        projectId: project.id,
+        taskId: task.id,
+        documentId: null,
+        goalCheckinId: null,
+        objectKey: `workspace/${admin.workspace.id}/content/task_description/${task.id}/orphan.png`,
+        filename: "orphan.png",
+        mimeType: "image/png",
+        size: 100,
+        kind: "image",
+        surface: "description",
+        createdBy: null,
+      })
+      .returning({
+        id: schema.assetTable.id,
+        objectKey: schema.assetTable.objectKey,
+      });
+    if (!asset) throw new Error("Orphan asset fixture failed");
+    const oldContent = `![orphan](/asset/${asset.id})`;
+    const [existingComment] = await db
+      .insert(schema.activityTable)
+      .values({
+        taskId: task.id,
+        type: "comment",
+        userId: admin.user.id,
+        content: "No asset reference yet",
+      })
+      .returning({ id: schema.activityTable.id });
+    if (!existingComment) throw new Error("Comment fixture failed");
+    await db
+      .update(schema.taskTable)
+      .set({ description: "reference removed" })
+      .where(eq(schema.taskTable.id, task.id));
+
+    mockAuthenticatedSession(admin.user);
+    let { app } = createApp();
+    const link = await createLink(app, "task", task.id, "edit");
+    mockAnonymousSession();
+    ({ app } = createApp());
+
+    const deleteStarted = deferred();
+    const releaseS3Delete = deferred();
+    storageMocks.deleteS3Object.mockImplementationOnce(async () => {
+      deleteStarted.resolve();
+      await releaseS3Delete.promise;
+    });
+    let cleanup: Promise<void> | undefined;
+    try {
+      cleanup = deleteOrphanedAssets(oldContent, "reference removed", {
+        taskId: task.id,
+      });
+      await deleteStarted.promise;
+
+      const comment = await app.request(
+        `/api/share/task/${link.token}/task/${task.id}/comments`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ content: "Comment during staged cleanup" }),
+        },
+      );
+      expect(comment.status).toBe(200);
+
+      mockAuthenticatedSession(admin.user);
+      const { app: authenticatedApp } = createApp();
+      const staleCommentUpdate = await authenticatedApp.request(
+        "/api/activity/comment",
+        {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            activityId: existingComment.id,
+            comment: oldContent,
+          }),
+        },
+      );
+      expect(staleCommentUpdate.status).toBe(409);
+      const finalized = await authenticatedApp.request(
+        "/api/content-asset/finalize",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ownerType: "task_description",
+            ownerId: task.id,
+            key: `workspace/${admin.workspace.id}/content/task_description/${task.id}/orphan.png`,
+            filename: "orphan.png",
+            contentType: "image/png",
+            size: 100,
+          }),
+        },
+      );
+      expect(finalized.status).toBe(409);
+      const [marker] = await db
+        .select({ objectKey: schema.shareUploadCleanupTable.objectKey })
+        .from(schema.shareUploadCleanupTable)
+        .where(eq(schema.shareUploadCleanupTable.objectKey, asset.objectKey));
+      expect(marker?.objectKey).toBe(asset.objectKey);
+    } finally {
+      releaseS3Delete.resolve();
+      await cleanup;
+    }
+  }, 20_000);
+
+  it("does not clean up staged objects after a task-share owner is detached", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const root = await seedTask(project.id, { title: "Cleanup race root" });
+    const child = await seedTask(project.id, { title: "Cleanup race child" });
+    await db.insert(schema.taskRelationTable).values({
+      sourceTaskId: root.id,
+      targetTaskId: child.id,
+      relationType: "subtask",
+      position: 0,
+    });
+
+    mockAuthenticatedSession(admin.user);
+    let { app } = createApp();
+    const link = await createLink(app, "task", root.id, "edit");
+    const ticketResponse = await app.request(
+      `/api/share/task/${link.token}/asset/upload-ticket`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_description",
+          ownerId: child.id,
+          filename: "stale-scope.png",
+          contentType: "image/png",
+          size: 100,
+        }),
+      },
+    );
+    expect(ticketResponse.status).toBe(200);
+    const ticket = (await ticketResponse.json()) as { key: string };
+    mockAnonymousSession();
+    ({ app } = createApp());
+
+    const metaReached = deferred();
+    const releaseMeta = deferred();
+    storageMocks.getPrivateObjectMeta.mockImplementationOnce(async () => {
+      metaReached.resolve();
+      await releaseMeta.promise;
+      return { contentType: "image/png", contentLength: 101 };
+    });
+    const detachReady = deferred();
+    const detachPid = deferred<number>();
+    const releaseDetach = deferred();
+    let detaching: Promise<void> | undefined;
+    let finalizeRequest: Promise<Response> | undefined;
+    try {
+      finalizeRequest = app.request(
+        `/api/share/task/${link.token}/asset/finalize`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ownerType: "task_description",
+            ownerId: child.id,
+            key: ticket.key,
+            filename: "stale-scope.png",
+            contentType: "image/png",
+            size: 100,
+          }),
+        },
+      );
+      await metaReached.promise;
+      detaching = db.transaction(async (tx) => {
+        await lockBindingProjectScope(tx, [project.id]);
+        detachPid.resolve(await transactionBackendPid(tx));
+        const [lockedRoot] = await tx
+          .select({ contentRevision: schema.taskTable.contentRevision })
+          .from(schema.taskTable)
+          .where(eq(schema.taskTable.id, root.id))
+          .for("update")
+          .limit(1);
+        const [edge] = await tx
+          .select({ id: schema.taskRelationTable.id })
+          .from(schema.taskRelationTable)
+          .where(
+            and(
+              eq(schema.taskRelationTable.sourceTaskId, root.id),
+              eq(schema.taskRelationTable.targetTaskId, child.id),
+              eq(schema.taskRelationTable.relationType, "subtask"),
+            ),
+          )
+          .for("update")
+          .limit(1);
+        if (!lockedRoot || !edge) throw new Error("Detach fixture missing");
+        await tx
+          .delete(schema.taskRelationTable)
+          .where(eq(schema.taskRelationTable.id, edge.id));
+        await tx
+          .update(schema.taskTable)
+          .set({ contentRevision: lockedRoot.contentRevision + 1 })
+          .where(eq(schema.taskTable.id, root.id));
+        detachReady.resolve();
+        await releaseDetach.promise;
+      });
+      await detachReady.promise;
+      releaseMeta.resolve();
+      await waitForSqlLockWaiter(
+        "pg_advisory_xact_lock",
+        await detachPid.promise,
+      );
+      releaseDetach.resolve();
+      await detaching;
+      const response = await finalizeRequest;
+      expect(response.status).toBe(400);
+      expect(storageMocks.deleteS3Object).not.toHaveBeenCalled();
+    } finally {
+      releaseMeta.resolve();
+      releaseDetach.resolve();
+      await detaching;
+      await finalizeRequest?.catch(() => {});
+    }
+  }, 20_000);
 
   it("shares labels and safe subtask preview on full-project board cards", async () => {
     const admin = await createWorkspaceMember({ role: "admin" });
@@ -977,7 +1975,14 @@ describe("API integration: full project share capability", () => {
     await seedTaskRun(project.id, controlled.id);
 
     await Promise.all(
-      [first, moving, last, destination, destinationNullPosition, controlled].map((task, index) =>
+      [
+        first,
+        moving,
+        last,
+        destination,
+        destinationNullPosition,
+        controlled,
+      ].map((task, index) =>
         db
           .update(schema.taskTable)
           .set({ position: index })
@@ -1131,7 +2136,9 @@ describe("API integration: full project share capability", () => {
       workspaceId: admin.workspace.id,
     });
     const guestTask = await seedTask(project.id, { title: "guest move" });
-    const ownerTask = await seedTask(project.id, { title: "owner status change" });
+    const ownerTask = await seedTask(project.id, {
+      title: "owner status change",
+    });
     const destination = await seedTask(project.id, {
       title: "existing destination",
       status: "in-progress",
@@ -1242,7 +2249,9 @@ describe("API integration: full project share capability", () => {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             orderedTargetTaskIds: [child.id],
-            expectedParentContentRevision: await getTaskContentRevision(parent.id),
+            expectedParentContentRevision: await getTaskContentRevision(
+              parent.id,
+            ),
           }),
         },
       );
@@ -1265,7 +2274,10 @@ describe("API integration: full project share capability", () => {
       await barrier.secondAttempted;
       barrier.release();
 
-      const [reorderResponse, moveResponse] = await Promise.all([reorder, move]);
+      const [reorderResponse, moveResponse] = await Promise.all([
+        reorder,
+        move,
+      ]);
       expect(reorderResponse.status).toBe(200);
       expect(moveResponse.status).toBe(200);
     } finally {
@@ -1274,7 +2286,10 @@ describe("API integration: full project share capability", () => {
     }
 
     const [movedChild] = await db
-      .select({ status: schema.taskTable.status, position: schema.taskTable.position })
+      .select({
+        status: schema.taskTable.status,
+        position: schema.taskTable.position,
+      })
       .from(schema.taskTable)
       .where(eq(schema.taskTable.id, child.id));
     expect(movedChild?.status).toBe("in-progress");
@@ -1428,17 +2443,14 @@ describe("API integration: full project share capability", () => {
     };
 
     const update = await addRunAfterPrecheck(updateTask.id, async () =>
-      app.request(
-        `/api/share/project/${link.token}/task/${updateTask.id}`,
-        {
-          method: "PUT",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            priority: "high",
-            expectedContentRevision: await getTaskContentRevision(updateTask.id),
-          }),
-        },
-      ),
+      app.request(`/api/share/project/${link.token}/task/${updateTask.id}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          priority: "high",
+          expectedContentRevision: await getTaskContentRevision(updateTask.id),
+        }),
+      }),
     );
     expect(update.status).toBe(403);
     const [unchangedTask] = await db
@@ -1504,7 +2516,7 @@ describe("API integration: full project share capability", () => {
       }),
     );
     expect(finalize.status).toBe(403);
-    expect(storageMocks.deleteS3Object).toHaveBeenCalledOnce();
+    expect(storageMocks.deleteS3Object).not.toHaveBeenCalled();
     const [assetCount] = await db
       .select({ count: sql<number>`count(*)` })
       .from(schema.assetTable)
@@ -1586,7 +2598,7 @@ describe("API integration: full project share capability", () => {
       const createBody = await createResponse.text();
       expect(createResponse.status, createBody).toBe(403);
       expect(uploadResponse.status).toBe(403);
-      expect(storageMocks.deleteS3Object).toHaveBeenCalledWith(stagedKey);
+      expect(storageMocks.deleteS3Object).not.toHaveBeenCalled();
     } finally {
       barrier.release();
       barrier.reset();
@@ -2418,9 +3430,12 @@ describe("API integration: full project share capability", () => {
     expect(createResponse.status).toBe(404);
 
     const deleteResponse = await moveDuringPrecheck(2, deleteTarget.id, () =>
-      app.request(`/api/share/project/${link.token}/relation/${relationToDelete.id}`, {
-        method: "DELETE",
-      }),
+      app.request(
+        `/api/share/project/${link.token}/relation/${relationToDelete.id}`,
+        {
+          method: "DELETE",
+        },
+      ),
     );
     expect(deleteResponse.status).toBe(404);
     const [remainingRelation] = await db
@@ -2437,7 +3452,9 @@ describe("API integration: full project share capability", () => {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             orderedTargetTaskIds: [child.id],
-            expectedParentContentRevision: await getTaskContentRevision(parent.id),
+            expectedParentContentRevision: await getTaskContentRevision(
+              parent.id,
+            ),
           }),
         },
       ),
@@ -2623,6 +3640,189 @@ describe("API integration: full project share capability", () => {
     expect(Number(count?.count)).toBe(20);
   }, 15_000);
 
+  it("serializes task-share and full-share finalization under the per-resource cap", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const task = await seedTask(project.id);
+    await db.insert(schema.assetTable).values(
+      Array.from({ length: 19 }, (_, index) => ({
+        workspaceId: admin.workspace.id,
+        projectId: project.id,
+        taskId: task.id,
+        objectKey: `workspace/${admin.workspace.id}/content/task_comment/${task.id}/existing-${index}.png`,
+        filename: `existing-${index}.png`,
+        mimeType: "image/png",
+        size: 10,
+        surface: "comment",
+      })),
+    );
+
+    mockAuthenticatedSession(admin.user);
+    let { app } = createApp();
+    const taskLink = await createLink(app, "task", task.id, "edit");
+    const fullLink = await createLink(app, "project", project.id, "full");
+    mockAnonymousSession();
+    ({ app } = createApp());
+
+    const finalizeTask = (key: string) =>
+      app.request(`/api/share/task/${taskLink.token}/asset/finalize`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_comment",
+          ownerId: task.id,
+          key,
+          filename: `${key}.png`,
+          contentType: "image/png",
+          size: 100,
+        }),
+      });
+    const finalizeFull = (key: string) =>
+      app.request(`/api/share/project/${fullLink.token}/asset/finalize`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_comment",
+          ownerId: task.id,
+          key,
+          filename: `${key}.png`,
+          contentType: "image/png",
+          size: 100,
+        }),
+      });
+    let releasePrecheckPair = () => {};
+    const precheckPair = new Promise<void>((resolve) => {
+      releasePrecheckPair = resolve;
+    });
+    resourceCountRace.enabled = true;
+    resourceCountRace.calls = 0;
+    resourceCountRace.precheckCounts = [];
+    resourceCountRace.transactionCounts = [];
+    resourceCountRace.waitForPair = async () => {
+      resourceCountRace.calls += 1;
+      if (resourceCountRace.calls === 2) releasePrecheckPair();
+      await precheckPair;
+    };
+    let responses: Response[];
+    try {
+      responses = await Promise.all([
+        finalizeTask(
+          `workspace/${admin.workspace.id}/content/task_comment/${task.id}/task-link.png`,
+        ),
+        finalizeFull(
+          `workspace/${admin.workspace.id}/content/task_comment/${task.id}/full-link.png`,
+        ),
+      ]);
+    } finally {
+      resourceCountRace.enabled = false;
+      resourceCountRace.waitForPair = null;
+    }
+
+    expect(resourceCountRace.precheckCounts).toEqual([19, 19]);
+    expect(resourceCountRace.transactionCounts.sort((a, b) => a - b)).toEqual([
+      19, 20,
+    ]);
+    expect(responses.map((response) => response.status).sort()).toEqual([
+      200, 400,
+    ]);
+    const [count] = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(schema.assetTable)
+      .where(eq(schema.assetTable.taskId, task.id));
+    expect(Number(count?.count)).toBe(20);
+  }, 15_000);
+
+  it("rechecks task-share byte quota inside serialized finalization", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const task = await seedTask(project.id);
+    mockAuthenticatedSession(admin.user);
+    let { app } = createApp();
+    const link = await createLink(app, "task", task.id, "edit");
+    const [existingAsset] = await db
+      .insert(schema.assetTable)
+      .values({
+        workspaceId: admin.workspace.id,
+        projectId: project.id,
+        taskId: task.id,
+        objectKey: `workspace/${admin.workspace.id}/content/task_comment/${task.id}/existing-large.pdf`,
+        filename: "existing-large.pdf",
+        mimeType: "application/pdf",
+        size: 98 * 1024 * 1024,
+        surface: "comment",
+      })
+      .returning({ id: schema.assetTable.id });
+    if (!existingAsset) throw new Error("Existing quota asset fixture failed");
+    await db.insert(schema.shareActionAuditTable).values({
+      shareLinkId: link.id,
+      resourceType: "task",
+      resourceId: existingAsset.id,
+      action: "asset.finalize",
+    });
+
+    mockAnonymousSession();
+    ({ app } = createApp());
+    const uploadBytes = 1.5 * 1024 * 1024;
+    storageMocks.getPrivateObjectMeta.mockResolvedValue({
+      contentType: "application/pdf",
+      contentLength: uploadBytes,
+    });
+    const finalize = (key: string) =>
+      app.request(`/api/share/task/${link.token}/asset/finalize`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ownerType: "task_comment",
+          ownerId: task.id,
+          key,
+          filename: `${key}.pdf`,
+          contentType: "application/pdf",
+          size: uploadBytes,
+        }),
+      });
+    let releasePrecheckPair = () => {};
+    const precheckPair = new Promise<void>((resolve) => {
+      releasePrecheckPair = resolve;
+    });
+    resourceCountRace.enabled = true;
+    resourceCountRace.calls = 0;
+    resourceCountRace.precheckCounts = [];
+    resourceCountRace.transactionCounts = [];
+    resourceCountRace.waitForPair = async () => {
+      resourceCountRace.calls += 1;
+      if (resourceCountRace.calls === 2) releasePrecheckPair();
+      await precheckPair;
+    };
+    let responses: Response[];
+    try {
+      responses = await Promise.all([
+        finalize(
+          `workspace/${admin.workspace.id}/content/task_comment/${task.id}/first.pdf`,
+        ),
+        finalize(
+          `workspace/${admin.workspace.id}/content/task_comment/${task.id}/second.pdf`,
+        ),
+      ]);
+    } finally {
+      resourceCountRace.enabled = false;
+      resourceCountRace.waitForPair = null;
+    }
+
+    expect(resourceCountRace.precheckCounts).toEqual([1, 1]);
+    expect(resourceCountRace.transactionCounts.sort((a, b) => a - b)).toEqual([
+      1, 2,
+    ]);
+    expect(responses.map((response) => response.status).sort()).toEqual([
+      200, 400,
+    ]);
+    const usage = await getFullLinkUploadUsage({ shareLinkId: link.id });
+    expect(usage.totalSize).toBe(98 * 1024 * 1024 + uploadBytes);
+  }, 15_000);
+
   it("enforces the upload MIME allowlist, size cap, and actual-object verification", async () => {
     const admin = await createWorkspaceMember({ role: "admin" });
     const { project } = await createProjectFixture({
@@ -2701,7 +3901,11 @@ describe("API integration: full project share capability", () => {
 
     storageMocks.deleteS3Object.mockClear();
     storageMocks.assertContentAssetKeyMatchesContext.mockReturnValueOnce(false);
-    const wrongScope = await finalize(100, "image/png", "other-resource/file.png");
+    const wrongScope = await finalize(
+      100,
+      "image/png",
+      "other-resource/file.png",
+    );
     expect(wrongScope.status).toBe(400);
     expect(storageMocks.deleteS3Object).not.toHaveBeenCalled();
 
@@ -2737,7 +3941,16 @@ describe("API integration: full project share capability", () => {
     storageMocks.getPrivateObjectPrefix.mockResolvedValue(
       new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
     );
-    const good = await finalize(100);
+    const freshKey = `workspace/${admin.workspace.id}/content/task_description/${task.id}/fresh-good.png`;
+    storageMocks.createContentAssetUploadUrl.mockResolvedValueOnce({
+      key: freshKey,
+      uploadUrl: "https://storage.example/put",
+      headers: { "Content-Type": "image/png" },
+    });
+    const freshTicket = await ticket("task_description", "image/png");
+    expect(freshTicket.status).toBe(200);
+    const freshUpload = (await freshTicket.json()) as { key: string };
+    const good = await finalize(100, "image/png", freshUpload.key);
     expect(good.status).toBe(200);
     const asset = (await good.json()) as { id: string; url: string };
     expect(asset.url).not.toContain(link.token);
@@ -2776,7 +3989,7 @@ describe("API integration: full project share capability", () => {
     expect(detailBody).toContain("/api/share/asset-ticket/");
 
     storageMocks.deleteS3Object.mockClear();
-    const duplicateFinalize = await finalize(100);
+    const duplicateFinalize = await finalize(100, "image/png", freshUpload.key);
     expect(duplicateFinalize.status).toBe(409);
     expect(storageMocks.deleteS3Object).not.toHaveBeenCalled();
   });
@@ -2941,10 +4154,26 @@ describe("API integration: full project share capability", () => {
     expect(readResponse.status).toBe(404);
   });
 
-  it("revokes project capabilities when the project is deleted", async () => {
+  it("revokes project capabilities and deletes project assets when deleted", async () => {
     const admin = await createWorkspaceMember({ role: "admin" });
     const { project } = await createProjectFixture({
       workspaceId: admin.workspace.id,
+    });
+    const task = await seedTask(project.id, { title: "Project delete asset" });
+    const objectKey = `workspace/${admin.workspace.id}/content/task_description/${task.id}/project-delete.png`;
+    await db.insert(schema.assetTable).values({
+      workspaceId: admin.workspace.id,
+      projectId: project.id,
+      taskId: task.id,
+      documentId: null,
+      goalCheckinId: null,
+      objectKey,
+      filename: "project-delete.png",
+      mimeType: "image/png",
+      size: 100,
+      kind: "image",
+      surface: "description",
+      createdBy: null,
     });
 
     mockAuthenticatedSession(admin.user);
@@ -2961,7 +4190,313 @@ describe("API integration: full project share capability", () => {
       .from(schema.shareLinkTable)
       .where(eq(schema.shareLinkTable.id, link.id));
     expect(revoked.revokedAt).not.toBeNull();
+    expect(storageMocks.deleteS3Object).toHaveBeenCalledWith(objectKey);
   });
+
+  it("locks project-bound goals before their assets during project deletion", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const [goal] = await db
+      .insert(schema.goalTable)
+      .values({
+        workspaceId: admin.workspace.id,
+        ownerUserId: admin.user.id,
+        name: "Project-delete lock-order goal",
+        visibility: "workspace",
+        projectId: project.id,
+      })
+      .returning();
+    if (!goal) throw new Error("Goal fixture failed to create");
+    const [checkin] = await db
+      .insert(schema.goalCheckinTable)
+      .values({
+        goalId: goal.id,
+        checkInDate: "2026-11-28",
+        completed: false,
+        note: "",
+      })
+      .returning();
+    if (!checkin) throw new Error("Goal check-in fixture failed to create");
+    const goalAssetKey = `workspace/${admin.workspace.id}/content/goal_checkin/${checkin.id}/note.png`;
+    const [asset] = await db
+      .insert(schema.assetTable)
+      .values({
+        workspaceId: admin.workspace.id,
+        projectId: project.id,
+        taskId: null,
+        documentId: null,
+        goalCheckinId: checkin.id,
+        objectKey: goalAssetKey,
+        filename: "note.png",
+        mimeType: "image/png",
+        size: 100,
+        kind: "image",
+        surface: "note",
+        createdBy: admin.user.id,
+      })
+      .returning({ id: schema.assetTable.id });
+    if (!asset) throw new Error("Goal asset fixture failed to create");
+
+    mockAuthenticatedSession(admin.user);
+    const { app } = createApp();
+    const goalPid = deferred<number>();
+    const goalLocked = deferred();
+    const acquireAsset = deferred();
+    const assetLocked = deferred();
+    const releaseGoal = deferred();
+    const goalTransaction = db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '2500ms'`);
+      await tx
+        .select({ id: schema.goalTable.id })
+        .from(schema.goalTable)
+        .where(eq(schema.goalTable.id, goal.id))
+        .for("update")
+        .limit(1);
+      goalPid.resolve(await transactionBackendPid(tx));
+      goalLocked.resolve();
+      await acquireAsset.promise;
+      await tx
+        .select({ id: schema.assetTable.id })
+        .from(schema.assetTable)
+        .where(eq(schema.assetTable.id, asset.id))
+        .for("update")
+        .limit(1);
+      assetLocked.resolve();
+      await releaseGoal.promise;
+    });
+    let projectDelete: Promise<Response> | undefined;
+    try {
+      await goalLocked.promise;
+      projectDelete = app.request(`/api/project/${project.id}`, {
+        method: "DELETE",
+      });
+      await waitForSqlLockWaiter("FOR UPDATE", await goalPid.promise);
+      acquireAsset.resolve();
+      const assetLockSucceeded = await Promise.race([
+        assetLocked.promise.then(() => true),
+        goalTransaction.then(
+          () => false,
+          () => false,
+        ),
+      ]);
+      expect(assetLockSucceeded).toBe(true);
+      releaseGoal.resolve();
+      await goalTransaction;
+      const response = await projectDelete;
+      expect(response.status).toBe(200);
+      const [remainingGoal] = await db
+        .select({ projectId: schema.goalTable.projectId })
+        .from(schema.goalTable)
+        .where(eq(schema.goalTable.id, goal.id));
+      expect(remainingGoal?.projectId).toBeNull();
+      const [remainingAsset] = await db
+        .select({ id: schema.assetTable.id })
+        .from(schema.assetTable)
+        .where(eq(schema.assetTable.objectKey, goalAssetKey));
+      expect(remainingAsset).toBeDefined();
+      expect(storageMocks.deleteS3Object).not.toHaveBeenCalledWith(
+        goalAssetKey,
+      );
+    } finally {
+      acquireAsset.resolve();
+      releaseGoal.resolve();
+      await goalTransaction.catch(() => {});
+      await projectDelete?.catch(() => {});
+    }
+  }, 20_000);
+
+  it.each(["task_comment", "document"] as const)(
+    "serializes project deletion before full-share %s finalization",
+    async (ownerType) => {
+      const admin = await createWorkspaceMember({ role: "admin" });
+      const { project } = await createProjectFixture({
+        workspaceId: admin.workspace.id,
+      });
+      const task = await seedTask(project.id);
+      const ownerId =
+        ownerType === "document"
+          ? (
+              await seedDocument(project.id, {
+                title: "Delete/finalize document",
+              })
+            ).id
+          : task.id;
+      mockAuthenticatedSession(admin.user);
+      let { app } = createApp();
+      const link = await createLink(app, "project", project.id, "full");
+      const ticketResponse = await app.request(
+        `/api/share/project/${link.token}/asset/upload-ticket`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ownerType,
+            ownerId,
+            filename: "delete-finalize.png",
+            contentType: "image/png",
+            size: 100,
+          }),
+        },
+      );
+      expect(ticketResponse.status).toBe(200);
+      const ticket = (await ticketResponse.json()) as { key: string };
+      mockAnonymousSession();
+      ({ app } = createApp());
+
+      const linkBlockerPid = deferred<number>();
+      const releaseLink = deferred();
+      const blockerReady = deferred();
+      const linkBlocker = db.transaction(async (tx) => {
+        await tx
+          .select({ id: schema.shareLinkTable.id })
+          .from(schema.shareLinkTable)
+          .where(eq(schema.shareLinkTable.id, link.id))
+          .for("update")
+          .limit(1);
+        linkBlockerPid.resolve(await transactionBackendPid(tx));
+        blockerReady.resolve();
+        await releaseLink.promise;
+      });
+      let finalizeRequest: Promise<Response> | undefined;
+      let deleteRequest: Promise<Response> | undefined;
+      try {
+        await blockerReady.promise;
+        finalizeRequest = app.request(
+          `/api/share/project/${link.token}/asset/finalize`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              ownerType,
+              ownerId,
+              key: ticket.key,
+              filename: "delete-finalize.png",
+              contentType: "image/png",
+              size: 100,
+            }),
+          },
+        );
+        const finalizerPid = await waitForSqlLockWaiter(
+          "FOR UPDATE",
+          await linkBlockerPid.promise,
+        );
+        mockAuthenticatedSession(admin.user);
+        const { app: deleteApp } = createApp();
+        deleteRequest = deleteApp.request(`/api/project/${project.id}`, {
+          method: "DELETE",
+        });
+        await waitForSqlLockWaiter("FOR UPDATE", finalizerPid);
+        releaseLink.resolve();
+        await linkBlocker;
+        const [finalized, deleted] = await Promise.all([
+          finalizeRequest,
+          deleteRequest,
+        ]);
+        expect(finalized.status).toBe(200);
+        expect(deleted.status).toBe(200);
+      } finally {
+        releaseLink.resolve();
+        await linkBlocker;
+        await finalizeRequest?.catch(() => {});
+        await deleteRequest?.catch(() => {});
+      }
+    },
+  );
+
+  it("locks document before assets against authenticated finalize", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const document = await seedDocument(project.id, {
+      title: "Document asset lock ordering",
+    });
+    const [existingAsset] = await db
+      .insert(schema.assetTable)
+      .values({
+        workspaceId: admin.workspace.id,
+        projectId: project.id,
+        taskId: null,
+        documentId: document.id,
+        goalCheckinId: null,
+        objectKey: `workspace/${admin.workspace.id}/content/document/${document.id}/existing.pdf`,
+        filename: "existing.pdf",
+        mimeType: "application/pdf",
+        size: 10,
+        kind: "attachment",
+        surface: "document",
+        createdBy: null,
+      })
+      .returning({ id: schema.assetTable.id });
+    if (!existingAsset) throw new Error("Document asset fixture failed");
+
+    mockAuthenticatedSession(admin.user);
+    let { app } = createApp();
+    const link = await createLink(app, "project", project.id, "full");
+    mockAnonymousSession();
+    ({ app } = createApp());
+
+    const assetBlockerPid = deferred<number>();
+    const blockerReady = deferred();
+    const releaseAsset = deferred();
+    const assetBlocker = db.transaction(async (tx) => {
+      await tx
+        .select({ id: schema.assetTable.id })
+        .from(schema.assetTable)
+        .where(eq(schema.assetTable.id, existingAsset.id))
+        .for("update")
+        .limit(1);
+      assetBlockerPid.resolve(await transactionBackendPid(tx));
+      blockerReady.resolve();
+      await releaseAsset.promise;
+    });
+    let deleteRequest: Promise<Response> | undefined;
+    let finalizeRequest: Promise<Response> | undefined;
+    try {
+      await blockerReady.promise;
+      deleteRequest = app.request(
+        `/api/share/project/${link.token}/document/${document.id}`,
+        { method: "DELETE" },
+      );
+      const deletePid = await waitForSqlLockWaiter(
+        'SELECT%FROM "asset"',
+        await assetBlockerPid.promise,
+      );
+      mockAuthenticatedSession(admin.user);
+      const { app: authenticatedApp } = createApp();
+      finalizeRequest = authenticatedApp.request(
+        "/api/content-asset/finalize",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ownerType: "document",
+            ownerId: document.id,
+            key: `workspace/${admin.workspace.id}/content/document/${document.id}/new.pdf`,
+            filename: "new.pdf",
+            contentType: "application/pdf",
+            size: 100,
+          }),
+        },
+      );
+      await waitForSqlLockWaiter("pg_advisory_xact_lock", deletePid);
+      releaseAsset.resolve();
+      await assetBlocker;
+      const [deleted, finalized] = await Promise.all([
+        deleteRequest,
+        finalizeRequest,
+      ]);
+      expect(deleted.status).toBe(200);
+      expect(finalized.status).toBe(404);
+    } finally {
+      releaseAsset.resolve();
+      await assetBlocker;
+      await deleteRequest?.catch(() => {});
+      await finalizeRequest?.catch(() => {});
+    }
+  }, 20_000);
 
   it("never exposes the full bearer token outside the authorized create response", async () => {
     const admin = await createWorkspaceMember({ role: "admin" });

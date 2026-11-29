@@ -39,8 +39,9 @@ export async function getFullLinkProject(
 
 export async function isProjectAgentControlledStrict(
   projectId: string,
+  executor: ShareQueryExecutor = db,
 ): Promise<boolean> {
-  const [manifest] = await db
+  const [manifest] = await executor
     .select({ id: schema.executionManifestTable.id })
     .from(schema.executionManifestTable)
     .where(eq(schema.executionManifestTable.projectId, projectId))
@@ -48,20 +49,23 @@ export async function isProjectAgentControlledStrict(
   return Boolean(manifest);
 }
 
-export async function isTaskAgentControlled(taskId: string): Promise<boolean> {
-  const [run] = await db
+export async function isTaskAgentControlled(
+  taskId: string,
+  executor: ShareQueryExecutor = db,
+): Promise<boolean> {
+  const [run] = await executor
     .select({ id: schema.taskRunTable.id })
     .from(schema.taskRunTable)
     .where(eq(schema.taskRunTable.taskId, taskId))
     .limit(1);
   if (run) return true;
-  const [schedule] = await db
+  const [schedule] = await executor
     .select({ id: schema.executionScheduleTable.id })
     .from(schema.executionScheduleTable)
     .where(eq(schema.executionScheduleTable.taskId, taskId))
     .limit(1);
   if (schedule) return true;
-  const [phaseCard] = await db
+  const [phaseCard] = await executor
     .select({ id: schema.executionPhaseCardTable.id })
     .from(schema.executionPhaseCardTable)
     .where(

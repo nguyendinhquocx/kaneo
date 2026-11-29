@@ -104,6 +104,7 @@ export async function resetTestDatabase() {
         "goal",
         "share_action_audit",
         "share_link",
+        "share_upload_cleanup",
         "execution_manifest",
         "agent_principal",
         "agent_session_presence",

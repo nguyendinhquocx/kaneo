@@ -1,5 +1,6 @@
 import { and, eq, max, or } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
+import { assertNoActiveBindingTreeTouchesTasks } from "../../agent-session/binding-scope-guard";
 import db from "../../database";
 import {
   projectTable,
@@ -8,6 +9,7 @@ import {
 } from "../../database/schema";
 import { publishEvent } from "../../events";
 import { assertTaskContentRevision } from "../../task/content-revision";
+import { lockBindingProjectScope } from "../../task/lock-binding-project-scope";
 
 async function createTaskRelation({
   sourceTaskId,
@@ -107,12 +109,34 @@ async function createTaskRelation({
             "expectedParentContentRevision is required for subtask relations",
         });
       }
-      const [lockedParent] = await tx
-        .select()
-        .from(taskTable)
-        .where(eq(taskTable.id, sourceTaskId))
-        .for("update")
-        .limit(1);
+      const projectIds = [sourceTask.projectId, targetTask.projectId];
+      await lockBindingProjectScope(tx, projectIds);
+      const lockedTasks = new Map<string, typeof taskTable.$inferSelect>();
+      for (const taskId of [...new Set([sourceTaskId, targetTaskId])].sort()) {
+        const [locked] = await tx
+          .select()
+          .from(taskTable)
+          .where(eq(taskTable.id, taskId))
+          .for("update")
+          .limit(1);
+        const snapshot = taskId === sourceTaskId ? sourceTask : targetTask;
+        if (!locked || locked.projectId !== snapshot.projectId) {
+          throw new HTTPException(409, {
+            message: "Task project changed; reload before creating relation",
+          });
+        }
+        lockedTasks.set(taskId, locked);
+      }
+      if (sourceTask.projectId !== targetTask.projectId) {
+        throw new HTTPException(409, {
+          message: "Subtask relations must stay inside one project",
+        });
+      }
+      await assertNoActiveBindingTreeTouchesTasks(tx, projectIds, [
+        sourceTaskId,
+        targetTaskId,
+      ]);
+      const lockedParent = lockedTasks.get(sourceTaskId);
       if (!lockedParent) {
         throw new HTTPException(404, { message: "Source task not found" });
       }

@@ -1,5 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import db from "../../database";
+import { assertContentAssetReferencesAvailable } from "../../storage/cleanup-assets";
+import { lockBindingProjectScope } from "../../task/lock-binding-project-scope";
 import {
   externalLinkTable,
   integrationTable,
@@ -149,18 +151,39 @@ async function migrateTaskLinks() {
       linksCreated++;
     }
 
-    const cleanedDescription = task.description
-      .replace(/\n\n---\n\n\*.*GitHub issue:.*\*/g, "")
-      .replace(/\n---\n<sub>Task:.*<\/sub>/g, "")
-      .trim();
+    const cleaned = await db.transaction(async (tx) => {
+      await lockBindingProjectScope(tx, [task.projectId]);
+      const [currentTask] = await tx
+        .select({
+          projectId: taskTable.projectId,
+          description: taskTable.description,
+        })
+        .from(taskTable)
+        .where(eq(taskTable.id, task.id))
+        .for("update")
+        .limit(1);
+      if (!currentTask || currentTask.projectId !== task.projectId)
+        return false;
 
-    if (cleanedDescription !== task.description) {
-      await db
+      const currentDescription = currentTask.description ?? "";
+      const cleanedDescription = currentDescription
+        .replace(/\n\n---\n\n\*.*GitHub issue:.*\*/g, "")
+        .replace(/\n---\n<sub>Task:.*<\/sub>/g, "")
+        .trim();
+      if (cleanedDescription === currentDescription) return false;
+
+      await assertContentAssetReferencesAvailable(
+        cleanedDescription,
+        { taskId: task.id },
+        tx,
+      );
+      await tx
         .update(taskTable)
         .set({ description: cleanedDescription || null })
         .where(eq(taskTable.id, task.id));
-      descriptionsUpdated++;
-    }
+      return true;
+    });
+    if (cleaned) descriptionsUpdated++;
   }
 
   console.log(`✓ Created ${linksCreated} external links`);

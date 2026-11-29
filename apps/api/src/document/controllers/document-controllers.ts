@@ -2,10 +2,14 @@ import { and, asc, eq, isNull } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../../database";
 import {
+  assertContentAssetReferencesAvailable,
+  assertNoAssetReferencesOnNewOwner,
   deleteOrphanedAssets,
   deleteS3Keys,
-  getDocumentAssetKeys,
 } from "../../storage/cleanup-assets";
+import { lockBindingProjectScope } from "../../task/lock-binding-project-scope";
+import { assertUserWorkspacePermission } from "../../utils/require-workspace-permission";
+import { validateWorkspaceAccess } from "../../utils/validate-workspace-access";
 
 // SPEC-2026-10-08-kaneo-workspace-collaboration T3: project documents are
 // plain Markdown entities with a CAS revision counter. Save conflicts are
@@ -17,6 +21,7 @@ export async function createDocument(
   content: string,
   userId: string | null,
 ) {
+  assertNoAssetReferencesOnNewOwner(content);
   const [document] = await db
     .insert(schema.documentTable)
     .values({
@@ -78,31 +83,44 @@ export async function updateDocument(
   expectedRevision: number,
 ) {
   const existing = await getDocument(documentId);
-  const [updated] = await db
-    .update(schema.documentTable)
-    .set({
-      title,
-      content,
-      revision: expectedRevision + 1,
-    })
-    .where(
-      and(
-        eq(schema.documentTable.id, documentId),
-        eq(schema.documentTable.revision, expectedRevision),
-      ),
-    )
-    .returning();
+  const result = await db.transaction(async (tx) => {
+    await lockBindingProjectScope(tx, [existing.projectId]);
+    const [lockedDocument] = await tx
+      .select()
+      .from(schema.documentTable)
+      .where(eq(schema.documentTable.id, documentId))
+      .for("update")
+      .limit(1);
+    if (!lockedDocument) {
+      throw new HTTPException(404, { message: "Document not found" });
+    }
+    await assertContentAssetReferencesAvailable(content, { documentId }, tx);
+    const [updated] = await tx
+      .update(schema.documentTable)
+      .set({
+        title,
+        content,
+        revision: expectedRevision + 1,
+      })
+      .where(
+        and(
+          eq(schema.documentTable.id, documentId),
+          eq(schema.documentTable.revision, expectedRevision),
+        ),
+      )
+      .returning();
+    if (!updated) {
+      throw new HTTPException(409, {
+        message: "Document was modified by someone else",
+      });
+    }
+    return { updated, oldContent: lockedDocument.content };
+  });
 
-  if (!updated) {
-    // Someone else saved first: report conflict and let the client re-fetch.
-    throw new HTTPException(409, {
-      message: "Document was modified by someone else",
-    });
-  }
-  void deleteOrphanedAssets(existing.content, content, {
+  void deleteOrphanedAssets(result.oldContent, content, {
     documentId,
   }).catch(() => {});
-  return updated;
+  return result.updated;
 }
 
 export async function archiveDocument(documentId: string) {
@@ -133,16 +151,64 @@ export async function unarchiveDocument(documentId: string) {
 
 // R2-T4: hard delete. Comments cascade via the document_comment FK; callers
 // gate this behind task:delete (workspace admin/owner).
-export async function deleteDocument(documentId: string) {
-  const assetKeys = await getDocumentAssetKeys(documentId);
-  const [deleted] = await db
-    .delete(schema.documentTable)
-    .where(eq(schema.documentTable.id, documentId))
-    .returning();
+export async function deleteDocument(
+  documentId: string,
+  userId: string,
+  apiKeyId?: string,
+) {
+  const result = await db.transaction(async (tx) => {
+    const [snapshot] = await tx
+      .select({ projectId: schema.documentTable.projectId })
+      .from(schema.documentTable)
+      .where(eq(schema.documentTable.id, documentId))
+      .limit(1);
+    if (!snapshot) {
+      throw new HTTPException(404, { message: "Document not found" });
+    }
+    await lockBindingProjectScope(tx, [snapshot.projectId]);
+    const [document] = await tx
+      .select({
+        id: schema.documentTable.id,
+        projectId: schema.documentTable.projectId,
+      })
+      .from(schema.documentTable)
+      .where(eq(schema.documentTable.id, documentId))
+      .for("update")
+      .limit(1);
+    if (!document || document.projectId !== snapshot.projectId) {
+      throw new HTTPException(404, { message: "Document not found" });
+    }
+    const [project] = await tx
+      .select({ workspaceId: schema.projectTable.workspaceId })
+      .from(schema.projectTable)
+      .where(eq(schema.projectTable.id, document.projectId))
+      .limit(1);
+    if (!project)
+      throw new HTTPException(404, { message: "Document not found" });
+    await validateWorkspaceAccess(userId, project.workspaceId, apiKeyId, tx, {
+      task: ["delete"],
+    });
+    await assertUserWorkspacePermission(
+      userId,
+      project.workspaceId,
+      { task: ["delete"] },
+      tx,
+    );
+    const assets = await tx
+      .select({ objectKey: schema.assetTable.objectKey })
+      .from(schema.assetTable)
+      .where(eq(schema.assetTable.documentId, documentId))
+      .for("update");
+    const [deleted] = await tx
+      .delete(schema.documentTable)
+      .where(eq(schema.documentTable.id, documentId))
+      .returning();
+    if (!deleted) {
+      throw new HTTPException(404, { message: "Document not found" });
+    }
+    return { deleted, assetKeys: assets.map((asset) => asset.objectKey) };
+  });
 
-  if (!deleted) {
-    throw new HTTPException(404, { message: "Document not found" });
-  }
-  void deleteS3Keys(assetKeys).catch(() => {});
-  return deleted;
+  void deleteS3Keys(result.assetKeys).catch(() => {});
+  return result.deleted;
 }

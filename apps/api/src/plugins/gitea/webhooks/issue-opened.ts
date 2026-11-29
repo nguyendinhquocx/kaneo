@@ -1,5 +1,6 @@
 import { and, eq, max } from "drizzle-orm";
 import db from "../../../database";
+import { assertNoAssetReferencesOnNewOwner } from "../../../storage/cleanup-assets";
 import { columnTable, projectTable, taskTable } from "../../../database/schema";
 import { publishEvent } from "../../../events";
 import { lockProjectTaskLanes } from "../../../task/lock-project-task-lanes";
@@ -131,10 +132,8 @@ export async function handleGiteaIssueOpened(
         number: nextTaskNumber,
       };
       if (priority) taskValues.priority = priority;
-      const [task] = await tx
-        .insert(taskTable)
-        .values(taskValues)
-        .returning();
+      assertNoAssetReferencesOnNewOwner(taskValues.description ?? "");
+      const [task] = await tx.insert(taskTable).values(taskValues).returning();
       return task;
     });
 

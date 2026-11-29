@@ -22,6 +22,7 @@ const project = new Hono<{
   Variables: {
     userId: string;
     workspaceId: string;
+    apiKey?: { id: string };
   };
 }>()
   .get(
@@ -197,7 +198,12 @@ const project = new Hono<{
     async (c) => {
       const { id } = c.req.valid("param");
       const workspaceId = c.get("workspaceId");
-      const deletedProject = await deleteProjectCtrl(id, workspaceId);
+      const deletedProject = await deleteProjectCtrl(
+        id,
+        workspaceId,
+        c.get("userId"),
+        c.get("apiKey")?.id,
+      );
       return c.json(deletedProject);
     },
   )

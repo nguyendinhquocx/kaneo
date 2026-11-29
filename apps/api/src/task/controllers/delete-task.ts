@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
+import { assertNoActiveBindingTreeTouchesTasks } from "../../agent-session/binding-scope-guard";
 import db from "../../database";
 import {
   assetTable,
@@ -8,11 +9,14 @@ import {
   taskRelationTable,
   taskRunTable,
   taskTable,
+  projectTable,
 } from "../../database/schema";
 import { publishEvent } from "../../events";
 import { assertBulkTaskIdsGuard } from "../../execution/phase-progress";
-import { lockProjectTaskLanes } from "../lock-project-task-lanes";
 import { deleteS3Keys } from "../../storage/cleanup-assets";
+import { assertUserWorkspacePermission } from "../../utils/require-workspace-permission";
+import { validateWorkspaceAccess } from "../../utils/validate-workspace-access";
+import { lockProjectTaskLanes } from "../lock-project-task-lanes";
 import getTask from "./get-task";
 
 const unsafeSubtaskTreeMessage =
@@ -24,6 +28,7 @@ async function deleteTask(
   taskId: string,
   currentUserId: string,
   actorIsAgent = false,
+  apiKeyId?: string,
 ) {
   // Keep the API response shape stable; the transaction below rechecks and
   // locks the row before deleting anything.
@@ -41,6 +46,25 @@ async function deleteTask(
     if (!lockedRoot || lockedRoot.projectId !== task.projectId) {
       throw new HTTPException(404, { message: "Task not found" });
     }
+    const [project] = await tx
+      .select({ workspaceId: projectTable.workspaceId })
+      .from(projectTable)
+      .where(eq(projectTable.id, lockedRoot.projectId))
+      .limit(1);
+    if (!project) throw new HTTPException(404, { message: "Task not found" });
+    await validateWorkspaceAccess(
+      currentUserId,
+      project.workspaceId,
+      apiKeyId,
+      tx,
+      { task: ["delete"] },
+    );
+    await assertUserWorkspacePermission(
+      currentUserId,
+      project.workspaceId,
+      { task: ["delete"] },
+      tx,
+    );
 
     const taskIds = new Set([lockedRoot.id]);
     // Only walk explicit subtask edges. Related/blocks links never imply
@@ -144,6 +168,11 @@ async function deleteTask(
     }
 
     const deletionIds = [...taskIds].sort();
+    await assertNoActiveBindingTreeTouchesTasks(
+      tx,
+      [lockedRoot.projectId],
+      deletionIds,
+    );
     // Task-scoped capability links anchored to any deleted card die with the
     // same transaction that deletes the cards.
     await tx

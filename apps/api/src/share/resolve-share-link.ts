@@ -87,6 +87,9 @@ export function linkGrantsPermission(
   );
 }
 
+type ShareTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+type ShareQueryExecutor = typeof db | ShareTransaction;
+
 export async function resolveShareLink(
   token: string,
   resourceType: ShareResourceType,
@@ -124,6 +127,72 @@ export async function resolveShareLink(
   }
 
   return link;
+}
+
+export async function lockCurrentShareLinkForWrite(
+  tx: ShareTransaction,
+  link: ResolvedShareLink,
+  requiredPermission: SharePermission,
+): Promise<ResolvedShareLink> {
+  const [currentLink] = await tx
+    .select()
+    .from(schema.shareLinkTable)
+    .where(eq(schema.shareLinkTable.id, link.id))
+    .for("update")
+    .limit(1);
+  if (
+    !currentLink ||
+    currentLink.revokedAt !== null ||
+    (currentLink.expiresAt !== null &&
+      currentLink.expiresAt.getTime() <= Date.now()) ||
+    currentLink.resourceType !== link.resourceType ||
+    currentLink.resourceId !== link.resourceId ||
+    !linkGrantsPermission(currentLink.permission, requiredPermission)
+  ) {
+    throw new HTTPException(404, { message: "Not found" });
+  }
+  return currentLink;
+}
+
+export async function hasShareUploadCleanupMarker(
+  executor: ShareQueryExecutor,
+  objectKey: string,
+): Promise<boolean> {
+  const [marker] = await executor
+    .select({ objectKey: schema.shareUploadCleanupTable.objectKey })
+    .from(schema.shareUploadCleanupTable)
+    .where(eq(schema.shareUploadCleanupTable.objectKey, objectKey))
+    .limit(1);
+  return Boolean(marker);
+}
+
+// Caller must hold the owner resource's shared serialization lock. This
+// low-level helper is also used when deleting an already-persisted orphan.
+export async function ensureShareUploadCleanupFence(
+  tx: ShareTransaction,
+  objectKey: string,
+): Promise<void> {
+  await tx
+    .insert(schema.shareUploadCleanupTable)
+    .values({ objectKey })
+    .onConflictDoNothing();
+}
+
+// Caller must hold the owner resource's shared serialization lock and have
+// revalidated the current link. The durable marker fences every later finalize
+// before the S3 DELETE runs outside the database transaction.
+export async function markShareUploadCleanupPending(
+  tx: ShareTransaction,
+  objectKey: string,
+): Promise<boolean> {
+  const [committedAsset] = await tx
+    .select({ id: schema.assetTable.id })
+    .from(schema.assetTable)
+    .where(eq(schema.assetTable.objectKey, objectKey))
+    .limit(1);
+  if (committedAsset) return false;
+  await ensureShareUploadCleanupFence(tx, objectKey);
+  return true;
 }
 
 // Metadata-only audit row for every public mutation. No raw token, no request

@@ -1,6 +1,7 @@
-import { asc, inArray } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
-import db, { schema } from "../database";
+import type db from "../database";
+import { schema } from "../database";
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -15,14 +16,16 @@ export async function lockProjectTaskLanes(
   const orderedIds = [...new Set(projectIds)].sort();
   if (orderedIds.length === 0) return;
 
-  const projects = await tx
-    .select({ id: schema.projectTable.id })
-    .from(schema.projectTable)
-    .where(inArray(schema.projectTable.id, orderedIds))
-    .orderBy(asc(schema.projectTable.id))
-    .for("update");
-
-  if (projects.length !== orderedIds.length) {
-    throw new HTTPException(404, { message: "Project not found" });
+  // Issue one row lock at a time in canonical order rather than depending on
+  // a multi-row query plan to acquire locks in the order of its result set.
+  for (const projectId of orderedIds) {
+    const [project] = await tx
+      .select({ id: schema.projectTable.id })
+      .from(schema.projectTable)
+      .where(eq(schema.projectTable.id, projectId))
+      .for("update")
+      .limit(1);
+    if (!project)
+      throw new HTTPException(404, { message: "Project not found" });
   }
 }

@@ -3,9 +3,10 @@ import { HTTPException } from "hono/http-exception";
 import db from "../../database";
 import { columnTable, taskTable, userTable } from "../../database/schema";
 import { publishEvent } from "../../events";
+import { assertNoAssetReferencesOnNewOwner } from "../../storage/cleanup-assets";
+import { lockProjectTaskLanes } from "../lock-project-task-lanes";
 import { assertTaskAssigneeInWorkspace } from "../validate-task-assignee";
 import { assertValidTaskStatus } from "../validate-task-fields";
-import { lockProjectTaskLanes } from "../lock-project-task-lanes";
 import { claimTaskNumber } from "./claim-task-numbers";
 
 async function createTask({
@@ -33,6 +34,7 @@ async function createTask({
 }) {
   const resolvedStatus = status || "to-do";
   const resolvedPriority = priority || "no-priority";
+  assertNoAssetReferencesOnNewOwner(description);
 
   await assertValidTaskStatus(resolvedStatus, projectId);
 

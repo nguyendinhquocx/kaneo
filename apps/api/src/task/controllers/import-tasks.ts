@@ -4,6 +4,7 @@ import db from "../../database";
 import { columnTable, projectTable, taskTable } from "../../database/schema";
 import { publishEvent } from "../../events";
 import { lockProjectTaskLanes } from "../lock-project-task-lanes";
+import { assertNoAssetReferencesOnNewOwner } from "../../storage/cleanup-assets";
 import { assertTaskAssigneeInWorkspace } from "../validate-task-assignee";
 import {
   coercePriority,
@@ -93,6 +94,7 @@ async function importTasks(
                 : eq(taskTable.status, status),
             ),
           );
+        assertNoAssetReferencesOnNewOwner(taskData.description || "");
         const [task] = await tx
           .insert(taskTable)
           .values({

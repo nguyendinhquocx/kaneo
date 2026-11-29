@@ -8,6 +8,7 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db from "../database";
+import { assertNoAssetReferencesOnNewOwner } from "../storage/cleanup-assets";
 import {
   columnTable,
   executionIdempotencyTable,
@@ -239,6 +240,7 @@ async function insertTaskRow(
     number: number;
   },
 ): Promise<typeof taskTable.$inferSelect> {
+  assertNoAssetReferencesOnNewOwner(input.description);
   const [task] = await tx
     .insert(taskTable)
     .values({

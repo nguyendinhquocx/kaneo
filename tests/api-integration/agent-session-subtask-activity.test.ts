@@ -1,6 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const storage = vi.hoisted(() => ({
+  deleteS3Object: vi.fn(async (_key: string) => {}),
+}));
+
+vi.mock("../../apps/api/src/storage/s3", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../../apps/api/src/storage/s3")>();
+  return { ...actual, deleteS3Object: storage.deleteS3Object };
+});
+
 import db, { schema } from "../../apps/api/src/database";
 import { createApp } from "../../apps/api/src/index";
 import { mockAuthenticatedSession } from "./helpers/auth";
@@ -10,6 +21,21 @@ import {
   createWorkspaceMember,
   seedSessionPresence,
 } from "./helpers/fixtures";
+
+async function waitForObjectDeletion(objectKey: string): Promise<void> {
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    if (
+      storage.deleteS3Object.mock.calls.some(
+        ([deletedKey]) => deletedKey === objectKey,
+      )
+    ) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`S3 cleanup did not receive ${objectKey}`);
+}
 
 type BindingContext = {
   bindingId: string;
@@ -220,6 +246,8 @@ function postSubtaskTool(
 describe("API integration: bound child Activity and comment delivery", () => {
   beforeEach(async () => {
     await resetTestDatabase();
+    storage.deleteS3Object.mockClear();
+    storage.deleteS3Object.mockResolvedValue(undefined);
   });
 
   it("reads only the bound child's detail and its direct-child summary", async () => {
@@ -596,7 +624,7 @@ describe("API integration: bound child Activity and comment delivery", () => {
     expect(result.delivery.commentTask).toEqual(result.delivery.parentTask);
   });
 
-  it("stales a queued child delivery when the child is deleted before claim", async () => {
+  it("stales a queued child delivery and fences child assets when deleted", async () => {
     const fixture = await setupBoundSubtask();
     const comment = await createCommentRow(
       fixture.child.id,
@@ -605,6 +633,21 @@ describe("API integration: bound child Activity and comment delivery", () => {
     );
     const queued = await queueComment(fixture, comment.id);
     expect(queued.status).toBe(200);
+    const objectKey = `workspace/${fixture.project.workspaceId}/content/task_comment/${fixture.child.id}/deleted-child.png`;
+    await db.insert(schema.assetTable).values({
+      workspaceId: fixture.project.workspaceId,
+      projectId: fixture.project.id,
+      taskId: fixture.child.id,
+      documentId: null,
+      goalCheckinId: null,
+      objectKey,
+      filename: "deleted-child.png",
+      mimeType: "image/png",
+      size: 10,
+      kind: "image",
+      surface: "comment",
+      createdBy: fixture.admin.user.id,
+    });
     const receipt = (await queued.json()) as {
       receipt: { deliveryId: string };
     };
@@ -626,6 +669,17 @@ describe("API integration: bound child Activity and comment delivery", () => {
       },
     );
     expect(deleted.status).toBe(200);
+    await waitForObjectDeletion(objectKey);
+    const [asset] = await db
+      .select({ id: schema.assetTable.id })
+      .from(schema.assetTable)
+      .where(eq(schema.assetTable.objectKey, objectKey));
+    expect(asset).toBeUndefined();
+    const [marker] = await db
+      .select({ objectKey: schema.shareUploadCleanupTable.objectKey })
+      .from(schema.shareUploadCleanupTable)
+      .where(eq(schema.shareUploadCleanupTable.objectKey, objectKey));
+    expect(marker?.objectKey).toBe(objectKey);
 
     const read = await postSubtaskTool(fixture, fixture.child.id, "get");
     const list = await postSubtaskTool(fixture, fixture.child.id, "comments");

@@ -1,5 +1,6 @@
 import { and, asc, eq, isNull, max } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
+import { assertNoActiveBindingTreeTouchesTasks } from "../../agent-session/binding-scope-guard";
 import db from "../../database";
 import {
   assetTable,
@@ -13,8 +14,8 @@ import {
   assertFinalTaskStatusGate,
   assertTaskMoveExecutionGate,
 } from "../../execution/finalization-gate";
-import { lockProjectTaskLanes } from "../lock-project-task-lanes";
 import { assertTaskContentRevision } from "../content-revision";
+import { lockProjectTaskLanes } from "../lock-project-task-lanes";
 import { claimTaskNumber } from "./claim-task-numbers";
 
 type DbOrTx = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -133,6 +134,11 @@ async function moveTask({
           message: "Task project changed; refresh and retry the move",
         });
       }
+      await assertNoActiveBindingTreeTouchesTasks(
+        tx,
+        [sourceSnapshot.projectId, destinationProjectId],
+        [taskId],
+      );
 
       // Cross-project move is an ordinary content edit: CAS + bump. Any
       // task-scoped share link anchored to this card dies with the move —

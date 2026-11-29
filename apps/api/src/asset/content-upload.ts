@@ -5,12 +5,17 @@ import { describeRoute, resolver, validator } from "hono-openapi";
 import * as v from "valibot";
 import db, { schema } from "../database";
 import { publishEvent } from "../events";
-import { phaseCardTaskGuard } from "../execution/phase-progress";
+import {
+  getPhaseCardContext,
+  phaseCardTaskGuard,
+  requestActorIsAgent,
+} from "../execution/phase-progress";
 import {
   canWriteGoal,
   getGoal,
   getGoalCheckin,
 } from "../goal/controllers/goal-controllers";
+import { hasShareUploadCleanupMarker } from "../share/resolve-share-link";
 import {
   assertContentAssetKeyMatchesContext,
   type ContentAssetOwnerType,
@@ -18,8 +23,12 @@ import {
   isImageContentType,
   validateTaskAssetUploadInput,
 } from "../storage/s3";
+import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
 import { normalizeApiServerUrl } from "../utils/openapi-spec";
-import { requireWorkspacePermission } from "../utils/require-workspace-permission";
+import {
+  assertUserWorkspacePermission,
+  requireWorkspacePermission,
+} from "../utils/require-workspace-permission";
 import { validateWorkspaceAccess } from "../utils/validate-workspace-access";
 
 const ownerTypeSchema = v.picklist([
@@ -70,6 +79,9 @@ type ContentAssetEnv = {
 };
 
 const contentAsset = new Hono<ContentAssetEnv>();
+type ContentUploadTransaction = Parameters<
+  Parameters<typeof db.transaction>[0]
+>[0];
 
 async function resolveUploadOwner(
   c: Context<ContentAssetEnv>,
@@ -192,6 +204,150 @@ async function resolveUploadOwner(
   return owner;
 }
 
+async function lockUploadOwnerForFinalize(
+  c: Context<ContentAssetEnv>,
+  tx: ContentUploadTransaction,
+  owner: UploadOwner,
+): Promise<UploadOwner> {
+  const apiKey = c.get("apiKey");
+  if (apiKey && !apiKey.permissions?.task?.includes("update")) {
+    throw new HTTPException(403, { message: "Insufficient API key scope" });
+  }
+
+  if (owner.taskId) {
+    const [task] = await tx
+      .select({
+        id: schema.taskTable.id,
+        projectId: schema.taskTable.projectId,
+      })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.id, owner.taskId))
+      .for("update")
+      .limit(1);
+    if (!task || task.projectId !== owner.projectId) {
+      throw new HTTPException(404, { message: "Content resource not found" });
+    }
+    const phaseContext = await getPhaseCardContext(tx, task.id);
+    if (phaseContext.isPhaseChild) {
+      throw new HTTPException(409, {
+        message: "phase_card_guard: target task is a phase child card",
+      });
+    }
+    if (phaseContext.isFullRun && requestActorIsAgent(c)) {
+      throw new HTTPException(409, {
+        message:
+          "use_phase_progress: agent principals must not generically mutate a FULL run task",
+      });
+    }
+    const [project] = await tx
+      .select({ workspaceId: schema.projectTable.workspaceId })
+      .from(schema.projectTable)
+      .where(eq(schema.projectTable.id, task.projectId))
+      .limit(1);
+    if (!project) {
+      throw new HTTPException(404, { message: "Content resource not found" });
+    }
+    await assertUserWorkspacePermission(
+      c.get("userId"),
+      project.workspaceId,
+      { task: ["update"] },
+      tx,
+    );
+    return {
+      ...owner,
+      projectId: task.projectId,
+      workspaceId: project.workspaceId,
+    };
+  }
+
+  if (owner.documentId) {
+    const [document] = await tx
+      .select({
+        id: schema.documentTable.id,
+        projectId: schema.documentTable.projectId,
+        archivedAt: schema.documentTable.archivedAt,
+      })
+      .from(schema.documentTable)
+      .where(eq(schema.documentTable.id, owner.documentId))
+      .for("update")
+      .limit(1);
+    if (
+      !document ||
+      document.projectId !== owner.projectId ||
+      document.archivedAt !== null
+    ) {
+      throw new HTTPException(404, { message: "Content resource not found" });
+    }
+    const [project] = await tx
+      .select({ workspaceId: schema.projectTable.workspaceId })
+      .from(schema.projectTable)
+      .where(eq(schema.projectTable.id, document.projectId))
+      .limit(1);
+    if (!project) {
+      throw new HTTPException(404, { message: "Content resource not found" });
+    }
+    await assertUserWorkspacePermission(
+      c.get("userId"),
+      project.workspaceId,
+      { task: ["update"] },
+      tx,
+    );
+    return {
+      ...owner,
+      projectId: document.projectId,
+      workspaceId: project.workspaceId,
+    };
+  }
+
+  if (owner.goalCheckinId) {
+    // Read the parent id first without locking; acquire the parent goal before
+    // the check-in, matching goal deletion and its FK cascade order.
+    const [checkinReference] = await tx
+      .select({ goalId: schema.goalCheckinTable.goalId })
+      .from(schema.goalCheckinTable)
+      .where(eq(schema.goalCheckinTable.id, owner.goalCheckinId))
+      .limit(1);
+    if (!checkinReference) {
+      throw new HTTPException(404, { message: "Content resource not found" });
+    }
+    const [goal] = await tx
+      .select()
+      .from(schema.goalTable)
+      .where(eq(schema.goalTable.id, checkinReference.goalId))
+      .for("update")
+      .limit(1);
+    if (
+      !goal ||
+      goal.archivedAt !== null ||
+      goal.projectId !== owner.projectId
+    ) {
+      throw new HTTPException(404, { message: "Content resource not found" });
+    }
+    if (!(await canWriteGoal(goal, c.get("userId"), tx))) {
+      throw new HTTPException(403, { message: "Forbidden" });
+    }
+    const [checkin] = await tx
+      .select({
+        id: schema.goalCheckinTable.id,
+        goalId: schema.goalCheckinTable.goalId,
+      })
+      .from(schema.goalCheckinTable)
+      .where(eq(schema.goalCheckinTable.id, owner.goalCheckinId))
+      .for("update")
+      .limit(1);
+    if (!checkin || checkin.goalId !== goal.id) {
+      throw new HTTPException(404, { message: "Content resource not found" });
+    }
+    return {
+      ...owner,
+      workspaceId: goal.workspaceId,
+      projectId: goal.projectId,
+    };
+  }
+
+  throw new HTTPException(404, { message: "Content resource not found" });
+}
+
 async function getAssetApiBase(c: Context<ContentAssetEnv>) {
   return normalizeApiServerUrl(
     process.env.KANEO_PUBLIC_API_URL ||
@@ -284,36 +440,66 @@ contentAsset.post(
       });
     }
 
-    const [existing] = await db
-      .select({ id: schema.assetTable.id })
-      .from(schema.assetTable)
-      .where(eq(schema.assetTable.objectKey, normalizedKey))
-      .limit(1);
+    const asset = await db.transaction(async (tx) => {
+      // Match share cleanup/finalize order so neither can pass a durable
+      // cleanup fence or race project/task/document deletion.
+      if (owner.projectId) {
+        await lockBindingProjectScope(tx, [owner.projectId]);
+      }
+      const freshOwner = await lockUploadOwnerForFinalize(c, tx, owner);
+      if (
+        freshOwner.projectId !== owner.projectId ||
+        freshOwner.workspaceId !== owner.workspaceId
+      ) {
+        throw new HTTPException(404, {
+          message: "Content resource not found",
+        });
+      }
+      await validateWorkspaceAccess(
+        c.get("userId"),
+        freshOwner.workspaceId,
+        c.get("apiKey")?.id,
+        tx,
+        { task: ["update"] },
+      );
+      if (await hasShareUploadCleanupMarker(tx, normalizedKey)) {
+        throw new HTTPException(409, {
+          message: "Upload key is no longer available.",
+        });
+      }
 
-    const values = {
-      workspaceId: owner.workspaceId,
-      projectId: owner.projectId,
-      taskId: owner.taskId,
-      documentId: owner.documentId,
-      goalCheckinId: owner.goalCheckinId,
-      filename: input.filename,
-      mimeType: input.contentType,
-      size: input.size,
-      kind: isImageContentType(input.contentType) ? "image" : "attachment",
-      surface: owner.surface,
-      createdBy: c.get("userId") || null,
-    };
+      const [existing] = await tx
+        .select({ id: schema.assetTable.id })
+        .from(schema.assetTable)
+        .where(eq(schema.assetTable.objectKey, normalizedKey))
+        .for("update")
+        .limit(1);
+      const values = {
+        workspaceId: freshOwner.workspaceId,
+        projectId: freshOwner.projectId,
+        taskId: freshOwner.taskId,
+        documentId: freshOwner.documentId,
+        goalCheckinId: freshOwner.goalCheckinId,
+        filename: input.filename,
+        mimeType: input.contentType,
+        size: input.size,
+        kind: isImageContentType(input.contentType) ? "image" : "attachment",
+        surface: freshOwner.surface,
+        createdBy: c.get("userId") || null,
+      };
 
-    const [asset] = existing
-      ? await db
-          .update(schema.assetTable)
-          .set(values)
-          .where(eq(schema.assetTable.id, existing.id))
-          .returning({ id: schema.assetTable.id })
-      : await db
-          .insert(schema.assetTable)
-          .values({ ...values, objectKey: normalizedKey })
-          .returning({ id: schema.assetTable.id });
+      const [row] = existing
+        ? await tx
+            .update(schema.assetTable)
+            .set(values)
+            .where(eq(schema.assetTable.id, existing.id))
+            .returning({ id: schema.assetTable.id })
+        : await tx
+            .insert(schema.assetTable)
+            .values({ ...values, objectKey: normalizedKey })
+            .returning({ id: schema.assetTable.id });
+      return row;
+    });
 
     if (!asset) {
       throw new HTTPException(500, {
@@ -335,7 +521,7 @@ contentAsset.post(
       filename: input.filename,
       mimeType: input.contentType,
       size: input.size,
-      kind: values.kind,
+      kind: isImageContentType(input.contentType) ? "image" : "attachment",
     });
   },
 );

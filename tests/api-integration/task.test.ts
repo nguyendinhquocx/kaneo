@@ -41,6 +41,35 @@ describe("API integration: task creation", () => {
     await expect(response.text()).resolves.toBe("Unauthorized");
   });
 
+  it("rejects imported task descriptions that reference an unattached asset", async () => {
+    const member = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: member.workspace.id,
+    });
+    mockAuthenticatedSession(member.user);
+    const { app } = createApp();
+
+    const response = await app.request(`/api/task/import/${project.id}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        tasks: [
+          {
+            title: "Imported task with stale asset",
+            description: '<img src="/api/asset/notattached123" />',
+            status: "to-do",
+          },
+        ],
+      }),
+    });
+    expect(response.status).toBe(409);
+    const tasks = await db
+      .select({ id: schema.taskTable.id })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.projectId, project.id));
+    expect(tasks).toHaveLength(0);
+  });
+
   it("creates a task with the matching column, assignee, and next number", async () => {
     const member = await createWorkspaceMember();
     const { project, columns } = await createProjectFixture({

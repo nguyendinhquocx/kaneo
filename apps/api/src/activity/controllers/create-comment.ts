@@ -1,5 +1,6 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
+import { findActiveBindingForTask } from "../../agent-session/binding-service";
 import db from "../../database";
 import {
   activityTable,
@@ -10,9 +11,12 @@ import {
 } from "../../database/schema";
 import { publishEvent } from "../../events";
 import { maybeSteerActiveRunFromComment } from "../../execution/service";
-import { findActiveBindingForTask } from "../../agent-session/binding-service";
 import createNotification from "../../notification/controllers/create-notification";
-import { extractAssetIds } from "../../storage/cleanup-assets";
+import {
+  assertContentAssetReferencesAvailable,
+  extractAssetIds,
+} from "../../storage/cleanup-assets";
+import { lockBindingProjectScope } from "../../task/lock-binding-project-scope";
 import { parseMentionIds } from "../../utils/parse-mentions";
 
 async function createComment(
@@ -21,35 +25,51 @@ async function createComment(
   content: string,
   actorIsAgent: boolean,
 ) {
-  const [activity] = await db
-    .insert(activityTable)
-    .values({
-      taskId,
-      type: "comment",
-      userId,
-      content,
-    })
-    .returning();
+  const [taskSnapshot] = await db
+    .select({ projectId: taskTable.projectId })
+    .from(taskTable)
+    .where(eq(taskTable.id, taskId))
+    .limit(1);
+  if (!taskSnapshot)
+    throw new HTTPException(404, { message: "Task not found" });
 
-  if (!activity) {
-    throw new HTTPException(500, {
-      message: "Failed to create activity",
-    });
-  }
+  const activity = await db.transaction(async (tx) => {
+    await lockBindingProjectScope(tx, [taskSnapshot.projectId]);
+    const [lockedTask] = await tx
+      .select({ projectId: taskTable.projectId })
+      .from(taskTable)
+      .where(eq(taskTable.id, taskId))
+      .for("update")
+      .limit(1);
+    if (!lockedTask || lockedTask.projectId !== taskSnapshot.projectId) {
+      throw new HTTPException(404, { message: "Task not found" });
+    }
+    await assertContentAssetReferencesAvailable(content, { taskId }, tx);
+    const [row] = await tx
+      .insert(activityTable)
+      .values({ taskId, type: "comment", userId, content })
+      .returning();
+    if (!row) {
+      throw new HTTPException(500, {
+        message: "Failed to create activity",
+      });
+    }
 
-  const referencedAssetIds = [...extractAssetIds(content)];
-  if (referencedAssetIds.length > 0) {
-    await db
-      .update(assetTable)
-      .set({ activityId: activity.id })
-      .where(
-        and(
-          eq(assetTable.taskId, taskId),
-          eq(assetTable.surface, "comment"),
-          inArray(assetTable.id, referencedAssetIds),
-        ),
-      );
-  }
+    const referencedAssetIds = [...extractAssetIds(content)];
+    if (referencedAssetIds.length > 0) {
+      await tx
+        .update(assetTable)
+        .set({ activityId: row.id })
+        .where(
+          and(
+            eq(assetTable.taskId, taskId),
+            eq(assetTable.surface, "comment"),
+            inArray(assetTable.id, referencedAssetIds),
+          ),
+        );
+    }
+    return row;
+  });
 
   // SPEC-2026-11-10 T5: ordinary comments never become implicit Pi prompts
   // for an ad-hoc bound session. API-key/MCP agents never self-steer either.

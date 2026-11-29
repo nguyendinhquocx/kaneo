@@ -1,5 +1,4 @@
-import db from "../../../database";
-import { activityTable } from "../../../database/schema";
+import { createExternalCommentActivity } from "../../../activity/controllers/create-activity";
 import { findExternalLink } from "../../github/services/link-manager";
 import {
   findAllIntegrationsByGiteaRepo,
@@ -67,26 +66,16 @@ export async function handleGiteaIssueCommentCreated(
       continue;
     }
 
-    await db
-      .insert(activityTable)
-      .values({
-        taskId: existingLink.taskId,
-        type: "comment",
-        content: comment.body,
-        externalUserName: username || "Unknown",
-        externalUserAvatar: comment.user?.avatar_url ?? null,
-        externalSource: "gitea",
-        externalUrl: comment.html_url,
-        eventData: {
-          externalCommentId: comment.id,
-        },
-      })
-      .onConflictDoNothing({
-        target: [
-          activityTable.taskId,
-          activityTable.externalSource,
-          activityTable.externalUrl,
-        ],
-      });
+    await createExternalCommentActivity({
+      taskId: existingLink.taskId,
+      content: comment.body,
+      externalUserName: username || "Unknown",
+      externalUserAvatar: comment.user?.avatar_url ?? null,
+      externalSource: "gitea",
+      externalUrl: comment.html_url,
+      eventData: {
+        externalCommentId: comment.id,
+      },
+    });
   }
 }

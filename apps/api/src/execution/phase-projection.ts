@@ -5,6 +5,7 @@
 // (fullTaskId, phaseId, projectionKind, ledgerVersion) and safe after crashes.
 import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import db from "../database";
+import { assertNoAssetReferencesOnNewOwner } from "../storage/cleanup-assets";
 import {
   activityTable,
   columnTable,
@@ -106,6 +107,7 @@ async function applyProjectionRow(
       )
       .limit(1);
     if (existing) return;
+    assertNoAssetReferencesOnNewOwner(text);
     await executor.insert(activityTable).values({
       taskId: row.childTaskId,
       type: "comment",

@@ -14,10 +14,12 @@ import { publishEvent } from "../events";
 import {
   assertBulkTaskIdsGuard,
   assertProjectTaskCreationGuard,
+  getPhaseCardContext,
   phaseCardTaskGuard,
   requestActorIsAgent,
 } from "../execution/phase-progress";
 import { taskSchema } from "../schemas";
+import { hasShareUploadCleanupMarker } from "../share/resolve-share-link";
 import {
   assertTaskImageKeyMatchesContext,
   createTaskImageUploadUrl,
@@ -25,7 +27,11 @@ import {
   validateTaskAssetUploadInput,
 } from "../storage/s3";
 import { normalizeApiServerUrl } from "../utils/openapi-spec";
-import { requireWorkspacePermission } from "../utils/require-workspace-permission";
+import {
+  assertUserWorkspacePermission,
+  requireWorkspacePermission,
+} from "../utils/require-workspace-permission";
+import { validateWorkspaceAccess } from "../utils/validate-workspace-access";
 import { workspaceAccess } from "../utils/workspace-access-middleware";
 import bulkUpdateTasks from "./controllers/bulk-update-tasks";
 import createTask from "./controllers/create-task";
@@ -46,6 +52,7 @@ import updateTaskPriority from "./controllers/update-task-priority";
 import updateTaskStatus from "./controllers/update-task-status";
 import updateTaskTitle from "./controllers/update-task-title";
 import updateWorkMarkers from "./controllers/update-work-markers";
+import { lockBindingProjectScope } from "./lock-binding-project-scope";
 import { parseTaskDateInput, VALID_PRIORITIES } from "./validate-task-fields";
 import { normalizeWorkMarkerCounts } from "./work-marker-counts";
 
@@ -78,6 +85,7 @@ const task = new Hono<{
   Variables: {
     userId: string;
     workspaceId: string;
+    apiKey?: { id: string };
   };
 }>()
   .get(
@@ -346,8 +354,11 @@ const task = new Hono<{
     requireWorkspacePermission({ task: ["update"] }),
     async (c) => {
       const { id } = c.req.valid("param");
-      const { destinationProjectId, destinationStatus, expectedContentRevision } =
-        c.req.valid("json");
+      const {
+        destinationProjectId,
+        destinationStatus,
+        expectedContentRevision,
+      } = c.req.valid("json");
       const currentUserId = c.get("userId");
 
       const result = await moveTask({
@@ -390,10 +401,7 @@ const task = new Hono<{
         },
       },
     }),
-    validator(
-      "param",
-      v.object({ projectId: v.string() }),
-    ),
+    validator("param", v.object({ projectId: v.string() })),
     validator(
       "json",
       v.object({
@@ -601,7 +609,12 @@ const task = new Hono<{
       const { id } = c.req.valid("param");
 
       const currentUserId = c.get("userId");
-      const task = await deleteTask(id, currentUserId, requestActorIsAgent(c));
+      const task = await deleteTask(
+        id,
+        currentUserId,
+        requestActorIsAgent(c),
+        c.get("apiKey")?.id,
+      );
 
       return c.json(task);
     },
@@ -624,7 +637,10 @@ const task = new Hono<{
     validator("param", v.object({ id: v.string() })),
     validator(
       "json",
-      v.object({ status: v.string(), expectedContentRevision: contentRevisionField }),
+      v.object({
+        status: v.string(),
+        expectedContentRevision: contentRevisionField,
+      }),
     ),
     workspaceAccess.fromTask(),
     phaseCardTaskGuard("param", "id"),
@@ -722,7 +738,10 @@ const task = new Hono<{
         expectedContentRevision,
       });
 
-      return c.json({ ...task, workMarkerCounts: normalizeWorkMarkerCounts(task.workMarkerCounts) });
+      return c.json({
+        ...task,
+        workMarkerCounts: normalizeWorkMarkerCounts(task.workMarkerCounts),
+      });
     },
   )
   .put(
@@ -826,7 +845,10 @@ const task = new Hono<{
     validator("param", v.object({ id: v.string() })),
     validator(
       "json",
-      v.object({ title: v.string(), expectedContentRevision: contentRevisionField }),
+      v.object({
+        title: v.string(),
+        expectedContentRevision: contentRevisionField,
+      }),
     ),
     workspaceAccess.fromTask(),
     phaseCardTaskGuard("param", "id"),
@@ -1010,47 +1032,96 @@ const task = new Hono<{
         });
       }
 
-      const [existingAsset] = await db
-        .select({ id: assetTable.id })
-        .from(assetTable)
-        .where(eq(assetTable.objectKey, normalizedKey))
-        .limit(1);
+      const asset = await db.transaction(async (tx) => {
+        await lockBindingProjectScope(tx, [taskContext.projectId]);
+        const [lockedTask] = await tx
+          .select({ id: taskTable.id, projectId: taskTable.projectId })
+          .from(taskTable)
+          .where(eq(taskTable.id, taskContext.taskId))
+          .for("update")
+          .limit(1);
+        if (!lockedTask || lockedTask.projectId !== taskContext.projectId) {
+          throw new HTTPException(404, { message: "Task not found" });
+        }
+        const [project] = await tx
+          .select({ workspaceId: projectTable.workspaceId })
+          .from(projectTable)
+          .where(eq(projectTable.id, lockedTask.projectId))
+          .limit(1);
+        if (!project)
+          throw new HTTPException(404, { message: "Task not found" });
+        await validateWorkspaceAccess(
+          userId,
+          project.workspaceId,
+          c.get("apiKey")?.id,
+          tx,
+          { task: ["update"] },
+        );
+        await assertUserWorkspacePermission(
+          userId,
+          project.workspaceId,
+          { task: ["update"] },
+          tx,
+        );
+        const phaseContext = await getPhaseCardContext(tx, lockedTask.id);
+        if (phaseContext.isPhaseChild) {
+          throw new HTTPException(409, {
+            message: "phase_card_guard: target task is a phase child card",
+          });
+        }
+        if (phaseContext.isFullRun && requestActorIsAgent(c)) {
+          throw new HTTPException(409, {
+            message:
+              "use_phase_progress: agent principals must not generically mutate a FULL run task",
+          });
+        }
+        if (
+          !assertTaskImageKeyMatchesContext(normalizedKey, {
+            workspaceId: project.workspaceId,
+            projectId: lockedTask.projectId,
+            taskId: lockedTask.id,
+            surface,
+          })
+        ) {
+          throw new HTTPException(400, {
+            message: "Image upload key does not match the task context.",
+          });
+        }
+        if (await hasShareUploadCleanupMarker(tx, normalizedKey)) {
+          throw new HTTPException(409, {
+            message: "Upload key is no longer available.",
+          });
+        }
 
-      const [asset] = existingAsset
-        ? await db
-            .update(assetTable)
-            .set({
-              workspaceId: taskContext.workspaceId,
-              projectId: taskContext.projectId,
-              taskId: taskContext.taskId,
-              filename,
-              mimeType: contentType,
-              size,
-              kind: isImageContentType(contentType) ? "image" : "attachment",
-              surface,
-              createdBy: userId || null,
-            })
-            .where(eq(assetTable.id, existingAsset.id))
-            .returning({
-              id: assetTable.id,
-            })
-        : await db
-            .insert(assetTable)
-            .values({
-              workspaceId: taskContext.workspaceId,
-              projectId: taskContext.projectId,
-              taskId: taskContext.taskId,
-              objectKey: normalizedKey,
-              filename,
-              mimeType: contentType,
-              size,
-              kind: isImageContentType(contentType) ? "image" : "attachment",
-              surface,
-              createdBy: userId || null,
-            })
-            .returning({
-              id: assetTable.id,
-            });
+        const [existingAsset] = await tx
+          .select({ id: assetTable.id })
+          .from(assetTable)
+          .where(eq(assetTable.objectKey, normalizedKey))
+          .for("update")
+          .limit(1);
+        const values = {
+          workspaceId: project.workspaceId,
+          projectId: lockedTask.projectId,
+          taskId: lockedTask.id,
+          filename,
+          mimeType: contentType,
+          size,
+          kind: isImageContentType(contentType) ? "image" : "attachment",
+          surface,
+          createdBy: userId || null,
+        };
+        const [row] = existingAsset
+          ? await tx
+              .update(assetTable)
+              .set(values)
+              .where(eq(assetTable.id, existingAsset.id))
+              .returning({ id: assetTable.id })
+          : await tx
+              .insert(assetTable)
+              .values({ ...values, objectKey: normalizedKey })
+              .returning({ id: assetTable.id });
+        return row;
+      });
 
       if (!asset) {
         throw new HTTPException(500, {

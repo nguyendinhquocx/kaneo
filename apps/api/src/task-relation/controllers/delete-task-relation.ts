@@ -1,9 +1,11 @@
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
+import { assertNoActiveBindingTreeTouchesTasks } from "../../agent-session/binding-scope-guard";
 import db from "../../database";
 import { taskRelationTable, taskTable } from "../../database/schema";
 import { publishEvent } from "../../events";
 import { assertTaskContentRevision } from "../../task/content-revision";
+import { lockBindingProjectScope } from "../../task/lock-binding-project-scope";
 
 async function deleteTaskRelation(
   id: string,
@@ -26,14 +28,42 @@ async function deleteTaskRelation(
     });
   }
 
-  const [task] = await db
-    .select({ projectId: taskTable.projectId })
+  const endpointSnapshots = await db
+    .select({ id: taskTable.id, projectId: taskTable.projectId })
     .from(taskTable)
-    .where(eq(taskTable.id, rel.sourceTaskId))
-    .limit(1);
+    .where(inArray(taskTable.id, [rel.sourceTaskId, rel.targetTaskId]));
+  const task = endpointSnapshots.find((item) => item.id === rel.sourceTaskId);
+  const targetTask = endpointSnapshots.find(
+    (item) => item.id === rel.targetTaskId,
+  );
 
   const [relation] = await db.transaction(async (tx) => {
     if (rel.relationType === "subtask") {
+      if (!task || !targetTask) {
+        throw new HTTPException(404, { message: "Task not found" });
+      }
+      const projectIds = [task.projectId, targetTask.projectId];
+      await lockBindingProjectScope(tx, projectIds);
+      const lockedTasks = new Map<string, typeof taskTable.$inferSelect>();
+      for (const taskId of [rel.sourceTaskId, rel.targetTaskId].sort()) {
+        const [locked] = await tx
+          .select()
+          .from(taskTable)
+          .where(eq(taskTable.id, taskId))
+          .for("update")
+          .limit(1);
+        const snapshot = taskId === rel.sourceTaskId ? task : targetTask;
+        if (!locked || locked.projectId !== snapshot.projectId) {
+          throw new HTTPException(409, {
+            message: "Task project changed; reload before deleting relation",
+          });
+        }
+        lockedTasks.set(taskId, locked);
+      }
+      await assertNoActiveBindingTreeTouchesTasks(tx, projectIds, [
+        rel.sourceTaskId,
+        rel.targetTaskId,
+      ]);
       // Removing a subtask edge changes the parent's subtask structure:
       // CAS + bump in the same transaction as the delete.
       if (expectedParentContentRevision === undefined) {
@@ -42,12 +72,7 @@ async function deleteTaskRelation(
             "expectedParentContentRevision is required for subtask relations",
         });
       }
-      const [lockedParent] = await tx
-        .select()
-        .from(taskTable)
-        .where(eq(taskTable.id, rel.sourceTaskId))
-        .for("update")
-        .limit(1);
+      const lockedParent = lockedTasks.get(rel.sourceTaskId);
       if (!lockedParent) {
         throw new HTTPException(404, { message: "Task not found" });
       }

@@ -2,9 +2,14 @@ import { and, asc, eq, inArray, max } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
 import { isProjectAgentControlled } from "../project/controllers/public-project-dto";
-import { deleteOrphanedAssets } from "../storage/cleanup-assets";
+import {
+  assertContentAssetReferencesAvailable,
+  assertNoAssetReferencesOnNewOwner,
+  deleteOrphanedAssets,
+} from "../storage/cleanup-assets";
 import { assertTaskContentRevision } from "../task/content-revision";
 import { claimTaskNumber } from "../task/controllers/claim-task-numbers";
+import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
 import { lockProjectTaskLanes } from "../task/lock-project-task-lanes";
 import {
   assertValidPriority,
@@ -13,6 +18,7 @@ import {
 } from "../task/validate-task-fields";
 import {
   appendShareActionAudit,
+  lockCurrentShareLinkForWrite,
   type ResolvedShareLink,
 } from "./resolve-share-link";
 
@@ -48,8 +54,12 @@ export async function publicMoveTask(
     .limit(1);
   if (!task) throw new HTTPException(404, { message: "Not found" });
   await assertValidTaskStatus(body.status, link.resourceId);
-  if (VIRTUAL_STATUSES.includes(body.status as (typeof VIRTUAL_STATUSES)[number])) {
-    throw new HTTPException(400, { message: "Public links cannot set planned or archived status" });
+  if (
+    VIRTUAL_STATUSES.includes(body.status as (typeof VIRTUAL_STATUSES)[number])
+  ) {
+    throw new HTTPException(400, {
+      message: "Public links cannot set planned or archived status",
+    });
   }
 
   const moved = await db.transaction(async (tx) => {
@@ -65,7 +75,8 @@ export async function publicMoveTask(
       )
       .for("update")
       .limit(1);
-    if (!targetColumn) throw new HTTPException(400, { message: "Invalid task status" });
+    if (!targetColumn)
+      throw new HTTPException(400, { message: "Invalid task status" });
 
     const statuses = [...new Set([task.status, body.status])];
     const laneTasks = await tx
@@ -91,13 +102,24 @@ export async function publicMoveTask(
     const ordered = [...laneTasks].sort((left, right) => {
       if (left.position === null && right.position !== null) return 1;
       if (right.position === null && left.position !== null) return -1;
-      return (left.position ?? 0) - (right.position ?? 0) || left.id.localeCompare(right.id);
+      return (
+        (left.position ?? 0) - (right.position ?? 0) ||
+        left.id.localeCompare(right.id)
+      );
     });
-    const sourceTasks = ordered.filter((row) => row.status === task.status && row.id !== task.id);
-    const destinationTasks = task.status === body.status
-      ? sourceTasks
-      : ordered.filter((row) => row.status === body.status && row.id !== task.id);
-    const destinationIndex = Math.max(0, Math.min(Math.trunc(body.position), destinationTasks.length));
+    const sourceTasks = ordered.filter(
+      (row) => row.status === task.status && row.id !== task.id,
+    );
+    const destinationTasks =
+      task.status === body.status
+        ? sourceTasks
+        : ordered.filter(
+            (row) => row.status === body.status && row.id !== task.id,
+          );
+    const destinationIndex = Math.max(
+      0,
+      Math.min(Math.trunc(body.position), destinationTasks.length),
+    );
     destinationTasks.splice(destinationIndex, 0, movingTask);
 
     if (task.status !== body.status) {
@@ -172,6 +194,9 @@ export async function publicCreateTask(
 ) {
   if (await isProjectAgentControlled(link.resourceId)) {
     throw agentControlledRefusal();
+  }
+  if (body.description !== undefined) {
+    assertNoAssetReferencesOnNewOwner(body.description);
   }
 
   const status = body.status || "to-do";
@@ -322,6 +347,12 @@ export async function publicUpdateTask(
   }
 
   const [updated] = await db.transaction(async (tx) => {
+    if (updates.status !== undefined) {
+      await lockProjectTaskLanes(tx, [link.resourceId]);
+    } else {
+      await lockBindingProjectScope(tx, [link.resourceId]);
+    }
+    const currentLink = await lockCurrentShareLinkForWrite(tx, link, "edit");
     const [lockedTask] = await tx
       .select()
       .from(schema.taskTable)
@@ -337,8 +368,14 @@ export async function publicUpdateTask(
       throw new HTTPException(404, { message: "Not found" });
     }
     await assertTaskContentRevision(tx, taskId, body.expectedContentRevision);
+    if (body.description !== undefined) {
+      await assertContentAssetReferencesAvailable(
+        updates.description ?? null,
+        { taskId },
+        tx,
+      );
+    }
     if (updates.status !== undefined) {
-      await lockProjectTaskLanes(tx, [link.resourceId]);
       const [targetColumn] = await tx
         .select({ id: schema.columnTable.id })
         .from(schema.columnTable)
@@ -380,9 +417,9 @@ export async function publicUpdateTask(
       )
       .returning();
     if (!row) {
-      return [] as typeof row[];
+      return [] as (typeof row)[];
     }
-    await appendShareActionAudit(link, "task.update", tx);
+    await appendShareActionAudit(currentLink, "task.update", tx);
     return [row];
   });
   if (!updated) {
@@ -420,6 +457,27 @@ export async function publicUpdateDocument(
   }
 
   const [updated] = await db.transaction(async (tx) => {
+    await lockBindingProjectScope(tx, [document.projectId]);
+    const currentLink = await lockCurrentShareLinkForWrite(tx, link, "edit");
+    const [lockedDocument] = await tx
+      .select()
+      .from(schema.documentTable)
+      .where(
+        and(
+          eq(schema.documentTable.id, link.resourceId),
+          eq(schema.documentTable.projectId, document.projectId),
+        ),
+      )
+      .for("update")
+      .limit(1);
+    if (!lockedDocument || lockedDocument.archivedAt !== null) {
+      throw new HTTPException(404, { message: "Not found" });
+    }
+    await assertContentAssetReferencesAvailable(
+      body.content,
+      { documentId: lockedDocument.id },
+      tx,
+    );
     const [row] = await tx
       .update(schema.documentTable)
       .set({
@@ -429,15 +487,15 @@ export async function publicUpdateDocument(
       })
       .where(
         and(
-          eq(schema.documentTable.id, link.resourceId),
+          eq(schema.documentTable.id, lockedDocument.id),
           eq(schema.documentTable.revision, body.revision),
         ),
       )
       .returning();
     if (!row) {
-      return [] as typeof row[];
+      return [] as (typeof row)[];
     }
-    await appendShareActionAudit(link, "document.update", tx);
+    await appendShareActionAudit(currentLink, "document.update", tx);
     return [row];
   });
   if (!updated) {
@@ -446,17 +504,17 @@ export async function publicUpdateDocument(
     });
   }
 
-    if (document.content !== updated.content) {
-      deleteOrphanedAssets(document.content, updated.content, {
-        documentId: document.id,
-      }).catch(() => {});
-    }
-    return {
-      id: updated.id,
-      title: updated.title,
-      content: updated.content,
-      revision: updated.revision,
-    };
+  if (document.content !== updated.content) {
+    deleteOrphanedAssets(document.content, updated.content, {
+      documentId: document.id,
+    }).catch(() => {});
+  }
+  return {
+    id: updated.id,
+    title: updated.title,
+    content: updated.content,
+    revision: updated.revision,
+  };
 }
 
 export async function publicToggleGoalCheckin(
@@ -600,7 +658,48 @@ export async function publicUpdateGoalNote(
     throw new HTTPException(404, { message: "Not found" });
   }
 
+  const [goalSnapshot] = await db
+    .select({ projectId: schema.goalTable.projectId })
+    .from(schema.goalTable)
+    .where(eq(schema.goalTable.id, link.resourceId))
+    .limit(1);
+  if (!goalSnapshot) throw new HTTPException(404, { message: "Not found" });
+
   const [updated] = await db.transaction(async (tx) => {
+    if (goalSnapshot.projectId) {
+      await lockBindingProjectScope(tx, [goalSnapshot.projectId]);
+    }
+    const currentLink = await lockCurrentShareLinkForWrite(tx, link, "edit");
+    const [lockedGoal] = await tx
+      .select()
+      .from(schema.goalTable)
+      .where(eq(schema.goalTable.id, link.resourceId))
+      .for("update")
+      .limit(1);
+    if (
+      !lockedGoal ||
+      lockedGoal.archivedAt !== null ||
+      lockedGoal.projectId !== goalSnapshot.projectId
+    ) {
+      throw new HTTPException(404, { message: "Not found" });
+    }
+    const [lockedCheckin] = await tx
+      .select()
+      .from(schema.goalCheckinTable)
+      .where(
+        and(
+          eq(schema.goalCheckinTable.id, checkinId),
+          eq(schema.goalCheckinTable.goalId, lockedGoal.id),
+        ),
+      )
+      .for("update")
+      .limit(1);
+    if (!lockedCheckin) throw new HTTPException(404, { message: "Not found" });
+    await assertContentAssetReferencesAvailable(
+      body.note,
+      { goalCheckinId: lockedCheckin.id },
+      tx,
+    );
     const [row] = await tx
       .update(schema.goalCheckinTable)
       .set({
@@ -609,15 +708,15 @@ export async function publicUpdateGoalNote(
       })
       .where(
         and(
-          eq(schema.goalCheckinTable.id, checkinId),
+          eq(schema.goalCheckinTable.id, lockedCheckin.id),
           eq(schema.goalCheckinTable.noteRevision, body.noteRevision),
         ),
       )
       .returning();
     if (!row) {
-      return [] as typeof row[];
+      return [] as (typeof row)[];
     }
-    await appendShareActionAudit(link, "goal.checkin.note", tx);
+    await appendShareActionAudit(currentLink, "goal.checkin.note", tx);
     return [row];
   });
   if (!updated) {

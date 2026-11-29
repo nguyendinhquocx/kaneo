@@ -2,7 +2,11 @@ import { and, eq, inArray, max, notInArray } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db from "../../database";
 import {
-  activityTable,
+  assertContentAssetReferencesAvailable,
+  assertNoAssetReferencesOnNewOwner,
+} from "../../storage/cleanup-assets";
+import { createExternalCommentActivity } from "../../activity/controllers/create-activity";
+import {
   integrationTable,
   columnTable,
   labelTable,
@@ -219,22 +223,31 @@ async function importSingleIssue(
     if (priority) updateData.priority = priority;
     if (status) updateData.status = status;
 
-    if (status) {
-      await db.transaction(async (tx) => {
-        await lockProjectTaskLanes(tx, [projectId]);
-        const [existingTask] = await tx
-          .select({ status: taskTable.status })
-          .from(taskTable)
-          .where(
-            and(
-              eq(taskTable.id, existingLink.taskId),
-              eq(taskTable.projectId, projectId),
-            ),
-          )
-          .for("update")
-          .limit(1);
-        if (!existingTask) return;
+    await db.transaction(async (tx) => {
+      await lockProjectTaskLanes(tx, [projectId]);
+      const [existingTask] = await tx
+        .select({ status: taskTable.status })
+        .from(taskTable)
+        .where(
+          and(
+            eq(taskTable.id, existingLink.taskId),
+            eq(taskTable.projectId, projectId),
+          ),
+        )
+        .for("update")
+        .limit(1);
+      if (!existingTask) return;
 
+      const description = updateData.description;
+      if (typeof description === "string") {
+        await assertContentAssetReferencesAvailable(
+          description,
+          { taskId: existingLink.taskId },
+          tx,
+        );
+      }
+      const synchronizedData = { ...updateData };
+      if (status) {
         const [column] = await tx
           .select({ id: columnTable.id })
           .from(columnTable)
@@ -245,10 +258,7 @@ async function importSingleIssue(
             ),
           )
           .limit(1);
-        const synchronizedData = {
-          ...updateData,
-          columnId: column?.id ?? null,
-        };
+        synchronizedData.columnId = column?.id ?? null;
         if (existingTask.status !== status) {
           const [maxPositionResult] = await tx
             .select({ maxPosition: max(taskTable.position) })
@@ -261,27 +271,19 @@ async function importSingleIssue(
                   : eq(taskTable.status, status),
               ),
             );
-          Object.assign(
-            synchronizedData,
-            { position: (maxPositionResult?.maxPosition ?? 0) + 1 },
-          );
+          synchronizedData.position = (maxPositionResult?.maxPosition ?? 0) + 1;
         }
-        await tx
-          .update(taskTable)
-          .set(synchronizedData)
-          .where(
-            and(
-              eq(taskTable.id, existingLink.taskId),
-              eq(taskTable.projectId, projectId),
-            ),
-          );
-      });
-    } else {
-      await db
+      }
+      await tx
         .update(taskTable)
-        .set(updateData)
-        .where(eq(taskTable.id, existingLink.taskId));
-    }
+        .set(synchronizedData)
+        .where(
+          and(
+            eq(taskTable.id, existingLink.taskId),
+            eq(taskTable.projectId, projectId),
+          ),
+        );
+    });
 
     await importLabelsForTask(labels, existingLink.taskId, workspaceId);
 
@@ -340,6 +342,7 @@ async function importSingleIssue(
       number: nextNumber,
     };
 
+    assertNoAssetReferencesOnNewOwner(taskValues.description ?? "");
     const [created] = await tx.insert(taskTable).values(taskValues).returning();
 
     if (!created) {
@@ -499,27 +502,17 @@ async function importCommentsForTask(
       continue;
     }
 
-    await db
-      .insert(activityTable)
-      .values({
-        taskId,
-        type: "comment",
-        content: comment.body,
-        externalUserName: username || "Unknown",
-        externalUserAvatar: comment.user?.avatar_url ?? null,
-        externalSource: "gitea",
-        externalUrl: comment.html_url,
-        eventData: {
-          externalCommentId: comment.id,
-        },
-      })
-      .onConflictDoNothing({
-        target: [
-          activityTable.taskId,
-          activityTable.externalSource,
-          activityTable.externalUrl,
-        ],
-      });
+    await createExternalCommentActivity({
+      taskId,
+      content: comment.body,
+      externalUserName: username || "Unknown",
+      externalUserAvatar: comment.user?.avatar_url ?? null,
+      externalSource: "gitea",
+      externalUrl: comment.html_url,
+      eventData: {
+        externalCommentId: comment.id,
+      },
+    });
   }
 }
 

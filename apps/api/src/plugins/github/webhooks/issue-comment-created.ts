@@ -1,5 +1,4 @@
-import db from "../../../database";
-import { activityTable } from "../../../database/schema";
+import { createExternalCommentActivity } from "../../../activity/controllers/create-activity";
 import { findExternalLink } from "../services/link-manager";
 import { findAllIntegrationsByRepo } from "../services/task-service";
 
@@ -54,24 +53,14 @@ export async function handleIssueCommentCreated(
       continue;
     }
 
-    await db
-      .insert(activityTable)
-      .values({
-        taskId: existingLink.taskId,
-        type: "comment",
-        content: comment.body,
-        externalUserName: comment.user?.login ?? "Unknown",
-        externalUserAvatar: comment.user?.avatar_url ?? null,
-        externalSource: "github",
-        externalUrl: comment.html_url,
-      })
-      .onConflictDoNothing({
-        target: [
-          activityTable.taskId,
-          activityTable.externalSource,
-          activityTable.externalUrl,
-        ],
-      });
+    await createExternalCommentActivity({
+      taskId: existingLink.taskId,
+      content: comment.body,
+      externalUserName: comment.user?.login ?? "Unknown",
+      externalUserAvatar: comment.user?.avatar_url ?? null,
+      externalSource: "github",
+      externalUrl: comment.html_url,
+    });
 
     return;
   }

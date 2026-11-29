@@ -4,11 +4,12 @@
 // every scoped call must present `bindingId + sessionId + generation`.
 // Mismatch or revocation is a typed stale-binding failure — never a silent
 // retarget to a replacement session.
-import { and, asc, eq, gte, inArray, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, or, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
 import { isTaskAgentControlled } from "../share/full-access";
 import { resolveTaskSubtreeScope } from "../share/task-share-access";
+import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
 import { assertUserWorkspacePermission } from "../utils/require-workspace-permission";
 import { upsertPresenceFromHeartbeat } from "./presence-service";
 
@@ -81,10 +82,7 @@ async function assertTaskUpdateAllowed(userId: string, taskId: string) {
   return task;
 }
 
-async function lockSessionIdentity(
-  tx: BindingTransaction,
-  sessionId: string,
-) {
+async function lockSessionIdentity(tx: BindingTransaction, sessionId: string) {
   await tx.execute(
     sql`select pg_advisory_xact_lock(hashtext(${`session:${sessionId}`}))`,
   );
@@ -100,12 +98,17 @@ async function assertWebBindTargetOwnership(
 ) {
   const graceCutoff = new Date(Date.now() - 2 * 5 * 60_000);
   const [presence] = await tx
-    .select({ agentPrincipalId: schema.agentSessionPresenceTable.agentPrincipalId })
+    .select({
+      agentPrincipalId: schema.agentSessionPresenceTable.agentPrincipalId,
+    })
     .from(schema.agentSessionPresenceTable)
     .where(
       and(
         eq(schema.agentSessionPresenceTable.sessionId, input.sessionId),
-        eq(schema.agentSessionPresenceTable.agentPrincipalId, input.agentPrincipalId),
+        eq(
+          schema.agentSessionPresenceTable.agentPrincipalId,
+          input.agentPrincipalId,
+        ),
         gte(schema.agentSessionPresenceTable.lastSeenAt, graceCutoff),
       ),
     )
@@ -121,7 +124,9 @@ async function assertWebBindTargetOwnership(
   // Re-check here, inside the transaction, so a binding committed after the
   // route's fast preflight cannot be revoked across account boundaries.
   const [activeBinding] = await tx
-    .select({ agentPrincipalId: schema.agentSessionBindingTable.agentPrincipalId })
+    .select({
+      agentPrincipalId: schema.agentSessionBindingTable.agentPrincipalId,
+    })
     .from(schema.agentSessionBindingTable)
     .where(
       and(
@@ -190,28 +195,57 @@ export async function bindAgentSession(input: {
   await assertNoLiveFormalRun(input.taskId);
 
   return db.transaction(async (tx) => {
-    // ALL advisory locks precede every task-row lock. A fixed global order
-    // (advisory session -> advisory project -> task rows -> binding rows)
-    // cannot form a lock cycle with claimTaskRun (task rows -> binding rows)
-    // or with a concurrent bind, whichever tasks are involved.
+    // All session/project advisory locks precede task-row locks. Read the
+    // current candidates first so a rebind across projects can acquire every
+    // affected project scope in sorted order before locking the new or old
+    // task rows (otherwise it can deadlock with a relation writer that locks
+    // two endpoints in the opposite order).
     await lockSessionIdentity(tx, input.sessionId);
-    // Serialize bindings within a project so two different roots cannot
-    // concurrently claim overlapping subtask trees.
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtext(${`binding-project:${task.projectId}`}))`,
-    );
-    // Use the same task-row lock order as claimTaskRun. This closes the race
-    // where a formal run claims after the preflight but before the bind row
-    // inserts.
-    const [lockedTask] = await tx
-      .select({
-        id: schema.taskTable.id,
-        projectId: schema.taskTable.projectId,
-      })
-      .from(schema.taskTable)
-      .where(eq(schema.taskTable.id, input.taskId))
-      .for("update")
-      .limit(1);
+    const initialCandidates = await tx
+      .select()
+      .from(schema.agentSessionBindingTable)
+      .where(
+        and(
+          eq(schema.agentSessionBindingTable.status, "active"),
+          or(
+            eq(schema.agentSessionBindingTable.taskId, input.taskId),
+            eq(schema.agentSessionBindingTable.sessionId, input.sessionId),
+          ),
+        ),
+      );
+    await lockBindingProjectScope(tx, [
+      task.projectId,
+      ...initialCandidates.map((binding) => binding.projectId),
+    ]);
+    const candidateBindings = await tx
+      .select()
+      .from(schema.agentSessionBindingTable)
+      .where(
+        and(
+          eq(schema.agentSessionBindingTable.status, "active"),
+          or(
+            eq(schema.agentSessionBindingTable.taskId, input.taskId),
+            eq(schema.agentSessionBindingTable.sessionId, input.sessionId),
+          ),
+        ),
+      );
+    const taskIdsToLock = [
+      ...new Set([
+        input.taskId,
+        ...candidateBindings.map((item) => item.taskId),
+      ]),
+    ].sort();
+    let lockedTask: typeof schema.taskTable.$inferSelect | undefined;
+    for (const taskId of taskIdsToLock) {
+      const [locked] = await tx
+        .select()
+        .from(schema.taskTable)
+        .where(eq(schema.taskTable.id, taskId))
+        .for("update")
+        .limit(1);
+      if (!locked) throw new HTTPException(404, { message: "Not found" });
+      if (taskId === input.taskId) lockedTask = locked;
+    }
     if (!lockedTask || lockedTask.projectId !== task.projectId) {
       throw new HTTPException(404, { message: "Not found" });
     }
@@ -227,31 +261,6 @@ export async function bindAgentSession(input: {
         agentPrincipalId: input.agentPrincipalId,
         sessionId: input.sessionId,
       });
-    }
-    const candidateBindings = await tx
-      .select()
-      .from(schema.agentSessionBindingTable)
-      .where(
-        and(
-          eq(schema.agentSessionBindingTable.status, "active"),
-          or(
-            eq(schema.agentSessionBindingTable.taskId, input.taskId),
-            eq(schema.agentSessionBindingTable.sessionId, input.sessionId),
-          ),
-        ),
-      );
-    const priorTaskIds = [
-      ...new Set(candidateBindings.map((item) => item.taskId)),
-    ]
-      .filter((id) => id !== input.taskId)
-      .sort();
-    if (priorTaskIds.length > 0) {
-      await tx
-        .select({ id: schema.taskTable.id })
-        .from(schema.taskTable)
-        .where(inArray(schema.taskTable.id, priorTaskIds))
-        .orderBy(asc(schema.taskTable.id))
-        .for("update");
     }
     // Re-read and lock binding rows after task-row locks. Formal-run claim
     // uses the same task -> binding -> delivery order, avoiding a deadlock.
@@ -324,18 +333,18 @@ export async function bindAgentSession(input: {
           eq(schema.agentSessionBindingTable.status, "active"),
         ),
       );
+    const newScopeTaskIds = new Set(
+      newScope.tasks.map((candidate) => candidate.id),
+    );
     for (const other of activeProjectBindings) {
-      if (newScope.tasks.some((candidate) => candidate.id === other.taskId)) {
-        throw new HTTPException(409, {
-          message: "task tree overlaps an active agent-session binding",
-        });
-      }
       const otherScope = await resolveTaskSubtreeScope(
         other.taskId,
         other.projectId,
         tx,
       );
-      if (otherScope.tasks.some((candidate) => candidate.id === input.taskId)) {
+      if (
+        otherScope.tasks.some((candidate) => newScopeTaskIds.has(candidate.id))
+      ) {
         throw new HTTPException(409, {
           message: "task tree overlaps an active agent-session binding",
         });

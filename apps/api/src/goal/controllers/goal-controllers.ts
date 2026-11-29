@@ -2,10 +2,11 @@ import { and, asc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../../database";
 import {
+  assertContentAssetReferencesAvailable,
   deleteOrphanedAssets,
   deleteS3Keys,
-  getGoalAssetKeys,
 } from "../../storage/cleanup-assets";
+import { lockBindingProjectScope } from "../../task/lock-binding-project-scope";
 import { hasUserWorkspacePermission } from "../../utils/require-workspace-permission";
 
 // SPEC-2026-10-08-kaneo-workspace-collaboration T5: goals are workspace-level
@@ -25,6 +26,9 @@ export function assertDateString(value: string): string {
 }
 
 export type GoalRow = typeof schema.goalTable.$inferSelect;
+type GoalQueryExecutor =
+  | typeof db
+  | Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 export async function createGoal(input: {
   workspaceId: string;
@@ -67,6 +71,7 @@ export function canReadGoal(goal: GoalRow, userId: string): boolean {
 export async function canWriteGoal(
   goal: GoalRow,
   userId: string,
+  executor: GoalQueryExecutor = db,
 ): Promise<boolean> {
   if (goal.ownerUserId === userId) {
     return true;
@@ -74,9 +79,12 @@ export async function canWriteGoal(
   if (goal.visibility !== "workspace") {
     return false;
   }
-  return hasUserWorkspacePermission(userId, goal.workspaceId, {
-    task: ["update"],
-  });
+  return hasUserWorkspacePermission(
+    userId,
+    goal.workspaceId,
+    { task: ["update"] },
+    executor,
+  );
 }
 
 export function assertNotArchived(goal: GoalRow) {
@@ -230,25 +238,46 @@ export async function setGoalArchived(goalId: string, archived: boolean) {
 // the goal owner or task:delete (workspace admin/owner) — collaborators who
 // can only write cannot destroy someone's history.
 export async function deleteGoal(goalId: string, userId: string) {
-  const goal = await getGoal(goalId);
-  const allowed =
-    goal.ownerUserId === userId ||
-    (await hasUserWorkspacePermission(userId, goal.workspaceId, {
-      task: ["delete"],
-    }));
-  if (!allowed) {
-    throw new HTTPException(403, { message: "Forbidden" });
-  }
-  const assetKeys = await getGoalAssetKeys(goalId);
-  const [deleted] = await db
-    .delete(schema.goalTable)
-    .where(eq(schema.goalTable.id, goalId))
-    .returning();
-  if (!deleted) {
-    throw new HTTPException(404, { message: "Goal not found" });
-  }
-  void deleteS3Keys(assetKeys).catch(() => {});
-  return deleted;
+  const result = await db.transaction(async (tx) => {
+    // Goal parent first, then check-ins/assets: goal upload finalization uses
+    // the same order and can commit its object key before this snapshot.
+    const [goal] = await tx
+      .select()
+      .from(schema.goalTable)
+      .where(eq(schema.goalTable.id, goalId))
+      .for("update")
+      .limit(1);
+    if (!goal) throw new HTTPException(404, { message: "Goal not found" });
+
+    const allowed =
+      goal.ownerUserId === userId ||
+      (await hasUserWorkspacePermission(
+        userId,
+        goal.workspaceId,
+        { task: ["delete"] },
+        tx,
+      ));
+    if (!allowed) throw new HTTPException(403, { message: "Forbidden" });
+
+    const assets = await tx
+      .select({ objectKey: schema.assetTable.objectKey })
+      .from(schema.assetTable)
+      .innerJoin(
+        schema.goalCheckinTable,
+        eq(schema.assetTable.goalCheckinId, schema.goalCheckinTable.id),
+      )
+      .where(eq(schema.goalCheckinTable.goalId, goalId))
+      .for("update");
+    const [deleted] = await tx
+      .delete(schema.goalTable)
+      .where(eq(schema.goalTable.id, goalId))
+      .returning();
+    if (!deleted) throw new HTTPException(404, { message: "Goal not found" });
+    return { goal: deleted, assetKeys: assets.map((asset) => asset.objectKey) };
+  });
+
+  void deleteS3Keys(result.assetKeys).catch(() => {});
+  return result.goal;
 }
 
 // Toggle semantics: existing row flips completed, missing row is created as
@@ -358,27 +387,71 @@ export async function updateCheckinNote(
   expectedRevision: number,
 ) {
   const existing = await getGoalCheckin(checkinId);
-  const [updated] = await db
-    .update(schema.goalCheckinTable)
-    .set({
+  const result = await db.transaction(async (tx) => {
+    const [goalSnapshot] = await tx
+      .select({ projectId: schema.goalTable.projectId })
+      .from(schema.goalTable)
+      .where(eq(schema.goalTable.id, existing.goalId))
+      .limit(1);
+    if (!goalSnapshot)
+      throw new HTTPException(404, { message: "Goal not found" });
+    if (goalSnapshot.projectId) {
+      await lockBindingProjectScope(tx, [goalSnapshot.projectId]);
+    }
+    const [goal] = await tx
+      .select({
+        id: schema.goalTable.id,
+        projectId: schema.goalTable.projectId,
+      })
+      .from(schema.goalTable)
+      .where(eq(schema.goalTable.id, existing.goalId))
+      .for("update")
+      .limit(1);
+    if (!goal || goal.projectId !== goalSnapshot.projectId) {
+      throw new HTTPException(404, { message: "Goal not found" });
+    }
+    const [lockedCheckin] = await tx
+      .select()
+      .from(schema.goalCheckinTable)
+      .where(
+        and(
+          eq(schema.goalCheckinTable.id, checkinId),
+          eq(schema.goalCheckinTable.goalId, goal.id),
+        ),
+      )
+      .for("update")
+      .limit(1);
+    if (!lockedCheckin) {
+      throw new HTTPException(404, { message: "Check-in not found" });
+    }
+    await assertContentAssetReferencesAvailable(
       note,
-      noteRevision: expectedRevision + 1,
-    })
-    .where(
-      and(
-        eq(schema.goalCheckinTable.id, checkinId),
-        eq(schema.goalCheckinTable.noteRevision, expectedRevision),
-      ),
-    )
-    .returning();
+      { goalCheckinId: checkinId },
+      tx,
+    );
+    const [updated] = await tx
+      .update(schema.goalCheckinTable)
+      .set({
+        note,
+        noteRevision: expectedRevision + 1,
+      })
+      .where(
+        and(
+          eq(schema.goalCheckinTable.id, checkinId),
+          eq(schema.goalCheckinTable.noteRevision, expectedRevision),
+        ),
+      )
+      .returning();
+    if (!updated) {
+      throw new HTTPException(409, {
+        message: "Note was modified by someone else",
+      });
+    }
+    return { updated, oldNote: lockedCheckin.note };
+  });
 
-  if (!updated) {
-    throw new HTTPException(409, {
-      message: "Note was modified by someone else",
-    });
-  }
-  void deleteOrphanedAssets(existing.note, note, {
+  void deleteOrphanedAssets(result.oldNote, note, {
     goalCheckinId: checkinId,
   }).catch(() => {});
-  return updated;
+  return result.updated;
 }

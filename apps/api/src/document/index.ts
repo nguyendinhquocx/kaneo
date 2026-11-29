@@ -30,6 +30,7 @@ const document = new Hono<{
   Variables: {
     userId: string;
     workspaceId: string;
+    apiKey?: { id: string };
   };
 }>()
   .get(
@@ -295,7 +296,11 @@ const document = new Hono<{
     requireWorkspacePermission({ task: ["delete"] }),
     async (c) => {
       const { id } = c.req.valid("param");
-      const deleted = await deleteDocument(id);
+      const deleted = await deleteDocument(
+        id,
+        c.get("userId"),
+        c.get("apiKey")?.id,
+      );
       return c.json(deleted);
     },
   );

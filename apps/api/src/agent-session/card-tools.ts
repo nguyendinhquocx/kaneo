@@ -20,7 +20,16 @@ import {
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
 import { publishEvent } from "../events";
+import {
+  hasShareUploadCleanupMarker,
+  markShareUploadCleanupPending,
+} from "../share/resolve-share-link";
 import { resolveTaskSubtreeScope } from "../share/task-share-access";
+import {
+  assertContentAssetReferencesAvailable,
+  assertNoAssetReferencesOnNewOwner,
+  deleteS3Keys,
+} from "../storage/cleanup-assets";
 import {
   assertContentAssetKeyMatchesContext,
   createContentAssetUploadUrl,
@@ -31,6 +40,7 @@ import {
 } from "../storage/s3";
 import { assertTaskContentRevision } from "../task/content-revision";
 import { claimTaskNumber } from "../task/controllers/claim-task-numbers";
+import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
 import { lockProjectTaskLanes } from "../task/lock-project-task-lanes";
 import {
   assertValidPriority,
@@ -111,16 +121,17 @@ async function lockBindingScope(
   expectedBinding: AgentSessionBinding,
   targetTaskId: string,
 ): Promise<BindingScope> {
-  // Serialize every binding-scope write through one transaction-scoped
-  // advisory lock. SELECT ... FOR UPDATE with ORDER BY cannot guarantee lock
-  // acquisition order (Postgres locks rows in scan order, not output order),
-  // so parallel agent waves touching the same subtree deadlocked on these
-  // tuple locks (11 deadlocks / 48h, all on this query). The advisory lock
-  // makes same-scope operations strictly sequential; different scopes keep
-  // independent keys and never contend. Released at commit/rollback.
-  await tx.execute(
-    sql`select pg_advisory_xact_lock(hashtext(${`binding-scope:${expectedBinding.taskId}`}))`,
-  );
+  // Every writer touching a bound subtree must take the common project scope
+  // lock before task rows. The shared helper also fixes project/FK lock order
+  // relative to lane writers and other binding/delivery/relation paths.
+  try {
+    await lockBindingProjectScope(tx, [expectedBinding.projectId]);
+  } catch (error) {
+    if (error instanceof HTTPException && error.status === 404) {
+      throw staleBinding();
+    }
+    throw error;
+  }
   let initial: BindingScope;
   try {
     initial = await resolveTaskSubtreeScope(
@@ -294,7 +305,9 @@ export async function bindingCardGetSubtask(
     const freshScope = await lockBindingScope(tx, ctx, binding, task.id);
     const freshTask = assertSubtaskInScope(freshScope, task.id);
     const columns = await loadColumns(freshScope.projectId, tx);
-    const labelMap = new Map(columns.map((column) => [column.slug, column.name]));
+    const labelMap = new Map(
+      columns.map((column) => [column.slug, column.name]),
+    );
     const directEdges = await tx
       .select({ targetTaskId: schema.taskRelationTable.targetTaskId })
       .from(schema.taskRelationTable)
@@ -306,8 +319,14 @@ export async function bindingCardGetSubtask(
       )
       .orderBy(asc(schema.taskRelationTable.position));
     const directSubtasks = directEdges
-      .map((edge) => freshScope.tasks.find((candidate) => candidate.id === edge.targetTaskId))
-      .filter((candidate): candidate is NonNullable<typeof candidate> => Boolean(candidate));
+      .map((edge) =>
+        freshScope.tasks.find(
+          (candidate) => candidate.id === edge.targetTaskId,
+        ),
+      )
+      .filter((candidate): candidate is NonNullable<typeof candidate> =>
+        Boolean(candidate),
+      );
 
     return {
       subtask: {
@@ -426,6 +445,13 @@ export async function bindingCardUpdate(
       .limit(1);
     if (!locked) throw notFound();
     await assertTaskContentRevision(tx, task.id, body.expectedContentRevision);
+    if (body.patch.description !== undefined) {
+      await assertContentAssetReferencesAvailable(
+        updates.description,
+        { taskId: task.id },
+        tx,
+      );
+    }
     if (updates.status !== undefined) {
       const [column] = await tx
         .select({ id: schema.columnTable.id })
@@ -499,6 +525,9 @@ export async function bindingCardCreateSubtask(
   const { binding, scope } = await loadScopedBinding(ctx);
   const parent = assertInScope(scope, scope.rootTaskId);
   await assertDescriptionAllowed(scope, body.description !== undefined);
+  if (body.description !== undefined) {
+    assertNoAssetReferencesOnNewOwner(body.description);
+  }
   const status = body.status || "to-do";
   const priority = body.priority || "no-priority";
   await assertValidTaskStatus(status, scope.projectId);
@@ -679,6 +708,13 @@ export async function bindingCardUpdateSubtask(
       .limit(1);
     if (!locked) throw notFound();
     await assertTaskContentRevision(tx, task.id, body.expectedContentRevision);
+    if (body.patch.description !== undefined) {
+      await assertContentAssetReferencesAvailable(
+        updates.description,
+        { taskId: task.id },
+        tx,
+      );
+    }
     if (updates.status !== undefined) {
       const [column] = await tx
         .select({ id: schema.columnTable.id })
@@ -789,6 +825,11 @@ export async function bindingCardDeleteSubtask(
           inArray(schema.taskRelationTable.targetTaskId, descendantIds),
         ),
       );
+    const assetRows = await tx
+      .select({ objectKey: schema.assetTable.objectKey })
+      .from(schema.assetTable)
+      .where(inArray(schema.assetTable.taskId, descendantIds))
+      .for("update");
     await tx
       .delete(schema.taskTable)
       .where(inArray(schema.taskTable.id, descendantIds));
@@ -803,10 +844,14 @@ export async function bindingCardDeleteSubtask(
       deletedDescendantCount: descendantIds.length,
       deletedTaskIds: descendantIds,
       deletedRelations,
+      assetKeys: assetRows.map((asset) => asset.objectKey),
       parentTaskId: parent.id,
       parentContentRevision: updatedParent.contentRevision,
     };
   });
+  if (result.assetKeys.length > 0) {
+    void deleteS3Keys(result.assetKeys).catch(() => {});
+  }
   for (const taskId of result.deletedTaskIds) {
     await publishEvent("task.deleted", {
       taskId,
@@ -845,10 +890,7 @@ function parseCommentCursor(cursor?: string) {
   const id = separator >= 0 ? cursor.slice(separator + 1) : "";
   if (/^-?\d{1,20}$/.test(rawTimestamp)) {
     const timestampMicros = BigInt(rawTimestamp);
-    if (
-      timestampMicros < MIN_PG_BIGINT ||
-      timestampMicros > MAX_PG_BIGINT
-    ) {
+    if (timestampMicros < MIN_PG_BIGINT || timestampMicros > MAX_PG_BIGINT) {
       return null;
     }
     return { timestampMicros: timestampMicros.toString(), id };
@@ -920,9 +962,7 @@ async function listCommentsForTask(
       authorName: row.authorName ?? row.externalUserName ?? "Unknown",
     })),
     nextCursor:
-      hasMore && last
-        ? `${last.cursorCreatedAtMicros}|${last.id}`
-        : null,
+      hasMore && last ? `${last.cursorCreatedAtMicros}|${last.id}` : null,
   };
 }
 
@@ -961,6 +1001,11 @@ export async function bindingCardCreateSubtaskComment(
   const comment = await db.transaction(async (tx) => {
     const freshScope = await lockBindingScope(tx, ctx, binding, task.id);
     const scopedTask = assertSubtaskInScope(freshScope, task.id);
+    await assertContentAssetReferencesAvailable(
+      content,
+      { taskId: scopedTask.id },
+      tx,
+    );
     const [row] = await tx
       .insert(schema.activityTable)
       .values({
@@ -998,6 +1043,11 @@ export async function bindingCardCreateComment(
   assertInScope(scope, scope.rootTaskId);
   const comment = await db.transaction(async (tx) => {
     await lockBindingScope(tx, ctx, binding, scope.rootTaskId);
+    await assertContentAssetReferencesAvailable(
+      content,
+      { taskId: scope.rootTaskId },
+      tx,
+    );
     const [comment] = await tx
       .insert(schema.activityTable)
       .values({
@@ -1215,12 +1265,13 @@ const BINDING_MAX_FILES_PER_RESOURCE = 20;
 async function resolveUploadOwner(
   ownerType: "task_description" | "task_comment",
   ownerId: string,
+  executor: typeof db | ShareTransaction = db,
 ) {
   if (ownerType === "task_comment") {
     // UAT bug iss_20261116113109: a comment-scoped upload carries the comment
     // (activity) id, not the task id. Resolve the owning task from the comment
     // first; fall back to the raw task id for the established task-level form.
-    const [comment] = await db
+    const [comment] = await executor
       .select({
         commentId: schema.activityTable.id,
         taskId: schema.activityTable.taskId,
@@ -1254,7 +1305,7 @@ async function resolveUploadOwner(
       };
     }
   }
-  const [task] = await db
+  const [task] = await executor
     .select({
       id: schema.taskTable.id,
       projectId: schema.taskTable.projectId,
@@ -1283,6 +1334,53 @@ async function resolveUploadOwner(
     ownerId,
     surface: ownerType === "task_comment" ? "comment" : "description",
   };
+}
+
+async function cleanupUnfinalizedBindingUpload(
+  ctx: BindingContext,
+  binding: AgentSessionBinding,
+  owner: Awaited<ReturnType<typeof resolveUploadOwner>>,
+  key: string,
+) {
+  let shouldDelete = false;
+  try {
+    shouldDelete = await db.transaction(async (tx) => {
+      const freshScope = await lockBindingScope(tx, ctx, binding, owner.taskId);
+      if (!freshScope.tasks.some((task) => task.id === owner.taskId)) {
+        return false;
+      }
+      if (
+        owner.ownerType === "task_description" &&
+        freshScope.manifestProject
+      ) {
+        return false;
+      }
+      const freshOwner = await resolveUploadOwner(
+        owner.ownerType,
+        owner.ownerId,
+        tx,
+      );
+      if (
+        freshOwner.projectId !== freshScope.projectId ||
+        freshOwner.taskId !== owner.taskId ||
+        !assertContentAssetKeyMatchesContext(key, {
+          workspaceId: freshOwner.workspaceId,
+          ownerType: freshOwner.ownerType,
+          ownerId: freshOwner.ownerId,
+        })
+      ) {
+        return false;
+      }
+      return markShareUploadCleanupPending(tx, key);
+    });
+  } catch {
+    // Stale/revoked bindings and owner changes fail closed.
+  }
+  if (shouldDelete) {
+    void deleteS3Object(key).catch(() => {
+      console.error("Failed to delete staged agent-session upload object");
+    });
+  }
 }
 
 export async function bindingCardCreateUploadTicket(
@@ -1383,13 +1481,13 @@ export async function bindingCardFinalizeUpload(
   try {
     validateFullLinkUploadInput(input.contentType, input.size);
   } catch (error) {
-    await deleteS3Object(normalizedKey).catch(() => {});
+    await cleanupUnfinalizedBindingUpload(ctx, binding, owner, normalizedKey);
     throw new HTTPException(400, {
       message: error instanceof Error ? error.message : "Invalid upload",
     });
   }
   if (input.size > BINDING_MAX_BYTES_PER_FILE) {
-    await deleteS3Object(normalizedKey).catch(() => {});
+    await cleanupUnfinalizedBindingUpload(ctx, binding, owner, normalizedKey);
     throw new HTTPException(400, {
       message: "Upload exceeds the 10MB per-file binding limit.",
     });
@@ -1407,13 +1505,13 @@ export async function bindingCardFinalizeUpload(
   const actualType =
     (actual.contentType ?? "").toLowerCase().split(";")[0]?.trim() ?? "";
   if (actualLength <= 0 || actualLength !== input.size) {
-    await deleteS3Object(normalizedKey).catch(() => {});
+    await cleanupUnfinalizedBindingUpload(ctx, binding, owner, normalizedKey);
     throw new HTTPException(400, {
       message: "Uploaded file size does not match the finalized metadata.",
     });
   }
   if (actualType !== input.contentType.toLowerCase().split(";")[0]?.trim()) {
-    await deleteS3Object(normalizedKey).catch(() => {});
+    await cleanupUnfinalizedBindingUpload(ctx, binding, owner, normalizedKey);
     throw new HTTPException(400, {
       message: "Uploaded file type does not match the finalized metadata.",
     });
@@ -1423,13 +1521,13 @@ export async function bindingCardFinalizeUpload(
     try {
       prefix = await getPrivateObjectPrefix(normalizedKey);
     } catch {
-      await deleteS3Object(normalizedKey).catch(() => {});
+      await cleanupUnfinalizedBindingUpload(ctx, binding, owner, normalizedKey);
       throw new HTTPException(503, {
         message: "Could not verify the uploaded image. Try uploading it again.",
       });
     }
     if (!hasValidImageSignature(actualType, prefix)) {
-      await deleteS3Object(normalizedKey).catch(() => {});
+      await cleanupUnfinalizedBindingUpload(ctx, binding, owner, normalizedKey);
       throw new HTTPException(400, {
         message: "Uploaded image bytes do not match the declared image type.",
       });
@@ -1439,14 +1537,20 @@ export async function bindingCardFinalizeUpload(
   let asset: { id: string };
   try {
     asset = await db.transaction(async (tx) => {
-      const freshScope = await lockBindingScope(
-        tx,
-        ctx,
-        binding,
-        owner.taskId,
-      );
+      const freshScope = await lockBindingScope(tx, ctx, binding, owner.taskId);
       if (
         !freshScope.tasks.some((candidate) => candidate.id === owner.taskId)
+      ) {
+        throw notFound();
+      }
+      const freshOwner = await resolveUploadOwner(
+        input.ownerType,
+        input.ownerId,
+        tx,
+      );
+      if (
+        freshOwner.taskId !== owner.taskId ||
+        freshOwner.projectId !== freshScope.projectId
       ) {
         throw notFound();
       }
@@ -1468,6 +1572,11 @@ export async function bindingCardFinalizeUpload(
           message: "This upload key has already been finalized.",
         });
       }
+      if (await hasShareUploadCleanupMarker(tx, normalizedKey)) {
+        throw new HTTPException(409, {
+          message: "This upload key is no longer available.",
+        });
+      }
       const [usage] = await tx
         .select({ fileCount: count() })
         .from(schema.assetTable)
@@ -1485,16 +1594,16 @@ export async function bindingCardFinalizeUpload(
       const [row] = await tx
         .insert(schema.assetTable)
         .values({
-          workspaceId: owner.workspaceId,
-          projectId: owner.projectId,
-          taskId: owner.taskId,
+          workspaceId: freshOwner.workspaceId,
+          projectId: freshOwner.projectId,
+          taskId: freshOwner.taskId,
           documentId: null,
           goalCheckinId: null,
           filename: input.filename,
           mimeType: actualType,
           size: actualLength,
           kind: actualType.startsWith("image/") ? "image" : "attachment",
-          surface: owner.surface,
+          surface: freshOwner.surface,
           createdBy: null,
           objectKey: normalizedKey,
         })
@@ -1505,16 +1614,7 @@ export async function bindingCardFinalizeUpload(
       return row;
     });
   } catch (error) {
-    // Do not delete a key that another finalizer already committed. Other
-    // conflicts (notably stale_binding after a revoke/rebind) own only a
-    // staged object and must clean it up.
-    const committedDuplicate =
-      error instanceof HTTPException &&
-      error.status === 409 &&
-      error.message.includes("already been finalized");
-    if (!committedDuplicate) {
-      await deleteS3Object(normalizedKey).catch(() => {});
-    }
+    await cleanupUnfinalizedBindingUpload(ctx, binding, owner, normalizedKey);
     throw error;
   }
   await publishEvent("asset.created", {

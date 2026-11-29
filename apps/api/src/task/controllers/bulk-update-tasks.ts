@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNull, max, type SQL } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
+import { assertNoActiveBindingTreeTouchesTasks } from "../../agent-session/binding-scope-guard";
 import db from "../../database";
 import {
   columnTable,
@@ -16,7 +17,10 @@ import {
   lockTasksForStatusMutation,
 } from "../../execution/finalization-gate";
 import { assertUserWorkspacePermission } from "../../utils/require-workspace-permission";
-import { contentRevisionConflict, parseExpectedContentRevision } from "../content-revision";
+import {
+  contentRevisionConflict,
+  parseExpectedContentRevision,
+} from "../content-revision";
 import { lockProjectTaskLanes } from "../lock-project-task-lanes";
 import { assertTaskAssigneeInWorkspace } from "../validate-task-assignee";
 import { assertValidPriority, VIRTUAL_STATUSES } from "../validate-task-fields";
@@ -300,7 +304,10 @@ async function bulkUpdateTasks({
         tasks,
         revisions,
         apply: (task, nextContentRevision) => ({
-          set: { priority: value as string, contentRevision: nextContentRevision },
+          set: {
+            priority: value as string,
+            contentRevision: nextContentRevision,
+          },
           where: and(
             eq(taskTable.id, task.id),
             eq(taskTable.contentRevision, revisions.get(task.id) ?? -1),
@@ -336,7 +343,10 @@ async function bulkUpdateTasks({
         tasks,
         revisions,
         apply: (task, nextContentRevision) => ({
-          set: { userId: (value || null) as string | null, contentRevision: nextContentRevision },
+          set: {
+            userId: (value || null) as string | null,
+            contentRevision: nextContentRevision,
+          },
           where: and(
             eq(taskTable.id, task.id),
             eq(taskTable.contentRevision, revisions.get(task.id) ?? -1),
@@ -364,10 +374,38 @@ async function bulkUpdateTasks({
       // Deleting cards kills their task-scoped share links in the same
       // transaction, mirroring the single-delete route.
       const deletedCount = await db.transaction(async (tx) => {
+        const projectIds = [...new Set(tasks.map((task) => task.projectId))];
+        await lockProjectTaskLanes(tx, projectIds);
+        const expectedProjectByTaskId = new Map(
+          tasks.map((task) => [task.id, task.projectId]),
+        );
+        const taskIds = [...new Set(foundIds)].sort();
+        for (const taskId of taskIds) {
+          const [lockedTask] = await tx
+            .select({ id: taskTable.id, projectId: taskTable.projectId })
+            .from(taskTable)
+            .where(eq(taskTable.id, taskId))
+            .for("update")
+            .limit(1);
+          if (
+            !lockedTask ||
+            lockedTask.projectId !== expectedProjectByTaskId.get(taskId)
+          ) {
+            throw new HTTPException(409, {
+              message: "A task moved projects; refresh and retry the delete",
+            });
+          }
+        }
+        await assertNoActiveBindingTreeTouchesTasks(tx, projectIds, taskIds);
         const result = await tx
           .delete(taskTable)
-          .where(inArray(taskTable.id, foundIds))
+          .where(inArray(taskTable.id, taskIds))
           .returning({ id: taskTable.id });
+        if (result.length !== taskIds.length) {
+          throw new HTTPException(409, {
+            message: "Task set changed; refresh and retry the delete",
+          });
+        }
         if (result.length > 0) {
           await tx
             .update(shareLinkTable)
@@ -375,7 +413,10 @@ async function bulkUpdateTasks({
             .where(
               and(
                 eq(shareLinkTable.resourceType, "task"),
-                inArray(shareLinkTable.resourceId, result.map((row) => row.id)),
+                inArray(
+                  shareLinkTable.resourceId,
+                  result.map((row) => row.id),
+                ),
                 isNull(shareLinkTable.revokedAt),
               ),
             );

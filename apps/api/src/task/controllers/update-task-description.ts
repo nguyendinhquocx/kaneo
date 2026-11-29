@@ -5,7 +5,10 @@ import { taskTable, userTable } from "../../database/schema";
 import { publishEvent } from "../../events";
 import { assertFullRunFieldsImmutable } from "../../execution/finalization-gate";
 import createNotification from "../../notification/controllers/create-notification";
-import { deleteOrphanedAssets } from "../../storage/cleanup-assets";
+import {
+  assertContentAssetReferencesAvailable,
+  deleteOrphanedAssets,
+} from "../../storage/cleanup-assets";
 import { parseMentionIds } from "../../utils/parse-mentions";
 import { assertTaskContentRevision } from "../content-revision";
 
@@ -39,6 +42,11 @@ async function updateTaskDescription({
     }
 
     await assertTaskContentRevision(tx, id, expectedContentRevision);
+    await assertContentAssetReferencesAvailable(
+      description,
+      { taskId: id },
+      tx,
+    );
 
     // SPEC-kaneo-r10c-description-guard-v0-1 (Fix 1)
     await assertFullRunFieldsImmutable(tx, {

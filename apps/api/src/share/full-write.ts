@@ -1,9 +1,15 @@
 import { and, asc, eq, inArray, isNotNull, isNull, max, or } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
+import { assertNoActiveBindingTreeTouchesTasks } from "../agent-session/binding-scope-guard";
 import db, { schema } from "../database";
 import { publishEvent } from "../events";
 import { assertBulkTaskIdsGuard } from "../execution/phase-progress";
-import { deleteOrphanedAssets } from "../storage/cleanup-assets";
+import {
+  assertContentAssetReferencesAvailable,
+  assertNoAssetReferencesOnNewOwner,
+  deleteOrphanedAssets,
+  deleteS3Keys,
+} from "../storage/cleanup-assets";
 import {
   assertContentAssetKeyMatchesContext,
   createContentAssetUploadUrl,
@@ -15,6 +21,7 @@ import {
 } from "../storage/s3";
 import { assertTaskContentRevision } from "../task/content-revision";
 import { claimTaskNumber } from "../task/controllers/claim-task-numbers";
+import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
 import { lockProjectTaskLanes } from "../task/lock-project-task-lanes";
 import {
   assertValidPriority,
@@ -36,6 +43,9 @@ import {
 } from "./full-access";
 import {
   appendShareActionAudit,
+  hasShareUploadCleanupMarker,
+  lockCurrentShareLinkForWrite,
+  markShareUploadCleanupPending,
   type ResolvedShareLink,
 } from "./resolve-share-link";
 
@@ -164,6 +174,9 @@ export async function fullCreateTask(
   body: FullTaskWriteBody & { title: string },
 ) {
   const project = await getFullLinkProject(link.resourceId);
+  if (body.description !== undefined) {
+    assertNoAssetReferencesOnNewOwner(body.description);
+  }
   // Structural task creation remains available when an unrelated manifest
   // exists; only a caller-supplied description is denied project-wide.
   if (body.description !== undefined) {
@@ -185,7 +198,11 @@ export async function fullCreateTask(
     if (body.assigneeId) {
       // Re-validate membership under the transaction: a member removed
       // between the precheck and this commit must not receive the task.
-      await assertGuestAssigneeAllowed(body.assigneeId, project.workspaceId, tx);
+      await assertGuestAssigneeAllowed(
+        body.assigneeId,
+        project.workspaceId,
+        tx,
+      );
     }
     // claimTaskNumber holds the shared project lane lock; compute position
     // only after acquiring it so a concurrent move cannot make this snapshot
@@ -296,7 +313,9 @@ export async function fullMoveTask(
       .for("update")
       .limit(1);
     if (!targetColumn) {
-      throw new HTTPException(400, { message: "Invalid task move destination" });
+      throw new HTTPException(400, {
+        message: "Invalid task move destination",
+      });
     }
 
     const statuses = [...new Set([task.status, body.status])];
@@ -473,7 +492,11 @@ export async function fullUpdateTask(
     if (body.assigneeId) {
       // Re-validate membership under the transaction: a member removed
       // between the precheck and this commit must not receive the task.
-      await assertGuestAssigneeAllowed(body.assigneeId, project.workspaceId, tx);
+      await assertGuestAssigneeAllowed(
+        body.assigneeId,
+        project.workspaceId,
+        tx,
+      );
     }
     await lockOrdinaryProjectTasks(tx, project.id, [task.id]);
     if (body.expectedContentRevision === undefined) {
@@ -482,6 +505,13 @@ export async function fullUpdateTask(
       });
     }
     await assertTaskContentRevision(tx, task.id, body.expectedContentRevision);
+    if (updates.description !== undefined) {
+      await assertContentAssetReferencesAvailable(
+        updates.description,
+        { taskId: task.id },
+        tx,
+      );
+    }
     if (updates.status !== undefined) {
       const [currentLaneState] = await tx
         .select({
@@ -516,7 +546,9 @@ export async function fullUpdateTask(
         !targetColumn &&
         !VIRTUAL_STATUSES.includes(updates.status as never)
       ) {
-        throw new HTTPException(400, { message: "Invalid task move destination" });
+        throw new HTTPException(400, {
+          message: "Invalid task move destination",
+        });
       }
       updates.columnId = targetColumn?.id ?? null;
       if (updates.position === undefined) {
@@ -606,6 +638,7 @@ export async function fullDeleteTask(link: ResolvedShareLink, taskId: string) {
     // Use the same project-before-task lock order as guest lane moves so a
     // concurrent recursive delete cannot deadlock with a reorder.
     await lockProjectTaskLanes(tx, [project.id]);
+    const currentLink = await lockCurrentShareLinkForWrite(tx, link, "full");
     const [lockedRoot] = await tx
       .select({
         id: schema.taskTable.id,
@@ -729,6 +762,7 @@ export async function fullDeleteTask(link: ResolvedShareLink, taskId: string) {
     }
 
     const deletionIds = [...taskIds].sort();
+    await assertNoActiveBindingTreeTouchesTasks(tx, [project.id], deletionIds);
     await assertBulkTaskIdsGuard(tx, {
       taskIds: deletionIds,
       actorIsAgent: false,
@@ -833,7 +867,7 @@ export async function fullDeleteTask(link: ResolvedShareLink, taskId: string) {
       throw notFound();
     }
 
-    await audit(tx, link, "task.delete");
+    await audit(tx, currentLink, "task.delete");
 
     return {
       deletedTasks,
@@ -860,9 +894,7 @@ export async function fullDeleteTask(link: ResolvedShareLink, taskId: string) {
       targetTaskId: relation.targetTaskId,
     });
   }
-  for (const objectKey of deletion.assetKeys) {
-    deleteS3Object(objectKey).catch(() => {});
-  }
+  void deleteS3Keys(deletion.assetKeys).catch(() => {});
 
   return { success: true, deletedCount: deletion.deletedTasks.length };
 }
@@ -952,6 +984,11 @@ export async function fullCreateComment(
   const safeContent = stripCapabilityAssetTokens(content);
   const created = await db.transaction(async (tx) => {
     await lockOrdinaryProjectTasks(tx, project.id, [task.id]);
+    await assertContentAssetReferencesAvailable(
+      safeContent,
+      { taskId: task.id },
+      tx,
+    );
     const [activity] = await tx
       .insert(schema.activityTable)
       .values({
@@ -1042,6 +1079,11 @@ export async function fullUpdateComment(
       comment.id,
       comment.taskId,
       link.id,
+    );
+    await assertContentAssetReferencesAvailable(
+      safeContent,
+      { taskId: lockedComment.taskId },
+      tx,
     );
     const [row] = await tx
       .update(schema.activityTable)
@@ -1136,12 +1178,15 @@ export async function fullCreateDocument(
   body: { title: string; content: string },
 ) {
   await getFullLinkProject(link.resourceId);
+  assertNoAssetReferencesOnNewOwner(body.content);
 
   const created = await db.transaction(async (tx) => {
+    await lockBindingProjectScope(tx, [link.resourceId]);
+    const currentLink = await lockCurrentShareLinkForWrite(tx, link, "full");
     const [document] = await tx
       .insert(schema.documentTable)
       .values({
-        projectId: link.resourceId,
+        projectId: currentLink.resourceId,
         title: body.title,
         content: stripCapabilityAssetTokens(body.content),
         revision: 1,
@@ -1151,7 +1196,7 @@ export async function fullCreateDocument(
     if (!document) {
       throw new HTTPException(500, { message: "Failed to create document" });
     }
-    await audit(tx, link, "document.create");
+    await audit(tx, currentLink, "document.create");
     return document;
   });
 
@@ -1170,18 +1215,38 @@ export async function fullUpdateDocument(
 ) {
   await getFullLinkProject(link.resourceId);
   const document = await loadProjectDocument(documentId, link.resourceId);
+  const safeContent = stripCapabilityAssetTokens(body.content);
 
   const [updated] = await db.transaction(async (tx) => {
+    await lockBindingProjectScope(tx, [link.resourceId]);
+    const currentLink = await lockCurrentShareLinkForWrite(tx, link, "full");
+    const [lockedDocument] = await tx
+      .select()
+      .from(schema.documentTable)
+      .where(
+        and(
+          eq(schema.documentTable.id, document.id),
+          eq(schema.documentTable.projectId, currentLink.resourceId),
+        ),
+      )
+      .for("update")
+      .limit(1);
+    if (!lockedDocument) throw notFound();
+    await assertContentAssetReferencesAvailable(
+      safeContent,
+      { documentId: lockedDocument.id },
+      tx,
+    );
     const [row] = await tx
       .update(schema.documentTable)
       .set({
         title: body.title,
-        content: stripCapabilityAssetTokens(body.content),
+        content: safeContent,
         revision: body.revision + 1,
       })
       .where(
         and(
-          eq(schema.documentTable.id, document.id),
+          eq(schema.documentTable.id, lockedDocument.id),
           eq(schema.documentTable.revision, body.revision),
           // An archive committed between the precheck and this transaction
           // must win: never write content into an archived document.
@@ -1192,7 +1257,7 @@ export async function fullUpdateDocument(
     if (!row) {
       return [] as (typeof row)[];
     }
-    await audit(tx, link, "document.update");
+    await audit(tx, currentLink, "document.update");
     return [row];
   });
   if (!updated) {
@@ -1224,15 +1289,33 @@ export async function fullSetDocumentArchived(
   const document = await loadProjectDocument(documentId, link.resourceId);
 
   const [updated] = await db.transaction(async (tx) => {
+    await lockBindingProjectScope(tx, [link.resourceId]);
+    const currentLink = await lockCurrentShareLinkForWrite(tx, link, "full");
+    const [lockedDocument] = await tx
+      .select()
+      .from(schema.documentTable)
+      .where(
+        and(
+          eq(schema.documentTable.id, document.id),
+          eq(schema.documentTable.projectId, currentLink.resourceId),
+        ),
+      )
+      .for("update")
+      .limit(1);
+    if (!lockedDocument) throw notFound();
     const [row] = await tx
       .update(schema.documentTable)
       .set({ archivedAt: archived ? new Date() : null })
-      .where(eq(schema.documentTable.id, document.id))
+      .where(eq(schema.documentTable.id, lockedDocument.id))
       .returning();
     if (!row) {
       return [] as (typeof row)[];
     }
-    await audit(tx, link, archived ? "document.archive" : "document.unarchive");
+    await audit(
+      tx,
+      currentLink,
+      archived ? "document.archive" : "document.unarchive",
+    );
     return [row];
   });
   if (!updated) {
@@ -1264,21 +1347,35 @@ export async function fullDeleteDocument(
   }
 
   const assetKeys = await db.transaction(async (tx) => {
+    await lockBindingProjectScope(tx, [link.resourceId]);
+    const currentLink = await lockCurrentShareLinkForWrite(tx, link, "full");
+    const [lockedDocument] = await tx
+      .select()
+      .from(schema.documentTable)
+      .where(
+        and(
+          eq(schema.documentTable.id, document.id),
+          eq(schema.documentTable.projectId, link.resourceId),
+        ),
+      )
+      .for("update")
+      .limit(1);
+    if (!lockedDocument) throw notFound();
+
+    // Match content-asset finalization: document row before asset rows.
     const rows = await tx
       .select({ objectKey: schema.assetTable.objectKey })
       .from(schema.assetTable)
-      .where(eq(schema.assetTable.documentId, document.id))
+      .where(eq(schema.assetTable.documentId, lockedDocument.id))
       .for("update");
     await tx
       .delete(schema.documentTable)
-      .where(eq(schema.documentTable.id, document.id));
-    await audit(tx, link, "document.delete");
+      .where(eq(schema.documentTable.id, lockedDocument.id));
+    await audit(tx, currentLink, "document.delete");
     return rows.map((row) => row.objectKey);
   });
 
-  for (const objectKey of assetKeys) {
-    deleteS3Object(objectKey).catch(() => {});
-  }
+  void deleteS3Keys(assetKeys).catch(() => {});
   return { success: true };
 }
 
@@ -1323,20 +1420,25 @@ async function lockOrdinaryProjectTasks(
   tx: Tx,
   projectId: string,
   taskIds: string[],
+  options: { projectScopeLocked?: boolean } = {},
 ) {
+  if (!options.projectScopeLocked) {
+    await lockBindingProjectScope(tx, [projectId]);
+  }
   const orderedIds = [...new Set(taskIds)].sort();
-  const tasks =
-    orderedIds.length > 0
-      ? await tx
-          .select({
-            id: schema.taskTable.id,
-            projectId: schema.taskTable.projectId,
-          })
-          .from(schema.taskTable)
-          .where(inArray(schema.taskTable.id, orderedIds))
-          .orderBy(schema.taskTable.id)
-          .for("update")
-      : [];
+  const tasks = [];
+  for (const taskId of orderedIds) {
+    const [task] = await tx
+      .select({
+        id: schema.taskTable.id,
+        projectId: schema.taskTable.projectId,
+      })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.id, taskId))
+      .for("update")
+      .limit(1);
+    if (task) tasks.push(task);
+  }
   if (
     tasks.length !== orderedIds.length ||
     tasks.some((task) => task.projectId !== projectId)
@@ -1421,7 +1523,20 @@ export async function fullCreateRelation(
   }
 
   const created = await db.transaction(async (tx) => {
-    await lockOrdinaryProjectTasks(tx, project.id, [sourceTaskId, targetTaskId]);
+    await lockBindingProjectScope(tx, [project.id]);
+    if (relationType === "subtask") {
+      await assertNoActiveBindingTreeTouchesTasks(
+        tx,
+        [project.id],
+        [sourceTaskId, targetTaskId],
+      );
+    }
+    await lockOrdinaryProjectTasks(
+      tx,
+      project.id,
+      [sourceTaskId, targetTaskId],
+      { projectScopeLocked: true },
+    );
     const [existingRelation] = await tx
       .select({ id: schema.taskRelationTable.id })
       .from(schema.taskRelationTable)
@@ -1517,6 +1632,7 @@ export async function fullDeleteRelation(
       .select({
         sourceTaskId: schema.taskRelationTable.sourceTaskId,
         targetTaskId: schema.taskRelationTable.targetTaskId,
+        relationType: schema.taskRelationTable.relationType,
       })
       .from(schema.taskRelationTable)
       .where(eq(schema.taskRelationTable.id, relationId))
@@ -1524,10 +1640,20 @@ export async function fullDeleteRelation(
     if (!candidate) throw notFound();
 
     // Lock and revalidate both endpoints in the same transaction as delete.
-    await lockOrdinaryProjectTasks(tx, project.id, [
-      candidate.sourceTaskId,
-      candidate.targetTaskId,
-    ]);
+    await lockBindingProjectScope(tx, [project.id]);
+    if (candidate.relationType === "subtask") {
+      await assertNoActiveBindingTreeTouchesTasks(
+        tx,
+        [project.id],
+        [candidate.sourceTaskId, candidate.targetTaskId],
+      );
+    }
+    await lockOrdinaryProjectTasks(
+      tx,
+      project.id,
+      [candidate.sourceTaskId, candidate.targetTaskId],
+      { projectScopeLocked: true },
+    );
     const [relation] = await tx
       .select({
         id: schema.taskRelationTable.id,
@@ -2024,9 +2150,10 @@ async function lockUploadResource(tx: Tx, owner: UploadOwnerSurface) {
 async function resolveGuestUploadOwner(
   ownerType: UploadOwnerType,
   ownerId: string,
+  executor: typeof db | Tx = db,
 ): Promise<UploadOwnerSurface> {
   if (ownerType === "task_description" || ownerType === "task_comment") {
-    const [task] = await db
+    const [task] = await executor
       .select({
         id: schema.taskTable.id,
         projectId: schema.taskTable.projectId,
@@ -2053,7 +2180,7 @@ async function resolveGuestUploadOwner(
     };
   }
 
-  const [document] = await db
+  const [document] = await executor
     .select({
       id: schema.documentTable.id,
       projectId: schema.documentTable.projectId,
@@ -2117,7 +2244,48 @@ async function assertGuestUploadTargetAllowedInTransaction(
     await lockOrdinaryProjectTasks(tx, owner.projectId, [owner.taskId]);
     return;
   }
+  // Document uploads must take the project lock before the document row so
+  // project deletion cannot hold a link lock while waiting on that document.
+  await lockBindingProjectScope(tx, [owner.projectId]);
   await lockUploadResource(tx, owner);
+}
+
+async function cleanupUnfinalizedFullShareUpload(
+  link: ResolvedShareLink,
+  owner: UploadOwnerSurface,
+  objectKey: string,
+) {
+  let shouldDelete = false;
+  try {
+    shouldDelete = await db.transaction(async (tx) => {
+      // Match the success path: owner/project serialization before link row.
+      await assertGuestUploadTargetAllowedInTransaction(tx, owner);
+      const currentLink = await lockCurrentShareLinkForWrite(tx, link, "full");
+      const freshOwner = await resolveGuestUploadOwner(
+        owner.ownerType,
+        owner.ownerId,
+        tx,
+      );
+      assertUploadOwnerInLink(freshOwner, currentLink);
+      if (
+        !assertContentAssetKeyMatchesContext(objectKey, {
+          workspaceId: freshOwner.workspaceId,
+          ownerType: freshOwner.ownerType,
+          ownerId: freshOwner.ownerId,
+        })
+      ) {
+        return false;
+      }
+      return markShareUploadCleanupPending(tx, objectKey);
+    });
+  } catch {
+    // Revoked links, moved/controlled owners and database failures fail closed.
+  }
+  if (shouldDelete) {
+    void deleteS3Object(objectKey).catch(() => {
+      console.error("Failed to delete staged full-share upload object");
+    });
+  }
 }
 
 function resourceAssetWhere(owner: UploadOwnerSurface) {
@@ -2230,13 +2398,13 @@ export async function fullFinalizeUpload(
   try {
     validateFullLinkUploadInput(input.contentType, input.size);
   } catch (error) {
-    await deleteS3Object(normalizedKey).catch(() => {});
+    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
     throw new HTTPException(400, {
       message: error instanceof Error ? error.message : "Invalid upload",
     });
   }
   if (input.size > FULL_LINK_MAX_BYTES_PER_FILE) {
-    await deleteS3Object(normalizedKey).catch(() => {});
+    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
     throw new HTTPException(400, {
       message: "Upload exceeds the 10MB per-file share-link limit.",
     });
@@ -2244,7 +2412,7 @@ export async function fullFinalizeUpload(
   try {
     await assertGuestUploadTargetAllowed(owner);
   } catch (error) {
-    await deleteS3Object(normalizedKey).catch(() => {});
+    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
     throw error;
   }
 
@@ -2261,19 +2429,19 @@ export async function fullFinalizeUpload(
   const actualType =
     (actual.contentType ?? "").toLowerCase().split(";")[0]?.trim() ?? "";
   if (actualLength <= 0 || actualLength !== input.size) {
-    await deleteS3Object(normalizedKey).catch(() => {});
+    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
     throw new HTTPException(400, {
       message: "Uploaded file size does not match the finalized metadata.",
     });
   }
   if (actualType !== input.contentType.toLowerCase().split(";")[0]?.trim()) {
-    await deleteS3Object(normalizedKey).catch(() => {});
+    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
     throw new HTTPException(400, {
       message: "Uploaded file type does not match the finalized metadata.",
     });
   }
   if (actualLength > FULL_LINK_MAX_BYTES_PER_FILE) {
-    await deleteS3Object(normalizedKey).catch(() => {});
+    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
     throw new HTTPException(400, {
       message: "Upload exceeds the 10MB per-file share-link limit.",
     });
@@ -2284,13 +2452,13 @@ export async function fullFinalizeUpload(
     try {
       prefix = await getPrivateObjectPrefix(normalizedKey);
     } catch {
-      await deleteS3Object(normalizedKey).catch(() => {});
+      await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
       throw new HTTPException(503, {
         message: "Could not verify the uploaded image. Try uploading it again.",
       });
     }
     if (!hasValidImageSignature(actualType, prefix)) {
-      await deleteS3Object(normalizedKey).catch(() => {});
+      await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
       throw new HTTPException(400, {
         message: "Uploaded image bytes do not match the declared image type.",
       });
@@ -2302,50 +2470,66 @@ export async function fullFinalizeUpload(
     countResourceAssets(resourceAssetWhere(owner)),
   ]);
   if (usage.totalSize + actualLength > FULL_LINK_MAX_TOTAL_BYTES) {
-    await deleteS3Object(normalizedKey).catch(() => {});
+    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
     throw new HTTPException(400, {
       message: "Share-link upload quota exceeded (100MB total).",
     });
   }
   if (resourceCount >= FULL_LINK_MAX_FILES_PER_RESOURCE) {
-    await deleteS3Object(normalizedKey).catch(() => {});
+    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
     throw new HTTPException(400, {
       message: "This resource already has the maximum number of files.",
     });
   }
 
-  const values = {
-    workspaceId: owner.workspaceId,
-    projectId: owner.projectId,
-    taskId: owner.taskId,
-    documentId: owner.documentId,
-    goalCheckinId: null,
-    filename: input.filename,
-    mimeType: actualType,
-    size: actualLength,
-    kind: actualType.startsWith("image/") ? "image" : "attachment",
-    surface: owner.surface,
-    // Created by the capability, not a user.
-    createdBy: null,
-  };
-
   let assetId: string;
   try {
     assetId = await db.transaction(async (tx) => {
-      // Serialize finalization per share link, then re-check resource scope,
-      // agent-control state, and quota/count under the matching row locks.
-      await tx
-        .select({ id: schema.shareLinkTable.id })
-        .from(schema.shareLinkTable)
-        .where(eq(schema.shareLinkTable.id, link.id))
-        .for("update")
-        .limit(1);
-      // The cap belongs to the shared resource, not to a bearer link. Lock
-      // its row so finalizations through different links serialize as well.
+      // Lock the target/project scope before the link row. Full-share comment
+      // writes take the same scope lock, then their audit FK needs KEY SHARE
+      // on this link row; reversing this order creates a deadlock cycle.
       await assertGuestUploadTargetAllowedInTransaction(tx, owner);
+      const currentLink = await lockCurrentShareLinkForWrite(tx, link, "full");
+      const freshOwner = await resolveGuestUploadOwner(
+        input.ownerType,
+        input.ownerId,
+        tx,
+      );
+      assertUploadOwnerInLink(freshOwner, currentLink);
+      if (
+        !assertContentAssetKeyMatchesContext(normalizedKey, {
+          workspaceId: freshOwner.workspaceId,
+          ownerType: freshOwner.ownerType,
+          ownerId: freshOwner.ownerId,
+        })
+      ) {
+        throw new HTTPException(400, {
+          message: "Upload key does not match the content resource.",
+        });
+      }
+
+      const [duplicateKey] = await tx
+        .select({ id: schema.assetTable.id })
+        .from(schema.assetTable)
+        .where(eq(schema.assetTable.objectKey, normalizedKey))
+        .limit(1);
+      if (duplicateKey) {
+        throw new HTTPException(409, {
+          message: "This upload key has already been finalized.",
+        });
+      }
+      if (await hasShareUploadCleanupMarker(tx, normalizedKey)) {
+        throw new HTTPException(409, {
+          message: "This upload key is no longer available.",
+        });
+      }
+
       const [lockedUsage, lockedResourceCount] = await Promise.all([
-        getFullLinkUploadUsage({ shareLinkId: link.id, executor: tx }),
-        countResourceAssets(resourceAssetWhere(owner), tx),
+        getFullLinkUploadUsage({
+          shareLinkId: currentLink.id,
+          executor: tx,
+        }),
+        countResourceAssets(resourceAssetWhere(freshOwner), tx),
       ]);
       if (lockedUsage.totalSize + actualLength > FULL_LINK_MAX_TOTAL_BYTES) {
         throw new HTTPException(400, {
@@ -2358,50 +2542,32 @@ export async function fullFinalizeUpload(
         });
       }
 
-      const [duplicateKey] = await tx
-        .select({ id: schema.assetTable.id })
-        .from(schema.assetTable)
-        .where(eq(schema.assetTable.objectKey, normalizedKey))
-        .limit(1);
-      if (duplicateKey) {
-        // A concurrent finalize committed this key while we waited for the
-        // link lock. Fail without touching its storage object.
-        throw new HTTPException(409, {
-          message: "This upload key has already been finalized.",
-        });
-      }
-
       const [row] = await tx
         .insert(schema.assetTable)
-        .values({ ...values, objectKey: normalizedKey })
+        .values({
+          workspaceId: freshOwner.workspaceId,
+          projectId: freshOwner.projectId,
+          taskId: freshOwner.taskId,
+          documentId: freshOwner.documentId,
+          goalCheckinId: null,
+          filename: input.filename,
+          mimeType: actualType,
+          size: actualLength,
+          kind: actualType.startsWith("image/") ? "image" : "attachment",
+          surface: freshOwner.surface,
+          // Created by the capability, not a user.
+          createdBy: null,
+          objectKey: normalizedKey,
+        })
         .returning({ id: schema.assetTable.id });
       if (!row) {
         throw new HTTPException(500, { message: "Failed to persist asset" });
       }
-      // Audit row carries the asset id so per-link quota accounting stays
-      // exact; both commits roll back together.
-      await appendShareActionAudit(link, "asset.finalize", tx, row.id);
+      await appendShareActionAudit(currentLink, "asset.finalize", tx, row.id);
       return row.id;
     });
   } catch (error) {
-    // Transaction failed. Delete the staged object ONLY when no committed
-    // asset owns the key: a concurrent finalize that committed first (or a
-    // duplicate-key rejection from one) must keep its storage object, or a
-    // harmless retry would destroy another request's live attachment.
-    const isDuplicateKeyError =
-      (error as { code?: string }).code === "23505";
-    let keyCommitted = isDuplicateKeyError;
-    if (!keyCommitted) {
-      const [committed] = await db
-        .select({ id: schema.assetTable.id })
-        .from(schema.assetTable)
-        .where(eq(schema.assetTable.objectKey, normalizedKey))
-        .limit(1);
-      keyCommitted = Boolean(committed);
-    }
-    if (!keyCommitted) {
-      await deleteS3Object(normalizedKey).catch(() => {});
-    }
+    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
     throw error;
   }
 

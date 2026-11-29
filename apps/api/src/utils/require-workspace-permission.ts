@@ -4,6 +4,10 @@ import type { Context, Next } from "hono";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
 export type PermissionMap = Record<string, string[]>;
+type PermissionTransaction = Parameters<
+  Parameters<typeof db.transaction>[0]
+>[0];
+type PermissionQueryExecutor = typeof db | PermissionTransaction;
 
 type ApiKeyContext = {
   permissions?: PermissionMap | null;
@@ -70,8 +74,9 @@ function parsePermissionStatements(
 async function customRoleStatements(
   workspaceId: string,
   role: string,
+  executor: PermissionQueryExecutor = db,
 ): Promise<Record<string, readonly string[]> | null> {
-  const [row] = await db
+  const [row] = await executor
     .select({ permission: schema.workspaceRoleTable.permission })
     .from(schema.workspaceRoleTable)
     .where(
@@ -105,8 +110,9 @@ export async function hasUserWorkspacePermission(
   userId: string,
   workspaceId: string,
   permissions: PermissionMap,
+  executor: PermissionQueryExecutor = db,
 ): Promise<boolean> {
-  const [user] = await db
+  const [user] = await executor
     .select({ role: schema.userTable.role })
     .from(schema.userTable)
     .where(eq(schema.userTable.id, userId))
@@ -116,7 +122,7 @@ export async function hasUserWorkspacePermission(
     return true;
   }
 
-  const [member] = await db
+  const [member] = await executor
     .select({ role: schema.workspaceUserTable.role })
     .from(schema.workspaceUserTable)
     .where(
@@ -136,7 +142,7 @@ export async function hasUserWorkspacePermission(
   // missed the seed (e.g., seed failed during workspace creation and
   // the boot-time backfill hasn't run yet).
   const statements =
-    (await customRoleStatements(workspaceId, member.role)) ??
+    (await customRoleStatements(workspaceId, member.role, executor)) ??
     builtInRoleStatements(member.role);
 
   return Boolean(statements && satisfies(statements, permissions));
@@ -146,8 +152,16 @@ export async function assertUserWorkspacePermission(
   userId: string,
   workspaceId: string,
   permissions: PermissionMap,
+  executor: PermissionQueryExecutor = db,
 ): Promise<void> {
-  if (!(await hasUserWorkspacePermission(userId, workspaceId, permissions))) {
+  if (
+    !(await hasUserWorkspacePermission(
+      userId,
+      workspaceId,
+      permissions,
+      executor,
+    ))
+  ) {
     throw new HTTPException(403, { message: "Insufficient permissions" });
   }
 }
