@@ -1,0 +1,28 @@
+== 1/8 read-only baseline and candidate config checks
+Kaneo migration/schema PASS: head=0056_agent_session_delivery_generation id=60 migrations=60 hash=e03ce7c2eac9e8448c632d2d0ede0a8add655824aa8c73e1d11043e3f67104fa required_columns=70/70 named_constraints=7/7 agent_session_indexes=6/5 integration_fk=1 backfill_gaps=0 project_default_gaps=0 marker_counts_valid=0 (read-only)
+Kaneo backup plan PASS: compose=18432de3d979f85230479ea7e71110a9a6027e96b4aefa82cf78629f9a2705ed image=ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.0-candidate-ce629fe1-ui-agent-polish-r3@sha256:c4e4e4b6c9cfcaa79ae2c27c00c280d4dd881563ccd67f2594006cf2235afb2e (no mutation; R2 mirror and restore remain gated).
+{"backup_id": "kaneo-20261126T135800Z", "ciphertext_sha256": "7ca71fd7c90411fea2efc1e9ede087de5c60a1abe8f605bbc73762d2003bb0cf", "project": "kaneo", "receipt_sha256": "e5d3131dfb1f0636592c75308bfa6f96ec5315cfc5406b10a5df005f3fa0c6bd", "require_current": false, "status": "PASS"}
+Kaneo backup receipt identity/freshness PASS: kaneo-20261126T135800Z
+== 2/8 install reviewed backup wrapper and verify both current and candidate pins
+Kaneo backup plan PASS: compose=18432de3d979f85230479ea7e71110a9a6027e96b4aefa82cf78629f9a2705ed image=ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.0-candidate-ce629fe1-ui-agent-polish-r3@sha256:c4e4e4b6c9cfcaa79ae2c27c00c280d4dd881563ccd67f2594006cf2235afb2e (no mutation; R2 mirror and restore remain gated).
+== 3/8 atomically flip Compose to the digest-pinned candidate
+== 4/8 sync candidate recovery metadata before the pre-apply snapshot
+Kaneo recovery metadata PASS: source_revision=3eb19f9edf86a3ae835a394e4c2ba9215280f364 snapshot_sha256=ee2e0b1d8788ae3646ea9e5ef80ad14e9fac6449c3f26968858061c0d333b9c6
+== 5/8 create the pre-apply encrypted snapshot (R2 mirror remains a separate gate)
+89588dea9a7af056e6b77aa49fe887ebdb474590515c89ca363a1c3a5a91bdd9  /srv/.home-server-recovery-kaneo-staging/kaneo-20261129T065407Z/kaneo-20261129T065407Z.age
+0273152dd3adf53f0d3c35c72634be2e436e0d4edd3b945a59d3ea79ce220fec  /srv/.home-server-recovery-kaneo-staging/kaneo-20261129T065407Z/kaneo-20261129T065407Z.receipt.json
+Kaneo encrypted backup created: kaneo-20261129T065407Z (local outbox only; R2 mirror still requires separate gate).
+{"backup_id": "kaneo-20261129T065407Z", "ciphertext_sha256": "89588dea9a7af056e6b77aa49fe887ebdb474590515c89ca363a1c3a5a91bdd9", "project": "kaneo", "receipt_sha256": "0273152dd3adf53f0d3c35c72634be2e436e0d4edd3b945a59d3ea79ce220fec", "require_current": false, "status": "PASS"}
+Kaneo backup receipt identity/freshness PASS: kaneo-20261129T065407Z
+== 6/8 pull exact candidate, restart Kaneo, and verify image health/digest
+ Image ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.0-candidate-3eb19f9e-scope-lock-r1@sha256:7c0539b63ef690ac74e30632ed0a2dff0b22775cd16c230d42f6f64aa15c0877 Pulling 
+ Image ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.0-candidate-3eb19f9e-scope-lock-r1@sha256:7c0539b63ef690ac74e30632ed0a2dff0b22775cd16c230d42f6f64aa15c0877 Pulled 
+ Container kaneo-postgres Running 
+ Container kaneo Recreate 
+ Container kaneo Recreated 
+ Container kaneo-postgres Waiting 
+ Container kaneo-postgres Healthy 
+ Container kaneo Starting 
+ Container kaneo Started 
+== 7/8 verify unchanged migration/schema state and candidate recovery pair
+Kaneo migration verify BLOCKED: candidate Compose hash mismatch

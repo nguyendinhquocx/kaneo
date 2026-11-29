@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "spec": "scope-lock hardening R17-R25: owner-locked asset-bearing writers, in-tx authorization on authenticated deletes, full-share link revalidation, subtask asset cleanup (Terra R25 APPROVED)",
+  "wave": "scope-lock-r1",
+  "source_sha": "3eb19f9edf86a3ae835a394e4c2ba9215280f364",
+  "base_source_sha": "ce629fe13cc35c9b55724813b341ec8db5cafc0d",
+  "candidate_image": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.0-candidate-3eb19f9e-scope-lock-r1@sha256:7c0539b63ef690ac74e30632ed0a2dff0b22775cd16c230d42f6f64aa15c0877",
+  "candidate_manifest_digest": "sha256:7c0539b63ef690ac74e30632ed0a2dff0b22775cd16c230d42f6f64aa15c0877",
+  "candidate_compose_sha256": "128f0e58d28b6f8fc1bf8fa2ceca198903a5b3afa47f08e661c9b106802aaaad",
+  "source_archive_sha256": "392ad350fc8070afa5ca081841f82ceb7d4b4f808d506f20c2e40f9b659e64df",
+  "platform": "linux/amd64",
+  "dockerfile": "Dockerfile.kaneo",
+  "dirty_state": "Built from git archive of committed source 3eb19f9e only (pushed to github-main kaneo/prodesk-production); local unrelated/untracked files were excluded.",
+  "build": {
+    "builder": "ProDesk native Docker Buildx v0.35.0",
+    "command": "docker buildx build --platform linux/amd64 --no-cache --push --label org.opencontainers.image.revision=3eb19f9edf86a3ae835a394e4c2ba9215280f364 --label org.opencontainers.image.source=https://github.com/nguyendinhquocx/kaneo -f Dockerfile.kaneo -t ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.0-candidate-3eb19f9e-scope-lock-r1 .",
+    "result": "PASS; GHCR digest verified with imagetools inspect; image pulled on ProDesk; revision label matches source commit."
+  },
+  "verify": [
+    "Full API integration suite: 32 files / 372 tests PASS (maxWorkers=2) on this tree.",
+    "API tsc --noEmit PASS; git diff --check PASS; biome format applied to changed files.",
+    "Focused post-edit suites: agent-session-subtask-activity + task 20/20, document + project 10/10, full-share 55/55.",
+    "R25 independent Terra review: APPROVED, zero findings (in-tx authz deletes, full-share link lock, subtask asset cleanup, writer-gap classifications).",
+    "Migration delta: 0058_share_upload_cleanup_fence (head 60 -> 61, hash 99e75cd5d606dbd18b8755f767be2bedce80dcb5fcdd606fb34ed4b8fa25e2a7; adds table share_upload_cleanup(object_key PK, created_at)).",
+    "API container entrypoint migrates on boot (verified: production DB already at 0057 head 60 without a wave migrate step)."
+  ],
+  "rollback": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.0-candidate-ce629fe1-ui-agent-polish-r3@sha256:c4e4e4b6c9cfcaa79ae2c27c00c280d4dd881563ccd67f2594006cf2235afb2e (compose 18432de3)",
+  "deployment_status": "APPLIED + live checks PASS (health ok, home 200, migration head 61); no open verification debt for this wave (R2 mirror stays a separate owner gate).",
+  "deployment_lane": "scope-lock-r1 guarded apply PASS 2026-11-29 (after two BLOCKED pins corrections: wrapper survey pin, migration-verify candidate pins; both fixed and re-verified before completion). Compose 18432de3 -> 128f0e58; container recreated on 3eb19f9e@sha256:7c0539b6 healthy; migration 0058 applied on boot (drizzle head id=61 hash=99e75cd5, count=61, share_upload_cleanup present). HTTPS /api/health {\"status\":\"ok\"}, home 200. Pre-snapshot kaneo-20261129T065407Z PASS (ciphertext sha256 89588dea..., receipt sha256 0273152d...); post-snapshot created in the finish ceremony (steps 7-8 completion) with wrapper --plan PASS. R2 mirror remains a separate owner gate. Rollback pin: polish-r3 c4e4e4b6 (compose 18432de3).",
+  "pre_snapshot": {
+    "id": "kaneo-20261129T065407Z",
+    "ciphertext_sha256": "89588dea9a7af056e6b77aa49fe887ebdb474590515c89ca363a1c3a5a91bdd9",
+    "receipt_sha256": "0273152dd3adf53f0d3c35c72634be2e436e0d4edd3b945a59d3ea79ce220fec"
+  },
+  "post_snapshot": {
+    "id": "kaneo-20261129T065632Z",
+    "receipt_sha256": "a7ad20bfa7c1f524b18083d8f5f6107749073eecedb2062626ca6e4df5d4d5e3"
+  }
+}
