@@ -1,0 +1,5 @@
+== mirror pre-apply snapshot kaneo-20261129T145316Z
+Kaneo R2 mirror PASS: kaneo-20261129T145316Z (ciphertext and receipt only).
+== mirror post-apply snapshot kaneo-20261129T145343Z
+Kaneo R2 mirror PASS: kaneo-20261129T145343Z (ciphertext and receipt only).
+R2_MIRROR_BOTH_DONE
