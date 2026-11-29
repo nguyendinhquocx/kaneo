@@ -9,6 +9,7 @@ import { AnimatePresence } from "framer-motion";
 import { ChevronDown, ChevronRight, Plus } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { getShareCapability } from "@/components/share/share-capability";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -26,20 +27,19 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
+import getTaskRelations from "@/fetchers/task-relation/get-task-relations";
 import useCreateTask from "@/hooks/mutations/task/use-create-task";
 import { useDeleteTask } from "@/hooks/mutations/task/use-delete-task";
 import { useUpdateTaskStatus } from "@/hooks/mutations/task/use-update-task-status";
-import { getShareCapability } from "@/components/share/share-capability";
 import useCreateTaskRelation from "@/hooks/mutations/task-relation/use-create-task-relation";
 import { useReorderSubtasks } from "@/hooks/mutations/task-relation/use-reorder-subtasks";
 import { useGetColumns } from "@/hooks/queries/column/use-get-columns";
 import useGetTaskRelations from "@/hooks/queries/task-relation/use-get-task-relations";
-import getTaskRelations from "@/fetchers/task-relation/get-task-relations";
 import useActiveWorkspace from "@/hooks/queries/workspace/use-active-workspace";
 import { useGetActiveWorkspaceUsers } from "@/hooks/queries/workspace-users/use-get-active-workspace-users";
 import { useWorkspacePermission } from "@/hooks/use-workspace-permission";
-import { normalizeWorkMarkerCounts } from "@/lib/work-markers";
 import { toast } from "@/lib/toast";
+import { normalizeWorkMarkerCounts } from "@/lib/work-markers";
 import queryClient from "@/query-client";
 import type Task from "@/types/task";
 import SubtaskRow from "./subtask-row";
@@ -151,7 +151,13 @@ export default function TaskSubtasks({
         position: orderedSubtaskIds.indexOf(String(active.id)) + 1,
         total: orderedSubtaskIds.length,
       }),
-    onDragOver: ({ active, over }: { active: { id: string | number }; over: { id: string | number } | null }) => {
+    onDragOver: ({
+      active,
+      over,
+    }: {
+      active: { id: string | number };
+      over: { id: string | number } | null;
+    }) => {
       if (!over) return undefined;
       return t("tasks:subtasks.dragMove", {
         title: subtaskTitleById.get(String(active.id)) ?? "",
@@ -159,7 +165,13 @@ export default function TaskSubtasks({
         total: orderedSubtaskIds.length,
       });
     },
-    onDragEnd: ({ active, over }: { active: { id: string | number }; over: { id: string | number } | null }) => {
+    onDragEnd: ({
+      active,
+      over,
+    }: {
+      active: { id: string | number };
+      over: { id: string | number } | null;
+    }) => {
       const title = subtaskTitleById.get(String(active.id)) ?? "";
       if (!over) {
         return t("tasks:subtasks.dragCancel", { title });
@@ -289,7 +301,10 @@ export default function TaskSubtasks({
 
       // During an active keyboard drag these five keys drive the drag
       // exclusively. Escape must not clear the pre-drag selection/focus.
-      if (isDndActive && [" ", "Enter", "ArrowUp", "ArrowDown", "Escape"].includes(e.key)) {
+      if (
+        isDndActive &&
+        [" ", "Enter", "ArrowUp", "ArrowDown", "Escape"].includes(e.key)
+      ) {
         return;
       }
 
@@ -372,7 +387,7 @@ export default function TaskSubtasks({
 
       setNewTitle("");
       setIsAdding(false);
-    } catch {
+    } catch (error) {
       // Task and relation creation are separate endpoints. If the relation
       // failed, verify whether it committed before cleaning up the newly
       // created task; never leave an orphan card or delete a committed child.
@@ -396,7 +411,15 @@ export default function TaskSubtasks({
           // cannot confirm whether the relation write committed.
         }
       }
-      toast.error(t("tasks:subtasks.createError"));
+      // Surface the server's reason (e.g. "Cannot change a task relation
+      // inside an active agent binding tree") instead of a generic failure.
+      const reason =
+        error instanceof Error && error.message ? error.message : undefined;
+      toast.error(
+        reason
+          ? `${t("tasks:subtasks.createError")}: ${reason}`
+          : t("tasks:subtasks.createError"),
+      );
     } finally {
       createSubtaskInFlight.current = false;
       setIsCreatingSubtask(false);
