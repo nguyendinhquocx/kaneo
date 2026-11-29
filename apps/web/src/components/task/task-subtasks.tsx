@@ -411,14 +411,32 @@ export default function TaskSubtasks({
           // cannot confirm whether the relation write committed.
         }
       }
-      // Surface the server's reason (e.g. "Cannot change a task relation
-      // inside an active agent binding tree") instead of a generic failure.
+      // Normalize the server body before surfacing: HTTPException responses
+      // are plain text, but the 500 fallback is JSON ("message": ...). Prefer
+      // a parsed message, cap the length, keep the localized label as title
+      // with the raw reason as the description line.
       const reason =
         error instanceof Error && error.message ? error.message : undefined;
+      let detail: string | undefined;
+      if (reason) {
+        detail = reason;
+        if (detail.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(detail) as {
+              message?: unknown;
+              error?: unknown;
+            };
+            if (typeof parsed.message === "string") detail = parsed.message;
+            else if (typeof parsed.error === "string") detail = parsed.error;
+          } catch {
+            // Plain text or non-JSON body — keep as-is.
+          }
+        }
+        if (detail.length > 300) detail = `${detail.slice(0, 300)}…`;
+      }
       toast.error(
-        reason
-          ? `${t("tasks:subtasks.createError")}: ${reason}`
-          : t("tasks:subtasks.createError"),
+        t("tasks:subtasks.createError"),
+        detail ? { description: detail } : undefined,
       );
     } finally {
       createSubtaskInFlight.current = false;
