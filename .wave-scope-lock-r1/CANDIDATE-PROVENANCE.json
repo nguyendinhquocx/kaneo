@@ -35,5 +35,14 @@
   "post_snapshot": {
     "id": "kaneo-20261129T065632Z",
     "receipt_sha256": "a7ad20bfa7c1f524b18083d8f5f6107749073eecedb2062626ca6e4df5d4d5e3"
+  },
+  "r2_mirror": {
+    "status": "DONE 2026-11-29",
+    "bucket": "kaneo-backups-prod",
+    "mirrored": [
+      "kaneo-20261129T065407Z",
+      "kaneo-20261129T065632Z"
+    ],
+    "lane": "reviewed mirror-kaneo-backup-r2.sh gate (local decrypt-verify before upload, ciphertext + receipt only)"
   }
 }

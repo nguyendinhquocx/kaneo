@@ -15,5 +15,6 @@ canonical lane plus a bounded steps-7/8 completion after a verifier pin fix).
 - Live: HTTPS `/api/health` `{"status":"ok"}`, home HTTP 200; container `Up (healthy)` on `3eb19f9e@sha256:7c0539b6…`; compose hash confirmed `128f0e58…` on disk.
 - Pre-deploy verification on the tree: full API integration suite 32 files / 372 tests PASS (`maxWorkers=2`); focused suites after final edits: subtask-activity+task 20/20, document+project 10/10, full-share 55/55; `tsc --noEmit` PASS; biome format on changed files PASS.
 - Rollback pin: `ce629fe1…@sha256:c4e4e4b6…` with compose `18432de3…`; pre-apply snapshot above restores DB.
-- Note: R2 mirror of the new snapshots remains a separate owner gate, as in prior waves.
+- R2 mirror: DONE 2026-11-29 — both snapshots mirrored to the private bucket
+  `kaneo-backups-prod` via the reviewed mirror gate (pre + post, ciphertext and receipt).
 - Ceremonies used: guarded visible-sudo runs on the host (plan/apply/finish/receipt bookkeeping); all intermediate BLOCKED states left production on a verified consistent state before retry.
