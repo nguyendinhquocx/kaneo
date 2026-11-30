@@ -61,12 +61,18 @@ import {
   createAgentSessionComment,
   resolveAgentSessionIdentity,
 } from "./agent-comment-service";
+import { getCommentContext } from "./comment-context";
 import {
   AGENT_SESSION_SOURCE,
   parseTrustedAgentActor,
 } from "./agent-actor";
 
-const app = new Hono();
+const app = new Hono<{
+  Variables: {
+    userId: string;
+    apiKey?: { id?: string; permissions?: Record<string, string[]> | null };
+  };
+}>();
 
 app.use("*", async (c, next) => {
   await authenticateApiRequest(c);
@@ -272,6 +278,16 @@ app.get(
       binding.lastHeartbeatAt &&
         Date.now() - binding.lastHeartbeatAt.getTime() <= 90_000,
     );
+    // SPEC-2026-11-30 §4.5: the poller capability version gates agent
+    // Send-to-Pi in the UI; a missing presence row means version 0.
+    const [presence] = await db
+      .select({
+        commentDeliveryVersion:
+          schema.agentSessionPresenceTable.commentDeliveryVersion,
+      })
+      .from(schema.agentSessionPresenceTable)
+      .where(eq(schema.agentSessionPresenceTable.sessionId, binding.sessionId))
+      .limit(1);
     return c.json({
       bound: true,
       online,
@@ -280,6 +296,7 @@ app.get(
       rootTaskId: binding.taskId,
       sessionId: binding.sessionId,
       bindingGeneration: binding.bindingGeneration,
+      commentDeliveryVersion: presence?.commentDeliveryVersion ?? 0,
     });
   },
 );
@@ -347,6 +364,12 @@ app.post(
       title: v.optional(v.pipe(v.string(), v.maxLength(300))),
       cwd: v.optional(v.pipe(v.string(), v.maxLength(500))),
       model: v.optional(v.pipe(v.string(), v.maxLength(200))),
+      // SPEC-2026-11-30 §4.5: delivery-protocol capability of THIS session's
+      // poller. 1 only when the poller parses structured commentAuthor;
+      // old/missing clients write 0. Compatibility signal only.
+      commentDeliveryVersion: v.optional(
+        v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(1)),
+      ),
     }),
   ),
   async (c) => {
@@ -359,6 +382,7 @@ app.post(
       title: body.title,
       cwd: body.cwd,
       model: body.model,
+      commentDeliveryVersion: body.commentDeliveryVersion,
     });
     return c.json(result);
   },
@@ -501,6 +525,9 @@ app.get(
       generation: query.generation,
       waitMs: query.waitMs,
       signal: c.req.raw.signal,
+      // SPEC-2026-11-30: the recipient poller's key scopes are re-checked
+      // inside the claim transaction before any payload is returned.
+      apiKey: c.get("apiKey"),
     });
     return c.json(result);
   },
@@ -562,6 +589,9 @@ app.post(
     v.object({
       sessionId: v.pipe(v.string(), v.minLength(1), v.maxLength(200)),
       generation: v.pipe(v.number(), v.integer(), v.minValue(1)),
+      commentDeliveryVersion: v.optional(
+        v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(1)),
+      ),
     }),
   ),
   async (c) => {
@@ -572,6 +602,7 @@ app.post(
       bindingId,
       sessionId: body.sessionId,
       generation: body.generation,
+      commentDeliveryVersion: body.commentDeliveryVersion,
     });
     return c.json(binding);
   },
@@ -1067,6 +1098,70 @@ app.post(
   phaseCardTaskGuard("body", "taskId"),
   requireTaskUpdate,
   buildAgentSessionCommentRoute("asset_auto"),
+);
+
+// SPEC-2026-11-30 T4: read-only related-card context behind a comment
+// attribution. Bounded, permission-rechecked per request; the source card
+// comes from the stored actor snapshot, never a caller-chosen task id.
+app.get(
+  "/comments/:activityId/context",
+  describeRoute({
+    operationId: "getAgentCommentContext",
+    tags: ["Agent Sessions"],
+    description:
+      "Read-only bounded snapshot of the source card captured in an agent comment's binding snapshot",
+  }),
+  validator(
+    "param",
+    v.object({ activityId: v.pipe(v.string(), v.minLength(1)) }),
+  ),
+  validator(
+    "query",
+    v.object({
+      descriptionOffset: v.optional(
+        v.pipe(
+          v.string(),
+          v.transform(Number),
+          v.integer(),
+          v.minValue(0),
+        ),
+      ),
+      childrenCursor: v.optional(v.string()),
+      commentsCursor: v.optional(v.string()),
+      childrenLimit: v.optional(
+        v.pipe(
+          v.string(),
+          v.transform(Number),
+          v.integer(),
+          v.minValue(1),
+          v.maxValue(20),
+        ),
+      ),
+      commentsLimit: v.optional(
+        v.pipe(
+          v.string(),
+          v.transform(Number),
+          v.integer(),
+          v.minValue(1),
+          v.maxValue(10),
+        ),
+      ),
+    }),
+  ),
+  async (c) => {
+    const { activityId } = c.req.valid("param");
+    const query = c.req.valid("query");
+    const result = await getCommentContext({
+      activityId,
+      viewer: { userId: getUserId(c), apiKey: c.get("apiKey") },
+      descriptionOffset: query.descriptionOffset,
+      childrenCursor: query.childrenCursor,
+      commentsCursor: query.commentsCursor,
+      childrenLimit: query.childrenLimit,
+      commentsLimit: query.commentsLimit,
+    });
+    return c.json(result);
+  },
 );
 
 // Typed stale-binding errors surface as 409 with the stable code so the

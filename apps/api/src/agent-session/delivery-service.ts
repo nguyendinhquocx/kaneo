@@ -7,10 +7,19 @@ import { createHash } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, lte } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
+import {
+  type AgentActorBindingSnapshot,
+  isAgentSessionCommentSendable,
+  parseTrustedAgentActor,
+} from "./agent-actor";
 import { resolveTaskSubtreeScope } from "../share/task-share-access";
 import { extractAssetIds } from "../storage/cleanup-assets";
 import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
-import { assertUserWorkspacePermission } from "../utils/require-workspace-permission";
+import {
+  apiKeySatisfiesPermissions,
+  assertUserWorkspacePermission,
+  type PermissionMap,
+} from "../utils/require-workspace-permission";
 import { getOwnedAgentPrincipal } from "./binding-service";
 
 const staleBinding = () => new HTTPException(409, { message: "stale_binding" });
@@ -33,7 +42,22 @@ type ScopedInput = {
   sessionId: string;
   generation: number;
   requirePrincipalOwner?: boolean;
+  // SPEC-2026-11-30: the recipient poller's API key rides claim calls so the
+  // service can re-check target-task access + workspace scope before ANY
+  // body/author bytes leave the server.
+  apiKey?: { id?: string; permissions?: PermissionMap | null };
 };
+
+export type CommentAuthorUnion =
+  | {
+      type: "agent_session";
+      sessionTitle: string;
+      hostId: string;
+      sessionId: string;
+      bindingAtCreation?: AgentActorBindingSnapshot;
+    }
+  | { type: "human" }
+  | { type: "external"; displayName?: string };
 
 function hashComment(content: string) {
   return createHash("sha256").update(content, "utf8").digest("hex");
@@ -309,6 +333,8 @@ export async function queueCommentDelivery(
         type: schema.activityTable.type,
         userId: schema.activityTable.userId,
         externalSource: schema.activityTable.externalSource,
+        externalUserName: schema.activityTable.externalUserName,
+        eventData: schema.activityTable.eventData,
       })
       .from(schema.activityTable)
       .where(eq(schema.activityTable.id, input.commentId))
@@ -319,9 +345,42 @@ export async function queueCommentDelivery(
       comment.type !== "comment" ||
       !scope.tasks.some((task) => task.id === comment.taskId) ||
       comment.externalSource === "share-link" ||
+      // Legacy bound-session rows keep their existing never-sendable rule.
       comment.externalSource === "agent-binding"
     ) {
       throw new HTTPException(404, { message: "Comment is not sendable" });
+    }
+
+    // SPEC-2026-11-30 agent-comment sendability: an agent-session comment is
+    // only deliverable to a DIFFERENT live recipient at protocol version
+    // >= 1. execution_run markers and malformed sentinel payloads fail
+    // closed; human/external comments keep the old policy.
+    if (comment.externalSource === "agent-session") {
+      const sendable = isAgentSessionCommentSendable(comment);
+      if (sendable !== "agent_session") {
+        throw new HTTPException(404, { message: "Comment is not sendable" });
+      }
+      const actor = parseTrustedAgentActor(comment);
+      if (!actor?.sessionId || actor.sessionId === binding.sessionId) {
+        throw new HTTPException(404, {
+          message: "Comment author session cannot receive its own comment",
+        });
+      }
+      const [recipientPresence] = await tx
+        .select({
+          commentDeliveryVersion:
+            schema.agentSessionPresenceTable.commentDeliveryVersion,
+        })
+        .from(schema.agentSessionPresenceTable)
+        .where(
+          eq(schema.agentSessionPresenceTable.sessionId, binding.sessionId),
+        )
+        .limit(1);
+      if (!recipientPresence || recipientPresence.commentDeliveryVersion < 1) {
+        throw new HTTPException(409, {
+          message: "comment_delivery_version_stale",
+        });
+      }
     }
 
     const [delivery] = await tx
@@ -395,7 +454,13 @@ async function claimOneDelivery(input: ScopedInput) {
     const current = await markQueuedCommentStale(tx, delivery, now, scope);
     if (current.state !== "queued") return { kind: "stale" as const };
     const [comment] = await tx
-      .select({ content: schema.activityTable.content })
+      .select({
+        content: schema.activityTable.content,
+        userId: schema.activityTable.userId,
+        externalSource: schema.activityTable.externalSource,
+        externalUserName: schema.activityTable.externalUserName,
+        eventData: schema.activityTable.eventData,
+      })
       .from(schema.activityTable)
       .where(eq(schema.activityTable.id, delivery.commentId ?? ""))
       .limit(1);
@@ -404,6 +469,113 @@ async function claimOneDelivery(input: ScopedInput) {
     const parentTask = scope.tasks.find((task) => task.id === binding.taskId);
     const commentTask = scope.tasks.find((task) => task.id === delivery.taskId);
     if (!parentTask || !commentTask) return { kind: "stale" as const };
+
+    // SPEC-2026-11-30: before ANY claim payload leaves the server, recheck
+    // (a) the recipient key still holds target-task access + workspace
+    // scope — otherwise fail-before-send with no payload; (b) agent-session
+    // rows still satisfy version >= 1 and the author-session diff at claim
+    // time (a version downgrade between queue and claim fails before send,
+    // never auto-retries).
+    if (
+      input.apiKey !== undefined &&
+      !apiKeySatisfiesPermissions(input.apiKey, { task: ["read"] })
+    ) {
+      await markDeliveryFailedBeforeSend(tx, delivery.id);
+      return { kind: "stale" as const };
+    }
+    const [targetProject] = await tx
+      .select({ workspaceId: schema.projectTable.workspaceId })
+      .from(schema.projectTable)
+      .where(eq(schema.projectTable.id, binding.projectId))
+      .limit(1);
+    if (!targetProject) {
+      await markDeliveryFailedBeforeSend(tx, delivery.id);
+      return { kind: "stale" as const };
+    }
+    try {
+      await assertUserWorkspacePermission(
+        input.userId,
+        targetProject.workspaceId,
+        { task: ["read"] },
+        tx,
+      );
+    } catch {
+      await markDeliveryFailedBeforeSend(tx, delivery.id);
+      return { kind: "stale" as const };
+    }
+
+    const actor = parseTrustedAgentActor(comment);
+    if (comment.externalSource === "agent-session" && !actor) {
+      await markDeliveryFailedBeforeSend(tx, delivery.id);
+      return { kind: "stale" as const };
+    }
+    let bindingAtCreationIncluded: AgentActorBindingSnapshot | undefined;
+    if (actor?.actorType === "agent_session") {
+      if (actor.sessionId === binding.sessionId) {
+        await markDeliveryFailedBeforeSend(tx, delivery.id);
+        return { kind: "stale" as const };
+      }
+      const [recipientPresence] = await tx
+        .select({
+          commentDeliveryVersion:
+            schema.agentSessionPresenceTable.commentDeliveryVersion,
+        })
+        .from(schema.agentSessionPresenceTable)
+        .where(
+          eq(schema.agentSessionPresenceTable.sessionId, binding.sessionId),
+        )
+        .limit(1);
+      if (!recipientPresence || recipientPresence.commentDeliveryVersion < 1) {
+        await markDeliveryFailedBeforeSend(tx, delivery.id);
+        return { kind: "stale" as const };
+      }
+      if (actor.bindingAtCreation && input.apiKey !== undefined) {
+        // Source snapshot: only when the recipient key still holds read on
+        // the source task + its workspace scope; revoked source scope strips
+        // the snapshot but the body + author still deliver.
+        const [sourceTask] = await tx
+          .select({ projectId: schema.taskTable.projectId })
+          .from(schema.taskTable)
+          .where(
+            eq(schema.taskTable.id, actor.bindingAtCreation.taskId),
+          )
+          .limit(1);
+        if (sourceTask) {
+          const [sourceProject] = await tx
+            .select({ workspaceId: schema.projectTable.workspaceId })
+            .from(schema.projectTable)
+            .where(eq(schema.projectTable.id, sourceTask.projectId))
+            .limit(1);
+          if (
+            sourceProject &&
+            (await hasUserWorkspaceRead(tx, input.userId, sourceProject.workspaceId))
+          ) {
+            bindingAtCreationIncluded = actor.bindingAtCreation;
+          }
+        }
+      } else if (actor.bindingAtCreation) {
+        bindingAtCreationIncluded = actor.bindingAtCreation;
+      }
+    }
+    const commentAuthor: CommentAuthorUnion = actor
+      ? {
+          type: "agent_session" as const,
+          sessionTitle: actor.sessionTitle ?? "",
+          hostId: actor.hostId,
+          sessionId: actor.sessionId ?? "",
+          ...(bindingAtCreationIncluded
+            ? { bindingAtCreation: bindingAtCreationIncluded }
+            : {}),
+        }
+      : comment.userId
+        ? { type: "human" as const }
+        : {
+            type: "external" as const,
+            ...(comment.externalUserName
+              ? { displayName: comment.externalUserName }
+              : {}),
+          };
+
     const mentionedIds = [...extractAssetIds(content)];
     const attachments = mentionedIds.length
       ? await tx
@@ -453,11 +625,40 @@ async function claimOneDelivery(input: ScopedInput) {
         parentTask: { id: parentTask.id, title: parentTask.title },
         commentTask: { id: commentTask.id, title: commentTask.title },
         content,
+        commentAuthor,
         attachmentAssetIds: attachments.map((asset) => asset.id),
         claimedLeaseExpiresAt: claimed.claimedLeaseExpiresAt,
       },
     };
   });
+}
+
+async function markDeliveryFailedBeforeSend(
+  tx: DeliveryTransaction,
+  deliveryId: string,
+) {
+  await tx
+    .update(schema.agentSessionDeliveryTable)
+    .set({ state: "failed_before_send", updatedAt: new Date() })
+    .where(
+      and(
+        eq(schema.agentSessionDeliveryTable.id, deliveryId),
+        eq(schema.agentSessionDeliveryTable.state, "queued"),
+      ),
+    );
+}
+
+async function hasUserWorkspaceRead(
+  tx: DeliveryTransaction,
+  userId: string,
+  workspaceId: string,
+) {
+  try {
+    await assertUserWorkspacePermission(userId, workspaceId, { task: ["read"] }, tx);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function claimNextCommentDelivery(

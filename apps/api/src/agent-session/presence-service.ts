@@ -118,7 +118,9 @@ export async function announceAgentSessionPresence(input: {
   title?: string;
   cwd?: string;
   model?: string;
+  commentDeliveryVersion?: number;
 }): Promise<{ binding: AnnouncedBinding | null }> {
+  const commentDeliveryVersion = input.commentDeliveryVersion ?? 0;
   // Serialize every writer for this globally unique sessionId. Bind and
   // heartbeat use this same lock before their task/binding row locks, so the
   // ownership check and UPSERT below cannot race across accounts.
@@ -180,6 +182,7 @@ export async function announceAgentSessionPresence(input: {
         title: input.title ?? "",
         cwd: input.cwd ?? "",
         model: input.model ?? "",
+        commentDeliveryVersion,
       })
       .onConflictDoUpdate({
         target: schema.agentSessionPresenceTable.sessionId,
@@ -189,6 +192,9 @@ export async function announceAgentSessionPresence(input: {
           title: input.title ?? "",
           cwd: input.cwd ?? "",
           model: input.model ?? "",
+          // The announced value reflects the CURRENT poller capability: an
+          // old/missing client field writes 0 (spec §4.5).
+          commentDeliveryVersion,
           lastSeenAt: new Date(),
         },
       });
@@ -371,6 +377,7 @@ export async function upsertPresenceFromHeartbeat(
     "sessionId" | "agentPrincipalId" | "hostId"
   >,
   userId: string,
+  commentDeliveryVersion = 0,
 ): Promise<void> {
   const [existing] = await executor
     .select({ agentPrincipalId: schema.agentSessionPresenceTable.agentPrincipalId })
@@ -396,6 +403,7 @@ export async function upsertPresenceFromHeartbeat(
       sessionId: binding.sessionId,
       agentPrincipalId: binding.agentPrincipalId,
       host: binding.hostId,
+      commentDeliveryVersion,
     })
     .onConflictDoUpdate({
       target: schema.agentSessionPresenceTable.sessionId,
@@ -403,6 +411,9 @@ export async function upsertPresenceFromHeartbeat(
         agentPrincipalId: sql`excluded.agent_principal_id`,
         host: sql`excluded.host`,
         lastSeenAt: sql`now()`,
+        // The bound client's heartbeat carries its own poller capability;
+        // old/missing clients write 0 (spec §4.5).
+        commentDeliveryVersion,
         title: sql`coalesce(nullif(${schema.agentSessionPresenceTable.title}, ''), excluded.title)`,
         cwd: sql`coalesce(nullif(${schema.agentSessionPresenceTable.cwd}, ''), excluded.cwd)`,
         model: sql`coalesce(nullif(${schema.agentSessionPresenceTable.model}, ''), excluded.model)`,

@@ -528,6 +528,7 @@ export async function heartbeatAgentSessionBinding(input: {
   bindingId: string;
   sessionId: string;
   generation: number;
+  commentDeliveryVersion?: number;
 }) {
   const binding = await loadOwnedBinding(
     input.userId,
@@ -557,8 +558,14 @@ export async function heartbeatAgentSessionBinding(input: {
     // SPEC-2026-11-25 D2: the heartbeat piggybacks presence so bound sessions
     // stay in the roster without an announce loop. UPSERT covers a session
     // that resumed already bound (never announced); same transaction, so any
-    // failure rolls back together with the heartbeat timestamp.
-    await upsertPresenceFromHeartbeat(tx, row, input.userId);
+    // failure rolls back together with the heartbeat timestamp. The piggyback
+    // now also carries the poller's delivery-protocol version (SPEC-2026-11-30).
+    await upsertPresenceFromHeartbeat(
+      tx,
+      row,
+      input.userId,
+      input.commentDeliveryVersion ?? 0,
+    );
     return presentBinding(row);
   });
 }
