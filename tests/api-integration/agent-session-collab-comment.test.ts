@@ -142,7 +142,8 @@ describe("agent session comment collaboration (SPEC-2026-11-30)", () => {
     expect(created.userId).toBe(owner.user.id);
     expect(created.agentActor?.actorType).toBe("agent_session");
     expect(created.agentActor?.sessionId).toBe("session-author-a");
-    expect(created.agentActor?.bindingAtCreation).toBeNull();
+    // Viewer-aware projection: no readable snapshot -> the key is absent.
+    expect(created.agentActor?.bindingAtCreation).toBeUndefined();
 
     const [stored] = await db
       .select()

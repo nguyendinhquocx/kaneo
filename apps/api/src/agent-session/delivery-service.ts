@@ -20,6 +20,7 @@ import {
   assertUserWorkspacePermission,
   type PermissionMap,
 } from "../utils/require-workspace-permission";
+import { parseApiKeyPermissions } from "../utils/verify-api-key";
 import { getOwnedAgentPrincipal } from "./binding-service";
 
 const staleBinding = () => new HTTPException(409, { message: "stale_binding" });
@@ -482,6 +483,33 @@ async function claimOneDelivery(input: ScopedInput) {
     ) {
       await markDeliveryFailedBeforeSend(tx, delivery.id);
       return { kind: "stale" as const };
+    }
+    if (input.apiKey?.id) {
+      // Long-poll claims can outlive a revoke/scope change: re-read the key
+      // row CURRENT state inside this transaction instead of trusting the
+      // snapshot the auth middleware loaded when the request arrived.
+      const [currentKey] = await tx
+        .select({
+          enabled: schema.apikeyTable.enabled,
+          expiresAt: schema.apikeyTable.expiresAt,
+          permissions: schema.apikeyTable.permissions,
+        })
+        .from(schema.apikeyTable)
+        .where(eq(schema.apikeyTable.id, input.apiKey.id))
+        .limit(1);
+      const keyStillValid = Boolean(
+        currentKey &&
+          currentKey.enabled &&
+          (!currentKey.expiresAt || currentKey.expiresAt > now) &&
+          apiKeySatisfiesPermissions(
+            { permissions: parseApiKeyPermissions(currentKey.permissions) },
+            { task: ["read"] },
+          ),
+      );
+      if (!keyStillValid) {
+        await markDeliveryFailedBeforeSend(tx, delivery.id);
+        return { kind: "stale" as const };
+      }
     }
     const [targetProject] = await tx
       .select({ workspaceId: schema.projectTable.workspaceId })

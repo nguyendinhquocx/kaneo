@@ -137,8 +137,16 @@ async function loadSnapshotRoot(
 
 async function findIdempotentComment(
   executor: CommentExecutor,
-  input: { taskId: string; idempotencyKey: string },
+  input: {
+    taskId: string;
+    idempotencyKey: string;
+    sessionId: string;
+    channel: AgentCommentChannel;
+  },
 ) {
+  // The key is scoped to the requesting session AND channel: two different
+  // sessions (or operations) reusing the same key must never receive each
+  // other's comment as a "duplicate".
   const [row] = await executor
     .select()
     .from(schema.activityTable)
@@ -148,6 +156,8 @@ async function findIdempotentComment(
         eq(schema.activityTable.type, "comment"),
         eq(schema.activityTable.externalSource, AGENT_SESSION_SOURCE),
         sql`${schema.activityTable.eventData} ->> 'agentCommentIdempotencyKey' = ${input.idempotencyKey}`,
+        sql`${schema.activityTable.eventData} -> 'agentActor' ->> 'sessionId' = ${input.sessionId}`,
+        sql`${schema.activityTable.eventData} ->> 'agentCommentChannel' = ${input.channel}`,
       ),
     )
     .orderBy(desc(schema.activityTable.createdAt))
@@ -214,6 +224,8 @@ export async function createAgentSessionComment(input: {
       const existing = await findIdempotentComment(tx, {
         taskId: input.taskId,
         idempotencyKey,
+        sessionId: input.sessionId,
+        channel: input.channel,
       });
       if (existing) return existing;
     }
@@ -368,7 +380,10 @@ export async function createAgentSessionComment(input: {
         eventData: {
           [AGENT_ACTOR_EVENT_KEY]: agentActor,
           ...(idempotencyKey
-            ? { agentCommentIdempotencyKey: idempotencyKey }
+            ? {
+                agentCommentIdempotencyKey: idempotencyKey,
+                agentCommentChannel: input.channel,
+              }
             : {}),
         },
       })

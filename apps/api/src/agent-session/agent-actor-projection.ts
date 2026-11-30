@@ -72,8 +72,10 @@ export async function projectAgentActorsForViewer(
     result.set(row.id, {
       actorType: actor.actorType,
       sessionId: actor.actorType === "agent_session" ? actor.sessionId : undefined,
-      sessionTitle:
-        actor.actorType === "agent_session" ? (actor.sessionTitle ?? "") : undefined,
+      // execution_run carries the session title ONLY when fresh presence
+      // matched the run principal at write time — a verified attachment to
+      // the run label, never a per-process attestation.
+      sessionTitle: actor.sessionTitle ?? "",
       hostId: actor.hostId,
       executionContext:
         actor.actorType === "execution_run"

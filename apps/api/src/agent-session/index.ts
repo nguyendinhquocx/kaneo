@@ -59,7 +59,7 @@ import {
 } from "./presence-service";
 import { createAgentSessionComment } from "./agent-comment-service";
 import { getCommentContext } from "./comment-context";
-import { parseTrustedAgentActor } from "./agent-actor";
+import { projectAgentActorsForViewer } from "./agent-actor-projection";
 
 const app = new Hono<{
   Variables: {
@@ -106,25 +106,21 @@ function buildAgentSessionCommentRoute(
       channel,
       idempotencyKey: body.idempotencyKey,
     });
-    // Create responses run through the same typed projection as reads: the
-    // caller sees its own identity fields plus the binding snapshot it can
-    // read, never the raw eventData or the share classification.
-    const actor = parseTrustedAgentActor(activity);
+    // Create responses run through the SAME viewer-aware projection as
+    // reads: the snapshot card surfaces only when this caller (user + API-key
+    // workspace restrictions) can still read the source task. Never build
+    // the actor by hand from the stored row.
+    const projections = await projectAgentActorsForViewer([activity], {
+      userId: getUserId(c),
+      apiKey: c.get("apiKey"),
+    });
     return c.json({
       id: activity.id,
       taskId: activity.taskId,
       content: activity.content ?? "",
       createdAt: activity.createdAt,
       userId: activity.userId,
-      agentActor: actor
-        ? {
-            actorType: actor.actorType,
-            sessionId: actor.sessionId,
-            sessionTitle: actor.sessionTitle ?? "",
-            hostId: actor.hostId,
-            bindingAtCreation: actor.bindingAtCreation,
-          }
-        : null,
+      agentActor: projections.get(activity.id) ?? null,
     });
   };
 }

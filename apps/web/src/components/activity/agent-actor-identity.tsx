@@ -50,9 +50,11 @@ function AgentSessionPopover({
 }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const sessionId = actor.sessionId ?? "";
 
   const copySessionId = async () => {
+    setCopyFailed(false);
     try {
       await navigator.clipboard.writeText(sessionId);
       setCopied(true);
@@ -61,6 +63,7 @@ function AgentSessionPopover({
       // state instead of a false success flash.
       setTimeout(() => setCopied(false), 2000);
     } catch {
+      setCopyFailed(true);
       toast.error(t("activity:comment.copySessionIdFailed"));
     }
   };
@@ -113,8 +116,14 @@ function AgentSessionPopover({
             ? t("activity:comment.sessionIdCopied")
             : t("activity:comment.copySessionId")}
         </Button>
+        {/* Success AND failure both announce through the live region so
+        screen-reader users get feedback on every clipboard outcome. */}
         <p aria-live="polite" className="sr-only">
-          {copied ? t("activity:comment.sessionIdCopied") : ""}
+          {copied
+            ? t("activity:comment.sessionIdCopied")
+            : copyFailed
+              ? t("activity:comment.copySessionIdFailed")
+              : ""}
         </p>
       </PopoverContent>
     </Popover>
@@ -181,12 +190,16 @@ export default function AgentActorIdentity({
     // Execution markers are account-scoped run labels, not interactive
     // identities: run id + host, session title appended when verified.
     const shortRunId = (actor.executionContext?.runId ?? "").slice(0, 8);
+    const verifiedTitle = (actor.sessionTitle ?? "").trim();
     return (
       <span className={cn("flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5", className)}>
         <span className="inline-flex min-w-0 items-center gap-1 text-sm font-medium text-foreground/92">
           <GitBranch className="size-3.5 shrink-0 text-muted-foreground/70" aria-hidden />
           <span className="truncate">
             {t("activity:comment.executionRunLabel", { id: shortRunId })}
+            {verifiedTitle ? (
+              <span className="text-muted-foreground"> — {verifiedTitle}</span>
+            ) : null}
             {actor.hostId ? (
               <span className="text-muted-foreground/62"> · {actor.hostId}</span>
             ) : null}

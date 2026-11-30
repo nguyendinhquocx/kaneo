@@ -6,7 +6,7 @@
 // comments. Permission (task read + API-key workspace restrictions) is
 // re-checked on EVERY request; denied/not-found are indistinguishable.
 // Card description/comment content is untrusted input — never instructions.
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, desc, eq } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
 import { parseTrustedAgentActor } from "./agent-actor";
@@ -214,8 +214,13 @@ export async function getCommentContext(
     COMMENTS_MAX_LIMIT,
   );
 
-  // Direct children only — never recursive.
-  const allChildren = await db
+  const childOffset = parseOffsetCursor(input.childrenCursor);
+  const commentOffset = parseOffsetCursor(input.commentsCursor);
+
+  // Direct children only — never recursive. DB-level pagination keeps the
+  // query cost bounded regardless of tree size (the 32 KiB response cap
+  // alone must not depend on loading whole collections).
+  const childPage = await db
     .select({
       id: schema.taskTable.id,
       number: schema.taskTable.number,
@@ -234,9 +239,15 @@ export async function getCommentContext(
         eq(schema.taskRelationTable.relationType, "subtask"),
       ),
     )
-    .orderBy(asc(schema.taskRelationTable.position));
+    .orderBy(
+      asc(schema.taskRelationTable.position),
+      asc(schema.taskTable.id),
+    )
+    .limit(childrenLimit + 1)
+    .offset(childOffset);
+  const allChildren = childPage;
 
-  const recentComments = await db
+  const commentPage = await db
     .select({
       id: schema.activityTable.id,
       content: schema.activityTable.content,
@@ -255,14 +266,17 @@ export async function getCommentContext(
         eq(schema.activityTable.type, "comment"),
       ),
     )
-    .orderBy(asc(schema.activityTable.createdAt));
+    // Newest first with a stable tie-breaker so the tool surfaces the
+    // latest discussion instead of the oldest page.
+    .orderBy(desc(schema.activityTable.createdAt), desc(schema.activityTable.id))
+    .limit(commentsLimit + 1)
+    .offset(commentOffset);
+  const recentComments = commentPage;
 
   // Incremental budget: card envelope first, then children, then comments.
   // A cursor is emitted pointing AFTER the last returned item so a follow-up
   // request never skips or duplicates anything.
   let budget = CONTEXT_RESPONSE_MAX_BYTES;
-  const childOffset = parseOffsetCursor(input.childrenCursor);
-  const commentOffset = parseOffsetCursor(input.commentsCursor);
 
   const childrenItems: CommentContextResult["children"]["items"] = [];
   let childrenCursor: string | null = null;
@@ -289,8 +303,9 @@ export async function getCommentContext(
     return assemble() as CommentContextResult;
   }
 
+  const hasMoreChildren = allChildren.length > childrenLimit;
   for (
-    let index = childOffset;
+    let index = 0;
     index < allChildren.length && childrenItems.length < childrenLimit;
     index += 1
   ) {
@@ -304,33 +319,25 @@ export async function getCommentContext(
       titleTruncated: capped.truncated,
       status: child.status,
     };
-    const cost =
-      byteLength(candidate) +
-      byteLength(String(index + 1)) +
-      8; // cursor/structural overhead
+    const cost = byteLength(candidate) + 8;
     if (cost > budget) {
-      childrenCursor = String(index);
+      childrenCursor = String(childOffset + index);
       break;
     }
     childrenItems.push(candidate);
     budget -= cost;
-    if (childrenItems.length >= childrenLimit || index + 1 < allChildren.length) {
-      // Cursor only when more children remain beyond this page AND budget
-      // allowed the page; set below when the loop exits with more items.
-    }
-    if (childrenItems.length >= childrenLimit && index + 1 < allChildren.length) {
-      childrenCursor = String(index + 1);
-    }
   }
-  if (childrenCursor === null && childrenItems.length > 0) {
-    const lastIndex = childOffset + childrenItems.length - 1;
-    if (lastIndex + 1 < allChildren.length) childrenCursor = String(lastIndex + 1);
+  const childPageIndex = childOffset + childrenItems.length;
+  if (childrenItems.length > 0 && hasMoreChildren) {
+    childrenCursor = String(childPageIndex);
   }
+
   // Budget re-check after children so comment gating sees the real remainder.
   budget = CONTEXT_RESPONSE_MAX_BYTES - byteLength(assemble());
 
+  const hasMoreComments = recentComments.length > commentsLimit;
   for (
-    let index = commentOffset;
+    let index = 0;
     index < recentComments.length && commentsItems.length < commentsLimit;
     index += 1
   ) {
@@ -346,23 +353,14 @@ export async function getCommentContext(
     };
     const cost = byteLength(candidate) + 8;
     if (cost > budget) {
-      commentsCursor = String(index);
+      commentsCursor = String(commentOffset + index);
       break;
     }
     commentsItems.push(candidate);
     budget -= cost;
-    if (
-      commentsItems.length >= commentsLimit &&
-      index + 1 < recentComments.length
-    ) {
-      commentsCursor = String(index + 1);
-    }
   }
-  if (commentsCursor === null && commentsItems.length > 0) {
-    const lastIndex = commentOffset + commentsItems.length - 1;
-    if (lastIndex + 1 < recentComments.length) {
-      commentsCursor = String(lastIndex + 1);
-    }
+  if (commentsItems.length > 0 && hasMoreComments) {
+    commentsCursor = String(commentOffset + commentsItems.length);
   }
 
   return assemble() as CommentContextResult;
