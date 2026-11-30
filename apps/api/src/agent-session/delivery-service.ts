@@ -533,7 +533,12 @@ async function claimOneDelivery(input: ScopedInput) {
     }
 
     const actor = parseTrustedAgentActor(comment);
-    if (comment.externalSource === "agent-session" && !actor) {
+    if (
+      comment.externalSource === "agent-session" &&
+      (!actor || actor.actorType !== "agent_session")
+    ) {
+      // Malformed sentinel payloads AND execution_run markers are never
+      // sendable — fail before send instead of mislabelling the author.
       await markDeliveryFailedBeforeSend(tx, delivery.id);
       return { kind: "stale" as const };
     }

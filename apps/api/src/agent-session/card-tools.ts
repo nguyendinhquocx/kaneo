@@ -105,6 +105,9 @@ type BindingContext = {
   bindingId: string;
   sessionId: string;
   generation: number;
+  // SPEC-2026-11-30: the caller's API-key context rides along so actor
+  // projections apply the same workspace-restriction gate as reads.
+  apiKey?: { id?: string; permissions?: Record<string, string[]> | null };
 };
 
 type ShareTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -1018,7 +1021,7 @@ export async function bindingCardListComments(
     rawLimit,
     cursor,
     db,
-    { userId: ctx.userId },
+    { userId: ctx.userId, apiKey: ctx.apiKey },
   );
 }
 
@@ -1038,7 +1041,7 @@ export async function bindingCardListSubtaskComments(
       rawLimit,
       cursor,
       tx,
-      { userId: ctx.userId },
+      { userId: ctx.userId, apiKey: ctx.apiKey },
     );
   });
 }
@@ -1150,15 +1153,19 @@ export async function bindingCardCreateComment(
 ) {
   const { binding, scope } = await loadScopedBinding(ctx);
   assertInScope(scope, scope.rootTaskId);
-  const rootTask = scope.tasks.find((task) => task.id === scope.rootTaskId);
-  if (!rootTask) throw notFound();
-  const { actor, fallbackName } = await buildBoundAgentActor(
-    ctx,
-    binding,
-    rootTask,
-  );
   const comment = await db.transaction(async (tx) => {
     await lockBindingScope(tx, ctx, binding, scope.rootTaskId);
+    // Build the snapshot AFTER the task-row locks so a concurrent root
+    // rename/rebind cannot store a stale title in the creation snapshot
+    // (same discipline as the subtask comment path).
+    const rootTask = scope.tasks.find((task) => task.id === scope.rootTaskId);
+    if (!rootTask) throw notFound();
+    const { actor, fallbackName } = await buildBoundAgentActor(
+      ctx,
+      binding,
+      rootTask,
+      tx,
+    );
     await assertContentAssetReferencesAvailable(
       content,
       { taskId: scope.rootTaskId },

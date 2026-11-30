@@ -1788,6 +1788,18 @@ export async function claimTaskRun(
       userId,
       result.run.state,
     );
+    // SPEC-2026-11-30: lease-fenced DOING marker (was extension-side). The
+    // claim already validated lease + principal; the marker insert is
+    // best-effort and never fails the claim.
+    await insertExecutionRunMarkerBestEffort({
+      taskId,
+      userId,
+      runId: result.run.id,
+      leaseEpoch: result.run.leaseEpoch,
+      agentPrincipalId,
+      content: `[⭕ DOING] ${result.run.id} epoch ${result.run.leaseEpoch} claimed by ${result.run.agentPrincipalId} — starting implementation`,
+      idempotencyKey: `doing:${result.run.id}:${result.run.leaseEpoch}`,
+    });
   }
   return result;
 }
@@ -3698,20 +3710,6 @@ export async function insertExecutionRunMarkerBestEffort(input: {
       .orderBy(desc(agentSessionPresenceTable.lastSeenAt))
       .limit(1);
 
-    const existing = await db
-      .select({ id: activityTable.id })
-      .from(activityTable)
-      .where(
-        and(
-          eq(activityTable.taskId, input.taskId),
-          eq(activityTable.type, "comment"),
-          eq(activityTable.externalSource, AGENT_SESSION_SOURCE),
-          sql`${activityTable.eventData} ->> 'agentMarkerIdempotencyKey' = ${input.idempotencyKey}`,
-        ),
-      )
-      .limit(1);
-    if (existing.length > 0) return;
-
     const actor: AgentActor = {
       version: AGENT_ACTOR_VERSION,
       actorType: "execution_run",
@@ -3727,16 +3725,37 @@ export async function insertExecutionRunMarkerBestEffort(input: {
       bindingAtCreation: null,
       shareVisibilityAtCreation: "member",
     };
-    await db.insert(activityTable).values({
-      taskId: input.taskId,
-      type: "comment",
-      userId: input.userId,
-      content: input.content,
-      externalSource: AGENT_SESSION_SOURCE,
-      eventData: {
-        [AGENT_ACTOR_EVENT_KEY]: actor,
-        agentMarkerIdempotencyKey: input.idempotencyKey,
-      },
+    // Serialize concurrent retries on this exact marker key inside ONE
+    // transaction: the lookup-then-insert pair must not race into a
+    // duplicate marker.
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${`agent-marker:${input.idempotencyKey}`}))`,
+      );
+      const existing = await tx
+        .select({ id: activityTable.id })
+        .from(activityTable)
+        .where(
+          and(
+            eq(activityTable.taskId, input.taskId),
+            eq(activityTable.type, "comment"),
+            eq(activityTable.externalSource, AGENT_SESSION_SOURCE),
+            sql`${activityTable.eventData} ->> 'agentMarkerIdempotencyKey' = ${input.idempotencyKey}`,
+          ),
+        )
+        .limit(1);
+      if (existing.length > 0) return;
+      await tx.insert(activityTable).values({
+        taskId: input.taskId,
+        type: "comment",
+        userId: input.userId,
+        content: input.content,
+        externalSource: AGENT_SESSION_SOURCE,
+        eventData: {
+          [AGENT_ACTOR_EVENT_KEY]: actor,
+          agentMarkerIdempotencyKey: input.idempotencyKey,
+        },
+      });
     });
   } catch {
     // Best-effort: marker failures never fail claim/checkpoint/report.

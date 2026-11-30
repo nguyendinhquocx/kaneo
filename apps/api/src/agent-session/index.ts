@@ -658,6 +658,7 @@ app.post(
       bindingId: body.bindingId,
       sessionId: body.sessionId,
       generation: body.generation,
+      apiKey: c.get("apiKey"),
     };
     return c.json(await bindingCardGet(ctx));
   },
@@ -688,6 +689,7 @@ app.post(
       bindingId: body.bindingId,
       sessionId: body.sessionId,
       generation: body.generation,
+      apiKey: c.get("apiKey"),
     };
     const result = await bindingCardUpdate(ctx, {
       patch: body.patch,
@@ -725,6 +727,7 @@ app.post(
       bindingId: body.bindingId,
       sessionId: body.sessionId,
       generation: body.generation,
+      apiKey: c.get("apiKey"),
     };
     const result = await bindingCardCreateSubtask(ctx, {
       title: body.title,
@@ -751,6 +754,7 @@ app.post(
       bindingId: body.bindingId,
       sessionId: body.sessionId,
       generation: body.generation,
+      apiKey: c.get("apiKey"),
     };
     const result = await bindingCardGetSubtask(ctx, c.req.param("subtaskId"));
     return c.json(result);
@@ -778,6 +782,7 @@ app.post(
       bindingId: body.bindingId,
       sessionId: body.sessionId,
       generation: body.generation,
+      apiKey: c.get("apiKey"),
     };
     const result = await bindingCardListSubtaskComments(
       ctx,
@@ -809,6 +814,7 @@ app.post(
       bindingId: body.bindingId,
       sessionId: body.sessionId,
       generation: body.generation,
+      apiKey: c.get("apiKey"),
     };
     const result = await bindingCardCreateSubtaskComment(
       ctx,
@@ -849,6 +855,7 @@ app.post(
       bindingId: body.bindingId,
       sessionId: body.sessionId,
       generation: body.generation,
+      apiKey: c.get("apiKey"),
     };
     const result = await bindingCardUpdateSubtask(ctx, subtaskId, {
       patch: body.patch,
@@ -883,6 +890,7 @@ app.post(
       bindingId: body.bindingId,
       sessionId: body.sessionId,
       generation: body.generation,
+      apiKey: c.get("apiKey"),
     };
     const result = await bindingCardDeleteSubtask(ctx, subtaskId, {
       expectedParentContentRevision: body.expectedParentContentRevision,
@@ -909,6 +917,7 @@ app.post(
       bindingId: body.bindingId,
       sessionId: body.sessionId,
       generation: body.generation,
+      apiKey: c.get("apiKey"),
     };
     const result = await bindingCardListComments(ctx, body.limit, body.cursor);
     return c.json(result);
@@ -935,6 +944,7 @@ app.post(
       bindingId: body.bindingId,
       sessionId: body.sessionId,
       generation: body.generation,
+      apiKey: c.get("apiKey"),
     };
     const result = await bindingCardCreateComment(ctx, body.content);
     return c.json(result);
@@ -962,6 +972,7 @@ app.post(
       bindingId: body.bindingId,
       sessionId: body.sessionId,
       generation: body.generation,
+      apiKey: c.get("apiKey"),
     };
     const result = await bindingCardUpdateWorkMarkers(ctx, {
       workMarkerCounts: body.workMarkerCounts,
@@ -995,6 +1006,7 @@ app.post(
       bindingId: body.bindingId,
       sessionId: body.sessionId,
       generation: body.generation,
+      apiKey: c.get("apiKey"),
     };
     const result = await bindingCardCreateUploadTicket(ctx, {
       ownerType: body.ownerType,
@@ -1032,6 +1044,7 @@ app.post(
       bindingId: body.bindingId,
       sessionId: body.sessionId,
       generation: body.generation,
+      apiKey: c.get("apiKey"),
     };
     const result = await bindingCardFinalizeUpload(ctx, {
       ownerType: body.ownerType,

@@ -273,6 +273,23 @@ export async function createAgentSessionComment(input: {
     if (!lockedTarget || lockedTarget.projectId !== preTarget.projectId) {
       throw new HTTPException(404, { message: "Not found" });
     }
+    // Re-prove task:update under the row locks — a revocation that landed
+    // between the route pre-check and this transaction must not commit a
+    // comment on the locked task's CURRENT project/workspace.
+    const [lockedProject] = await tx
+      .select({ workspaceId: schema.projectTable.workspaceId })
+      .from(schema.projectTable)
+      .where(eq(schema.projectTable.id, lockedTarget.projectId))
+      .limit(1);
+    if (!lockedProject) {
+      throw new HTTPException(404, { message: "Not found" });
+    }
+    await assertUserWorkspacePermission(
+      input.userId,
+      lockedProject.workspaceId,
+      { task: ["update"] },
+      tx,
+    );
 
     // 6. Re-resolve identity under the row locks — a bind/unbind that won
     // the race resolves the new generation here or the freshness check
@@ -286,6 +303,15 @@ export async function createAgentSessionComment(input: {
     const finalBinding = refreshed.binding;
     if (input.channel === "generic" && finalBinding) {
       throw sessionBoundFailClosed();
+    }
+    if (input.channel === "asset_auto" && finalBinding) {
+      // Spec §4.2: bound asset comments go through the binding-specific
+      // handler — classifying a bound-origin write as legacy `member` here
+      // would leak it into reduced shares.
+      throw new HTTPException(409, {
+        message:
+          "session is bound; use the binding asset flow for asset comments",
+      });
     }
 
     // 7. Phase-card / FULL-run fence on the TARGET (spec §4.3).
@@ -310,9 +336,15 @@ export async function createAgentSessionComment(input: {
     );
     if (input.channel === "asset_auto") {
       // Server confirms the asset/task relation for upload auto-comments:
-      // every referenced asset id must already belong to this task.
+      // the content must reference at least one asset, and every referenced
+      // asset id must already belong to this task.
       const referencedIds = [...extractAssetIds(trimmedContent)];
-      if (referencedIds.length > 0) {
+      if (referencedIds.length === 0) {
+        throw new HTTPException(400, {
+          message: "Asset auto-comment must reference an uploaded asset",
+        });
+      }
+      {
         const known = await tx
           .select({ id: schema.assetTable.id })
           .from(schema.assetTable)

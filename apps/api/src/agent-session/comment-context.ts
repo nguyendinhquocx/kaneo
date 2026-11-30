@@ -86,15 +86,29 @@ function utf8Excerpt(
   text: string,
   offsetBytes: number,
   maxBytes: number,
-): { text: string; consumedBytes: number } {
+): {
+  text: string;
+  consumedBytes: number;
+  start: number;
+} {
   const bytes = Buffer.from(text, "utf8");
-  const safeOffset = Math.max(0, Math.min(offsetBytes, bytes.length));
+  let start = Math.max(0, Math.min(offsetBytes, bytes.length));
+  // Align the START to a code-point boundary: an offset inside a multi-byte
+  // character would decode to U+FFFD and corrupt offset progression.
+  while (
+    start > 0 &&
+    start < bytes.length &&
+    (bytes[start]! & 0xc0) === 0x80
+  ) {
+    start -= 1;
+  }
   const slice = trimToCodePointBoundary(
-    bytes.subarray(safeOffset, safeOffset + maxBytes),
+    bytes.subarray(start, start + maxBytes),
   );
   return {
     text: Buffer.from(slice).toString("utf8"),
     consumedBytes: slice.length,
+    start,
   };
 }
 
@@ -198,10 +212,13 @@ export async function getCommentContext(
     );
     description = excerpt.text;
     const totalBytes = Buffer.byteLength(card.description, "utf8");
+    // Offsets progress from the ALIGNED start so a follow-up request with
+    // descriptionNextOffset never lands inside a multi-byte sequence.
+    const effectiveStart = excerpt.start;
     const consumed = excerpt.consumedBytes;
-    descriptionTruncated = descriptionOffset + consumed < totalBytes;
+    descriptionTruncated = effectiveStart + consumed < totalBytes;
     if (descriptionTruncated) {
-      descriptionNextOffset = descriptionOffset + consumed;
+      descriptionNextOffset = effectiveStart + consumed;
     }
   }
 

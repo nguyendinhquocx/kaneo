@@ -321,35 +321,52 @@ async function loadCommentsPage(
     }
   }
 
-  const rows = await db
-    .select({
-      id: schema.activityTable.id,
-      content: schema.activityTable.content,
-      createdAt: schema.activityTable.createdAt,
-      updatedAt: schema.activityTable.updatedAt,
-      userId: schema.activityTable.userId,
-      externalUserName: schema.activityTable.externalUserName,
-      externalSource: schema.activityTable.externalSource,
-      eventData: schema.activityTable.eventData,
-      authorName: schema.userTable.name,
-    })
-    .from(schema.activityTable)
-    .leftJoin(
-      schema.userTable,
-      eq(schema.activityTable.userId, schema.userTable.id),
-    )
-    .where(and(...conditions))
-    .orderBy(desc(schema.activityTable.createdAt))
-    .limit(limit + 1);
-
   // SPEC-2026-11-30: reduced share filters on the server-derived share
   // classification. bound_agent comments (bound root/subtask and cross-card
   // comments by a bound session) are excluded; member-class rows keep the
   // legacy account-authored visibility. A sentinel row with a missing or
-  // malformed actor payload is excluded fail-closed.
-  const visibleRows = rows.filter(
-    (row) => !reducedShareExcludesAgentComment(row),
-  );
+  // malformed actor payload is excluded fail-closed. Filtering happens AFTER
+  // the fetch, so keep pulling windows until the visible page is filled or
+  // the source is exhausted — otherwise an excluded tail would strand the
+  // cursor and hide older visible comments.
+  const selectRows = () =>
+    db
+      .select({
+        id: schema.activityTable.id,
+        content: schema.activityTable.content,
+        createdAt: schema.activityTable.createdAt,
+        updatedAt: schema.activityTable.updatedAt,
+        userId: schema.activityTable.userId,
+        externalUserName: schema.activityTable.externalUserName,
+        externalSource: schema.activityTable.externalSource,
+        eventData: schema.activityTable.eventData,
+        authorName: schema.userTable.name,
+      })
+      .from(schema.activityTable)
+      .leftJoin(
+        schema.userTable,
+        eq(schema.activityTable.userId, schema.userTable.id),
+      )
+      .where(and(...conditions))
+      .orderBy(desc(schema.activityTable.createdAt))
+      .limit(limit + 1);
+
+  const visibleRows: Array<
+    Awaited<ReturnType<typeof selectRows>>[number]
+  > = [];
+  let windowRows = await selectRows();
+  let exhausted = windowRows.length <= limit;
+  while (visibleRows.length <= limit && !exhausted) {
+    visibleRows.push(...windowRows);
+    // Advance the cursor to the last (oldest) row of the consumed window.
+    const lastRow = visibleRows[visibleRows.length - 1];
+    if (!lastRow) break;
+    conditions.length = conditions.length > 1 ? 1 : conditions.length;
+    conditions.push(lt(schema.activityTable.createdAt, lastRow.createdAt));
+    windowRows = await selectRows();
+    exhausted = windowRows.length <= limit;
+  }
+  visibleRows.push(...windowRows);
 
   const hasMore = visibleRows.length > limit;
   const page = hasMore ? visibleRows.slice(0, limit) : visibleRows;
