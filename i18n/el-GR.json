@@ -1577,7 +1577,15 @@
         "unknown": "Delivery outcome is unknown; it may already have reached Pi."
       },
       "sendToPiUnbound": "Δεν έχει συνδεθεί ακόμη agent σε αυτήν την κάρτα. Εκτέλεσε /kaneo-card <task-id> σε μια συνεδρία Pi.",
-      "sendToPiOffline": "Ο συνδεδεμένος agent είναι εκτός σύνδεσης. Περίμενε να επανασυνδεθεί η συνεδρία."
+      "sendToPiOffline": "Ο συνδεδεμένος agent είναι εκτός σύνδεσης. Περίμενε να επανασυνδεθεί η συνεδρία.",
+      "agentSessionDetails": "Λεπτομέρειες συνεδρίας",
+      "fullSessionId": "Πλήρες αναγνωριστικό συνεδρίας",
+      "copySessionId": "Αντιγραφή αναγνωριστικού συνεδρίας",
+      "sessionIdCopied": "Το αναγνωριστικό συνεδρίας αντιγράφηκε",
+      "copySessionIdFailed": "Δεν ήταν δυνατή η αντιγραφή. Δοκιμάστε ξανά.",
+      "atCommentTime": "Κατά το σχόλιο: #{{number}} — {{title}}",
+      "sendToPiSameSession": "Ο συγγραφέας του σχολίου είναι η ίδια συνεδρία",
+      "sendToPiReloadRequired": "Επαναφόρτωση αυτής της συνεδρίας Pi για λήψη σχολίων agent"
     }
   },
   "tasks": {

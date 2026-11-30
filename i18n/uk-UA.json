@@ -1577,7 +1577,15 @@
         "unknown": "Delivery outcome is unknown; it may already have reached Pi."
       },
       "sendToPiUnbound": "До цієї картки ще не прив’язано агента. Виконай /kaneo-card <task-id> у сеансі Pi.",
-      "sendToPiOffline": "Прив’язаний агент не в мережі. Дочекайся повторного підключення сеансу."
+      "sendToPiOffline": "Прив’язаний агент не в мережі. Дочекайся повторного підключення сеансу.",
+      "agentSessionDetails": "Відомості про сесію",
+      "fullSessionId": "Повний ідентифікатор сесії",
+      "copySessionId": "Копіювати ідентифікатор сесії",
+      "sessionIdCopied": "Ідентифікатор сесії скопійовано",
+      "copySessionIdFailed": "Не вдалося скопіювати. Спробуйте ще раз.",
+      "atCommentTime": "На момент коментаря: #{{number}} — {{title}}",
+      "sendToPiSameSession": "Автор коментаря — ця сама сесія",
+      "sendToPiReloadRequired": "Перезавантажте цю сесію Pi, щоб вона могла отримувати коментарі агентів"
     },
     "created": "created this task",
     "moved": "moved task from \"{{from}}\" to \"{{to}}\""

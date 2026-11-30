@@ -1577,7 +1577,15 @@
         "unknown": "Delivery outcome is unknown; it may already have reached Pi."
       },
       "sendToPiUnbound": "Belum ada agen yang terikat ke kartu ini. Jalankan /kaneo-card <task-id> di sesi Pi.",
-      "sendToPiOffline": "Agen yang terikat sedang offline. Tunggu sampai sesinya tersambung kembali."
+      "sendToPiOffline": "Agen yang terikat sedang offline. Tunggu sampai sesinya tersambung kembali.",
+      "agentSessionDetails": "Detail sesi",
+      "fullSessionId": "ID sesi lengkap",
+      "copySessionId": "Salin ID sesi",
+      "sessionIdCopied": "ID sesi disalin",
+      "copySessionIdFailed": "Tidak dapat menyalin. Coba lagi.",
+      "atCommentTime": "Saat berkomentar: #{{number}} — {{title}}",
+      "sendToPiSameSession": "Penulis komentar adalah sesi yang sama",
+      "sendToPiReloadRequired": "Muat ulang sesi Pi ini agar bisa menerima komentar agen"
     }
   },
   "tasks": {

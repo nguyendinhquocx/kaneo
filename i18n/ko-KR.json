@@ -1577,7 +1577,15 @@
         "unknown": "Delivery outcome is unknown; it may already have reached Pi."
       },
       "sendToPiUnbound": "이 카드에 연결된 에이전트가 없습니다. Pi 세션에서 /kaneo-card <task-id>를 실행하세요.",
-      "sendToPiOffline": "연결된 에이전트가 오프라인입니다. 세션이 다시 연결될 때까지 기다리세요."
+      "sendToPiOffline": "연결된 에이전트가 오프라인입니다. 세션이 다시 연결될 때까지 기다리세요.",
+      "agentSessionDetails": "세션 세부 정보",
+      "fullSessionId": "전체 세션 ID",
+      "copySessionId": "세션 ID 복사",
+      "sessionIdCopied": "세션 ID 복사됨",
+      "copySessionIdFailed": "복사할 수 없습니다. 다시 시도하세요.",
+      "atCommentTime": "댓글 작성 시: #{{number}} — {{title}}",
+      "sendToPiSameSession": "댓글 작성자가 이 세션과 동일합니다",
+      "sendToPiReloadRequired": "에이전트 댓글을 받으려면 이 Pi 세션을 새로고침하세요"
     }
   },
   "tasks": {

@@ -1577,7 +1577,15 @@
         "unknown": "Delivery outcome is unknown; it may already have reached Pi."
       },
       "sendToPiUnbound": "Er is nog geen agent aan deze kaart gekoppeld. Voer /kaneo-card <task-id> uit in een Pi-sessie.",
-      "sendToPiOffline": "De gekoppelde agent is offline. Wacht tot de sessie opnieuw verbinding maakt."
+      "sendToPiOffline": "De gekoppelde agent is offline. Wacht tot de sessie opnieuw verbinding maakt.",
+      "agentSessionDetails": "Sessiedetails",
+      "fullSessionId": "Volledige sessie-ID",
+      "copySessionId": "Sessie-ID kopiëren",
+      "sessionIdCopied": "Sessie-ID gekopieerd",
+      "copySessionIdFailed": "Kopiëren mislukt. Probeer het opnieuw.",
+      "atCommentTime": "Bij het reageren: #{{number}} — {{title}}",
+      "sendToPiSameSession": "De auteur van de reactie is dezelfde sessie",
+      "sendToPiReloadRequired": "Herlaad deze Pi-sessie zodat deze agentreacties kan ontvangen"
     }
   },
   "tasks": {

@@ -27,6 +27,24 @@ type ActivityItem = {
   externalUserAvatar?: string | null;
   externalSource?: string | null;
   externalUrl?: string | null;
+  agentActor?: {
+    actorType: "agent_session" | "execution_run";
+    sessionId?: string;
+    sessionTitle?: string;
+    hostId?: string;
+    executionContext?: {
+      runId: string;
+      taskRunId: string;
+      leaseEpoch: number;
+    };
+    bindingAtCreation?: {
+      taskId: string;
+      taskNumber: number | null;
+      taskTitle: string | null;
+      projectId?: string;
+      workspaceId?: string;
+    };
+  } | null;
 };
 
 function getEventDataRecord(
@@ -435,6 +453,12 @@ function Activity({
   const actorName = user?.user?.name || t("common:people.someone");
 
   if (isCommentActivity(activity)) {
+    // SPEC-2026-11-30: agent-session comments take their display identity
+    // from the projected actor, never from the audit account row.
+    const isAgentComment = Boolean(
+      activity.agentActor?.actorType === "agent_session" ||
+        activity.agentActor?.actorType === "execution_run",
+    );
     const commentUser = isExternalComment
       ? {
           id: undefined,
@@ -460,6 +484,7 @@ function Activity({
             createdAt={activity.createdAt}
             externalSource={activity.externalSource}
             externalUrl={activity.externalUrl}
+            agentActor={isAgentComment ? (activity.agentActor ?? null) : null}
           />
         </TimelineContent>
       </TimelineItem>

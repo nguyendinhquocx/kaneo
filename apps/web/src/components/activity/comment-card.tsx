@@ -2,6 +2,9 @@ import { useQueryClient } from "@tanstack/react-query";
 import { ExternalLink, Github, Pencil, Trash2 } from "lucide-react";
 import { useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
+import AgentActorIdentity, {
+  type AgentActorView,
+} from "@/components/activity/agent-actor-identity";
 import CommentEditor from "@/components/activity/comment-editor";
 import { useAuth } from "@/components/providers/auth-provider/hooks/use-auth";
 import { CopyShareLinkButton } from "@/components/share/copy-share-link-button";
@@ -40,6 +43,7 @@ type CommentCardProps = {
   createdAt: string;
   externalSource?: string | null;
   externalUrl?: string | null;
+  agentActor?: AgentActorView | null;
 };
 
 export default function CommentCard({
@@ -50,6 +54,7 @@ export default function CommentCard({
   createdAt,
   externalSource,
   externalUrl,
+  agentActor,
 }: CommentCardProps) {
   const { t } = useTranslation();
   const { user: currentUser } = useAuth();
@@ -75,6 +80,16 @@ export default function CommentCard({
     isFromGitHub && user?.name ? `https://github.com/${user.name}` : null;
   const commentUrl = externalUrl || null;
   const fullTimestamp = formatDateTime(createdAt);
+  // SPEC-2026-11-30: agent comments render the projected identity (session
+  // title + host, snapshot chip) instead of the human avatar/name row. The
+  // account user row stays for edit/delete policy only.
+  const isAgentRendered =
+    agentActor?.actorType === "agent_session" ||
+    agentActor?.actorType === "execution_run";
+  const authorSessionId =
+    agentActor?.actorType === "agent_session" && agentActor.sessionId
+      ? agentActor.sessionId
+      : null;
 
   const handleEdit = useCallback(() => {
     setEditedContent(content);
@@ -124,20 +139,30 @@ export default function CommentCard({
     <TooltipProvider>
       <div className="group relative w-full rounded-xl border border-border/80 bg-card/60">
         <div className="flex items-center gap-2 px-3 pt-2.5">
-          <HoverCard>
-            <HoverCardTrigger>
-              <div className="flex cursor-pointer items-center gap-2">
-                <Avatar className="h-6 w-6">
-                  <AvatarImage src={user?.image ?? ""} alt={user?.name || ""} />
-                  <AvatarFallback className="bg-muted text-xs font-medium">
-                    {getInitials(user?.name)}
-                  </AvatarFallback>
-                </Avatar>
-                <span className="text-sm font-medium text-foreground/92 hover:text-foreground transition-colors">
-                  {user?.name}
-                </span>
-              </div>
-            </HoverCardTrigger>
+          {isAgentRendered && agentActor ? (
+            <>
+              <Avatar className="h-6 w-6 shrink-0">
+                <AvatarFallback className="bg-muted text-xs font-medium">
+                  {agentActor.actorType === "execution_run" ? "⟳" : "⌘"}
+                </AvatarFallback>
+              </Avatar>
+              <AgentActorIdentity actor={agentActor} className="min-w-0 flex-1" />
+            </>
+          ) : (
+            <HoverCard>
+              <HoverCardTrigger>
+                <div className="flex cursor-pointer items-center gap-2">
+                  <Avatar className="h-6 w-6">
+                    <AvatarImage src={user?.image ?? ""} alt={user?.name || ""} />
+                    <AvatarFallback className="bg-muted text-xs font-medium">
+                      {getInitials(user?.name)}
+                    </AvatarFallback>
+                  </Avatar>
+                  <span className="text-sm font-medium text-foreground/92 hover:text-foreground transition-colors">
+                    {user?.name}
+                  </span>
+                </div>
+              </HoverCardTrigger>
             <HoverCardContent className="w-64 p-3">
               <div className="flex items-center gap-3">
                 <Avatar className="h-10 w-10">
@@ -178,6 +203,7 @@ export default function CommentCard({
               )}
             </HoverCardContent>
           </HoverCard>
+          )}
 
           <Tooltip>
             <TooltipTrigger asChild>
@@ -282,7 +308,11 @@ export default function CommentCard({
 
         {canSendToPi ? (
           <div className="flex justify-end px-3 pb-2">
-            <SendCommentToPiAction taskId={taskId} commentId={commentId} />
+            <SendCommentToPiAction
+              taskId={taskId}
+              commentId={commentId}
+              authorSessionId={authorSessionId}
+            />
           </div>
         ) : null}
 

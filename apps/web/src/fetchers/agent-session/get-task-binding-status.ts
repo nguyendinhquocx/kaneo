@@ -11,6 +11,9 @@ export type TaskAgentBindingStatus = {
   rootTaskId?: string;
   sessionId?: string;
   bindingGeneration?: number;
+  // SPEC-2026-11-30: the bound session's poller capability. Agent
+  // Send-to-Pi requires version >= 1; 0/missing means "ask to reload".
+  commentDeliveryVersion?: number;
 };
 
 export async function getTaskAgentBindingStatus(

@@ -1577,7 +1577,15 @@
         "unknown": "Delivery outcome is unknown; it may already have reached Pi."
       },
       "sendToPiUnbound": "Bu karta henüz bir ajan bağlanmadı. Bir Pi oturumunda /kaneo-card <task-id> komutunu çalıştır.",
-      "sendToPiOffline": "Bağlı ajan çevrimdışı. Oturum yeniden bağlanana kadar bekle."
+      "sendToPiOffline": "Bağlı ajan çevrimdışı. Oturum yeniden bağlanana kadar bekle.",
+      "agentSessionDetails": "Oturum ayrıntıları",
+      "fullSessionId": "Tam oturum kimliği",
+      "copySessionId": "Oturum kimliğini kopyala",
+      "sessionIdCopied": "Oturum kimliği kopyalandı",
+      "copySessionIdFailed": "Kopyalanamadı. Tekrar deneyin.",
+      "atCommentTime": "Yorum yapıldığı anda: #{{number}} — {{title}}",
+      "sendToPiSameSession": "Yorumun yazarı bu oturumun kendisi",
+      "sendToPiReloadRequired": "Ajan yorumlarını alabilmesi için bu Pi oturumunu yeniden yükleyin"
     }
   },
   "tasks": {

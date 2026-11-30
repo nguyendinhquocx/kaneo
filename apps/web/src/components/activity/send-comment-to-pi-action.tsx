@@ -16,9 +16,13 @@ import { useGetTaskBindingStatus } from "@/hooks/queries/agent-session/use-get-t
 export default function SendCommentToPiAction({
   taskId,
   commentId,
+  authorSessionId,
 }: {
   taskId: string;
   commentId: string;
+  // SPEC-2026-11-30: for agent-authored comments the target session must be
+  // a DIFFERENT live session at delivery protocol version >= 1.
+  authorSessionId?: string | null;
 }) {
   const { t } = useTranslation();
   const binding = useGetTaskBindingStatus(taskId);
@@ -90,8 +94,22 @@ export default function SendCommentToPiAction({
 
   // Keep the existing affordance visible, but never turn a query failure into
   // a false "unbound" claim. If the target is known, include it in the name.
+  const isAgentComment = Boolean(authorSessionId);
+  const recipientVersion = bindingData?.commentDeliveryVersion ?? 0;
+  const versionTooOld =
+    isAgentComment &&
+    bindingData?.bound === true &&
+    recipientVersion < 1;
+  const sameSession =
+    isAgentComment &&
+    bindingData?.sessionId != null &&
+    bindingData.sessionId === authorSessionId;
   let disabledHint: string | undefined;
-  if (binding.isError) {
+  if (sameSession) {
+    disabledHint = t("activity:comment.sendToPiSameSession");
+  } else if (versionTooOld) {
+    disabledHint = t("activity:comment.sendToPiReloadRequired");
+  } else if (binding.isError) {
     disabledHint = t("activity:comment.sendToPiStatusUnavailable");
   } else if (!bindingData && binding.isLoading) {
     disabledHint = t("activity:comment.sendToPiCheckingBinding");

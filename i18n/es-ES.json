@@ -1577,7 +1577,15 @@
         "unknown": "Delivery outcome is unknown; it may already have reached Pi."
       },
       "sendToPiUnbound": "Aún no hay ningún agente vinculado a esta tarjeta. Ejecuta /kaneo-card <task-id> en una sesión de Pi.",
-      "sendToPiOffline": "El agente vinculado está desconectado. Espera a que la sesión vuelva a conectarse."
+      "sendToPiOffline": "El agente vinculado está desconectado. Espera a que la sesión vuelva a conectarse.",
+      "agentSessionDetails": "Detalles de la sesión",
+      "fullSessionId": "ID de sesión completo",
+      "copySessionId": "Copiar ID de sesión",
+      "sessionIdCopied": "ID de sesión copiado",
+      "copySessionIdFailed": "No se pudo copiar. Inténtalo de nuevo.",
+      "atCommentTime": "Al comentar: #{{number}} — {{title}}",
+      "sendToPiSameSession": "El autor del comentario es esta misma sesión",
+      "sendToPiReloadRequired": "Recarga esta sesión Pi para que pueda recibir comentarios de agentes"
     }
   },
   "tasks": {

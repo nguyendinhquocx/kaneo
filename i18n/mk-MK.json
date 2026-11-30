@@ -1577,7 +1577,15 @@
         "unknown": "Delivery outcome is unknown; it may already have reached Pi."
       },
       "sendToPiUnbound": "Сè уште нема поврзан агент со оваа картичка. Изврши /kaneo-card <task-id> во Pi-сесија.",
-      "sendToPiOffline": "Поврзаниот агент е офлајн. Почекај сесијата повторно да се поврзе."
+      "sendToPiOffline": "Поврзаниот агент е офлајн. Почекај сесијата повторно да се поврзе.",
+      "agentSessionDetails": "Детали за сесијата",
+      "fullSessionId": "Целосен ID на сесијата",
+      "copySessionId": "Копирај ID на сесијата",
+      "sessionIdCopied": "ID на сесијата е копиран",
+      "copySessionIdFailed": "Копирањето не успеа. Обидете се повторно.",
+      "atCommentTime": "Во моментот на коментарот: #{{number}} — {{title}}",
+      "sendToPiSameSession": "Авторот на коментарот е истата сесија",
+      "sendToPiReloadRequired": "Превчитајте ја оваа Pi сесија за да прима коментари од агент"
     }
   },
   "tasks": {

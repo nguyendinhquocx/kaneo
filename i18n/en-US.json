@@ -1577,7 +1577,15 @@
         "unknown": "Delivery outcome is unknown; it may already have reached Pi."
       },
       "sendToPiUnbound": "No agent is bound to this card yet — run /kaneo-card <task-id> in a Pi session and try again.",
-      "sendToPiOffline": "The bound agent is offline — wait for the session to reconnect."
+      "sendToPiOffline": "The bound agent is offline — wait for the session to reconnect.",
+      "agentSessionDetails": "Session details",
+      "fullSessionId": "Full session ID",
+      "copySessionId": "Copy session ID",
+      "sessionIdCopied": "Session ID copied",
+      "copySessionIdFailed": "Could not copy. Try again.",
+      "atCommentTime": "At comment time: #{{number}} — {{title}}",
+      "sendToPiSameSession": "The comment author is this same session",
+      "sendToPiReloadRequired": "Reload this Pi session so it can receive agent comments"
     }
   },
   "tasks": {
