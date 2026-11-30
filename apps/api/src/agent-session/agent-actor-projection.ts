@@ -33,7 +33,10 @@ export type ProjectedAgentActor = {
     taskRunId: string;
     leaseEpoch: number;
   };
-  bindingAtCreation?: AgentActorBindingSnapshot;
+  bindingAtCreation?: AgentActorBindingSnapshot & {
+    projectId?: string;
+    workspaceId?: string;
+  };
 };
 
 type ActorSourceRow = { id: string } & Pick<
@@ -84,31 +87,38 @@ export async function projectAgentActorsForViewer(
   // API-key workspace restrictions are a hard gate: a restricted key never
   // sees any snapshot, even one inside an allowed workspace's project it
   // cannot read.
-  const readableTasks = await readableTaskIdsForViewer(
+  const readableTasks = await readableTaskLocationForViewer(
     viewer,
     [...sourceTaskIds],
   );
 
   for (const [activityId, actor] of actorByRow) {
     if (!actor?.bindingAtCreation) continue;
-    if (!readableTasks.has(actor.bindingAtCreation.taskId)) {
+    const location = readableTasks.get(actor.bindingAtCreation.taskId);
+    if (!location) {
       // Permission missing/revoked: hide the whole context chip, never leak
       // id/title of the source card.
       const projected = result.get(activityId);
       if (projected) delete projected.bindingAtCreation;
     } else {
       const projected = result.get(activityId);
-      if (projected) projected.bindingAtCreation = actor.bindingAtCreation;
+      if (projected) {
+        projected.bindingAtCreation = {
+          ...actor.bindingAtCreation,
+          projectId: location.projectId,
+          workspaceId: location.workspaceId,
+        };
+      }
     }
   }
   return result;
 }
 
-async function readableTaskIdsForViewer(
+async function readableTaskLocationForViewer(
   viewer: AgentActorViewer,
   taskIds: string[],
-): Promise<Set<string>> {
-  const readable = new Set<string>();
+): Promise<Map<string, { projectId: string; workspaceId: string }>> {
+  const readable = new Map<string, { projectId: string; workspaceId: string }>();
   // Session-cookie callers pass this gate implicitly; API keys must satisfy
   // the task:read scope map on top of the workspace check below.
   if (!apiKeySatisfiesPermissions(viewer.apiKey, { task: ["read"] })) {
@@ -132,7 +142,10 @@ async function readableTaskIdsForViewer(
         task: ["read"],
       })
     ) {
-      readable.add(taskId);
+      readable.set(taskId, {
+        projectId: task.projectId,
+        workspaceId: project.workspaceId,
+      });
     }
   }
   return readable;

@@ -2945,7 +2945,8 @@ export async function reportTaskRun({
     });
   });
   await publishTaskRunUpdated(taskId, result.id, userId, result.state);
-  // SPEC-2026-11-30: lease-fenced in_review marker (was extension-side).
+  // SPEC-2026-11-30: lease-fenced in_review/failure markers (were
+  // extension-side).
   if (result.state === "in_review") {
     await insertExecutionRunMarkerBestEffort({
       taskId,
@@ -2954,6 +2955,15 @@ export async function reportTaskRun({
       leaseEpoch,
       content: `[✅ DONE] ${runId} epoch ${leaseEpoch} reported in_review — awaiting parent review`,
       idempotencyKey: `in_review:${runId}:${leaseEpoch}`,
+    });
+  } else if (result.state === "failed") {
+    await insertExecutionRunMarkerBestEffort({
+      taskId,
+      userId,
+      runId,
+      leaseEpoch,
+      content: `[❌ FAILED] ${runId} epoch ${leaseEpoch} reported failed — see notification for details`,
+      idempotencyKey: `failed:${runId}:${leaseEpoch}`,
     });
   }
   return result;

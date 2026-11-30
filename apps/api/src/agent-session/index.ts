@@ -57,15 +57,9 @@ import {
   assertSessionPresenceForWebBind,
   listAgentSessionRoster,
 } from "./presence-service";
-import {
-  createAgentSessionComment,
-  resolveAgentSessionIdentity,
-} from "./agent-comment-service";
+import { createAgentSessionComment } from "./agent-comment-service";
 import { getCommentContext } from "./comment-context";
-import {
-  AGENT_SESSION_SOURCE,
-  parseTrustedAgentActor,
-} from "./agent-actor";
+import { parseTrustedAgentActor } from "./agent-actor";
 
 const app = new Hono<{
   Variables: {
