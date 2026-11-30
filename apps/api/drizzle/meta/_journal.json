@@ -414,6 +414,13 @@
       "when": 1795859575889,
       "tag": "0058_share_upload_cleanup_fence",
       "breakpoints": true
+    },
+    {
+      "idx": 59,
+      "version": "7",
+      "when": 1796036067653,
+      "tag": "0059_agent_session_presence_delivery_version",
+      "breakpoints": true
     }
   ]
 }

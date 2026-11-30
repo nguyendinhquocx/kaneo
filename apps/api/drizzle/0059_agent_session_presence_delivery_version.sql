@@ -1,0 +1,1 @@
+ALTER TABLE "agent_session_presence" ADD COLUMN "comment_delivery_version" integer DEFAULT 0 NOT NULL;

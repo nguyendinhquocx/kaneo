@@ -18,6 +18,7 @@ import updateComment from "./controllers/update-comment";
 const comment = new Hono<{
   Variables: {
     userId: string;
+    apiKey?: { id: string };
   };
 }>()
   .get(
@@ -41,7 +42,10 @@ const comment = new Hono<{
     workspaceAccess.fromTaskId(),
     async (c) => {
       const { taskId } = c.req.valid("param");
-      const comments = await getComments(taskId);
+      const comments = await getComments(taskId, {
+        userId: c.get("userId"),
+        apiKey: c.get("apiKey"),
+      });
       return c.json(comments);
     },
   )

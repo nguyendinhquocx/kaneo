@@ -4,6 +4,7 @@ import db from "../../database";
 import { activityTable, taskTable } from "../../database/schema";
 import { publishEvent } from "../../events";
 import { deleteOrphanedAssets } from "../../storage/cleanup-assets";
+import { stripReservedActorFromEventData } from "../../agent-session/agent-actor-projection";
 import { markQueuedCommentDeliveriesStaleWith } from "../../agent-session/delivery-service";
 import { lockBindingProjectScope } from "../../task/lock-binding-project-scope";
 
@@ -95,7 +96,7 @@ async function deleteComment(userId: string, id: string) {
     taskId: deletedComment.taskId,
   }).catch(() => {});
 
-  return deletedComment;
+  return { ...deletedComment, eventData: stripReservedActorFromEventData(deletedComment.eventData) };
 }
 
 export default deleteComment;

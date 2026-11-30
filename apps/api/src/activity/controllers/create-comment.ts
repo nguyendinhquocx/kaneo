@@ -1,5 +1,6 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
+import { stripReservedActorFromEventData } from "../../agent-session/agent-actor-projection";
 import { findActiveBindingForTask } from "../../agent-session/binding-service";
 import db from "../../database";
 import {
@@ -157,7 +158,7 @@ async function createComment(
     });
   }
 
-  return activity;
+  return { ...activity, eventData: stripReservedActorFromEventData(activity.eventData) };
 }
 
 export default createComment;

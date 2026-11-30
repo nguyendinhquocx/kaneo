@@ -2035,6 +2035,14 @@ export const agentSessionPresenceTable = pgTable(
     title: text("title").notNull().default(""),
     cwd: text("cwd").notNull().default(""),
     model: text("model").notNull().default(""),
+    // SPEC-2026-11-30 comment collaboration: additive delivery-protocol
+    // version. New Pi/Li extensions announce/heartbeat 1 only when their
+    // poller parses structured `commentAuthor`; old/missing clients stay 0
+    // and are never sent agent comment deliveries. Compatibility signal
+    // only — never an identity/auth authority.
+    commentDeliveryVersion: integer("comment_delivery_version")
+      .notNull()
+      .default(0),
     firstSeenAt: timestamp("first_seen_at", {
       mode: "date",
       withTimezone: true,

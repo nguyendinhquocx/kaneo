@@ -49,7 +49,23 @@ import {
   VIRTUAL_STATUSES,
 } from "../task/validate-task-fields";
 import { normalizeWorkMarkerCounts } from "../task/work-marker-counts";
-import { type AgentSessionBinding, loadScopedBinding } from "./binding-service";
+import {
+  type AgentSessionBinding,
+  getOwnedAgentPrincipal,
+  loadScopedBinding,
+} from "./binding-service";
+import {
+  AGENT_ACTOR_EVENT_KEY,
+  AGENT_ACTOR_VERSION,
+  AGENT_SESSION_SOURCE,
+  type AgentActor,
+  agentSessionDisplayName,
+  clampSessionTitle,
+} from "./agent-actor";
+import {
+  type AgentActorViewer,
+  projectAgentActorsForViewer,
+} from "./agent-actor-projection";
 
 const notFound = () => new HTTPException(404, { message: "Not found" });
 
@@ -907,6 +923,7 @@ async function listCommentsForTask(
   rawLimit?: number,
   cursor?: string,
   executor: ShareTransaction | typeof db = db,
+  actorViewer?: AgentActorViewer,
 ) {
   const limit = Math.min(
     Math.max(Math.floor(rawLimit ?? COMMENTS_DEFAULT_LIMIT), 1),
@@ -937,6 +954,8 @@ async function listCommentsForTask(
       content: schema.activityTable.content,
       createdAt: schema.activityTable.createdAt,
       cursorCreatedAtMicros: sql<string>`floor(extract(epoch from ${schema.activityTable.createdAt}) * 1000000)::bigint`,
+      externalSource: schema.activityTable.externalSource,
+      eventData: schema.activityTable.eventData,
       authorName: schema.userTable.name,
       externalUserName: schema.activityTable.externalUserName,
     })
@@ -954,13 +973,34 @@ async function listCommentsForTask(
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
   const last = page[page.length - 1];
+  // SPEC-2026-11-30: bound comment lists project the same typed actor
+  // (session/host/snapshot) so agents see WHO wrote a comment. The viewer
+  // is the bound session's own account; the snapshot root lives inside the
+  // binding scope verified per call, so its read access is implied.
+  const projections = actorViewer
+    ? await projectAgentActorsForViewer(page, actorViewer)
+    : null;
   return {
-    items: page.map((row) => ({
-      id: row.id,
-      content: row.content ?? "",
-      createdAt: row.createdAt,
-      authorName: row.authorName ?? row.externalUserName ?? "Unknown",
-    })),
+    items: page.map((row) => {
+      const projection = projections?.get(row.id) ?? null;
+      const agentDisplay =
+        projection?.actorType === "agent_session" && projection.sessionId
+          ? agentSessionDisplayName({
+              sessionId: projection.sessionId,
+              sessionTitle: projection.sessionTitle,
+              hostId: projection.hostId ?? "",
+            })
+          : null;
+      return {
+        id: row.id,
+        content: row.content ?? "",
+        createdAt: row.createdAt,
+        authorName: agentDisplay
+          ? `${agentDisplay.name} · ${agentDisplay.host}`
+          : (row.authorName ?? row.externalUserName ?? "Unknown"),
+        agentActor: projection,
+      };
+    }),
     nextCursor:
       hasMore && last ? `${last.cursorCreatedAtMicros}|${last.id}` : null,
   };
@@ -973,7 +1013,13 @@ export async function bindingCardListComments(
 ) {
   const { scope } = await loadScopedBinding(ctx);
   assertInScope(scope, scope.rootTaskId);
-  return listCommentsForTask(scope.rootTaskId, rawLimit, cursor);
+  return listCommentsForTask(
+    scope.rootTaskId,
+    rawLimit,
+    cursor,
+    db,
+    { userId: ctx.userId },
+  );
 }
 
 export async function bindingCardListSubtaskComments(
@@ -987,8 +1033,60 @@ export async function bindingCardListSubtaskComments(
   return db.transaction(async (tx) => {
     const freshScope = await lockBindingScope(tx, ctx, binding, task.id);
     const freshTask = assertSubtaskInScope(freshScope, task.id);
-    return listCommentsForTask(freshTask.id, rawLimit, cursor, tx);
+    return listCommentsForTask(
+      freshTask.id,
+      rawLimit,
+      cursor,
+      tx,
+      { userId: ctx.userId },
+    );
   });
+}
+
+// SPEC-2026-11-30: bound-session comments carry the same structured actor
+// payload as every other Pi/Li writer. Share classification is server-
+// derived from the live binding (bound_agent); the snapshot root card is
+// the binding's root task at write time. `userId` becomes the
+// authenticated account for audit/edit policy — the legacy display-only
+// "Bound session <8>" string moves to a fallback `externalUserName`.
+async function buildBoundAgentActor(
+  ctx: BindingContext,
+  binding: AgentSessionBinding,
+  rootTask: {
+    id: string;
+    number: number | null;
+    title: string | null;
+  },
+  executor: ShareTransaction | typeof db = db,
+): Promise<{ actor: AgentActor; fallbackName: string }> {
+  const principal = await getOwnedAgentPrincipal(
+    ctx.userId,
+    binding.agentPrincipalId,
+    executor,
+  );
+  const [presence] = await executor
+    .select({ title: schema.agentSessionPresenceTable.title })
+    .from(schema.agentSessionPresenceTable)
+    .where(eq(schema.agentSessionPresenceTable.sessionId, binding.sessionId))
+    .limit(1);
+  const sessionTitle = clampSessionTitle(presence?.title);
+  const actor: AgentActor = {
+    version: AGENT_ACTOR_VERSION,
+    actorType: "agent_session",
+    agentPrincipalId: principal.id,
+    hostId: principal.hostId,
+    sessionId: binding.sessionId,
+    sessionTitle,
+    executionContext: null,
+    bindingAtCreation: {
+      taskId: rootTask.id,
+      taskNumber: rootTask.number,
+      taskTitle: rootTask.title,
+    },
+    shareVisibilityAtCreation: "bound_agent",
+  };
+  const fallbackName = `${sessionTitle || `Pi session ${binding.sessionId.slice(0, 8)}`} · ${principal.hostId}`;
+  return { actor, fallbackName };
 }
 
 export async function bindingCardCreateSubtaskComment(
@@ -1006,15 +1104,26 @@ export async function bindingCardCreateSubtaskComment(
       { taskId: scopedTask.id },
       tx,
     );
+    const rootTask = freshScope.tasks.find(
+      (candidate) => candidate.id === freshScope.rootTaskId,
+    );
+    if (!rootTask) throw notFound();
+    const { actor, fallbackName } = await buildBoundAgentActor(
+      ctx,
+      binding,
+      rootTask,
+      tx,
+    );
     const [row] = await tx
       .insert(schema.activityTable)
       .values({
         taskId: scopedTask.id,
         type: "comment",
-        userId: null,
+        userId: ctx.userId,
         content,
-        externalUserName: `Bound session ${binding.sessionId.slice(0, 8)}`,
-        externalSource: "agent-binding",
+        externalSource: AGENT_SESSION_SOURCE,
+        externalUserName: fallbackName,
+        eventData: { [AGENT_ACTOR_EVENT_KEY]: actor },
       })
       .returning();
     if (!row) {
@@ -1041,6 +1150,13 @@ export async function bindingCardCreateComment(
 ) {
   const { binding, scope } = await loadScopedBinding(ctx);
   assertInScope(scope, scope.rootTaskId);
+  const rootTask = scope.tasks.find((task) => task.id === scope.rootTaskId);
+  if (!rootTask) throw notFound();
+  const { actor, fallbackName } = await buildBoundAgentActor(
+    ctx,
+    binding,
+    rootTask,
+  );
   const comment = await db.transaction(async (tx) => {
     await lockBindingScope(tx, ctx, binding, scope.rootTaskId);
     await assertContentAssetReferencesAvailable(
@@ -1053,10 +1169,11 @@ export async function bindingCardCreateComment(
       .values({
         taskId: scope.rootTaskId,
         type: "comment",
-        userId: null,
+        userId: ctx.userId,
         content,
-        externalUserName: `Bound session ${binding.sessionId.slice(0, 8)}`,
-        externalSource: "agent-binding",
+        externalSource: AGENT_SESSION_SOURCE,
+        externalUserName: fallbackName,
+        eventData: { [AGENT_ACTOR_EVENT_KEY]: actor },
       })
       .returning();
     if (!comment) {

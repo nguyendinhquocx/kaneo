@@ -9,7 +9,10 @@ import { HTTPException } from "hono/http-exception";
 import { describeRoute, validator } from "hono-openapi";
 import * as v from "valibot";
 import db, { schema } from "../database";
-import { requestActorIsAgent } from "../execution/phase-progress";
+import {
+  phaseCardTaskGuard,
+  requestActorIsAgent,
+} from "../execution/phase-progress";
 import { isTaskAgentControlled } from "../share/full-access";
 import { buildAssetResponse } from "../storage/asset-response";
 import { getPrivateObject } from "../storage/s3";
@@ -54,6 +57,14 @@ import {
   assertSessionPresenceForWebBind,
   listAgentSessionRoster,
 } from "./presence-service";
+import {
+  createAgentSessionComment,
+  resolveAgentSessionIdentity,
+} from "./agent-comment-service";
+import {
+  AGENT_SESSION_SOURCE,
+  parseTrustedAgentActor,
+} from "./agent-actor";
 
 const app = new Hono();
 
@@ -63,6 +74,60 @@ app.use("*", async (c, next) => {
 });
 
 const requireTaskUpdate = requireWorkspacePermission({ task: ["update"] });
+
+// --- SPEC-2026-11-30 session comment creation routes -----------------------
+
+const agentSessionCommentBody = v.object({
+  taskId: v.pipe(v.string(), v.minLength(1)),
+  content: v.pipe(v.string(), v.minLength(1)),
+  // Runtime session context — the server re-proves ownership against this
+  // account's own presence/binding rows; it is never trusted as identity.
+  sessionId: v.pipe(v.string(), v.minLength(1), v.maxLength(200)),
+  idempotencyKey: v.optional(v.pipe(v.string(), v.maxLength(128))),
+});
+
+function buildAgentSessionCommentRoute(
+  channel: "generic" | "collaboration" | "asset_auto",
+) {
+  return async (c: Context) => {
+    const body = (
+      c.req as unknown as { valid: (target: string) => unknown }
+    ).valid("json") as {
+      taskId: string;
+      content: string;
+      sessionId: string;
+      idempotencyKey?: string;
+    };
+    const activity = await createAgentSessionComment({
+      userId: getUserId(c),
+      taskId: body.taskId,
+      content: body.content,
+      sessionId: body.sessionId,
+      channel,
+      idempotencyKey: body.idempotencyKey,
+    });
+    // Create responses run through the same typed projection as reads: the
+    // caller sees its own identity fields plus the binding snapshot it can
+    // read, never the raw eventData or the share classification.
+    const actor = parseTrustedAgentActor(activity);
+    return c.json({
+      id: activity.id,
+      taskId: activity.taskId,
+      content: activity.content ?? "",
+      createdAt: activity.createdAt,
+      userId: activity.userId,
+      agentActor: actor
+        ? {
+            actorType: actor.actorType,
+            sessionId: actor.sessionId,
+            sessionTitle: actor.sessionTitle ?? "",
+            hostId: actor.hostId,
+            bindingAtCreation: actor.bindingAtCreation,
+          }
+        : null,
+    });
+  };
+}
 
 async function requireBoundTaskUpdate(c: Context, next: Next) {
   try {
@@ -957,6 +1022,51 @@ app.post(
     });
     return c.json(result);
   },
+);
+
+app.post(
+  "/comments",
+  describeRoute({
+    operationId: "createAgentSessionComment",
+    tags: ["Agent Sessions"],
+    description:
+      "Create a comment attributed to an unbound Pi/Li session; fails closed when the session is bound",
+  }),
+  validator("json", agentSessionCommentBody),
+  workspaceAccess.fromTaskId(),
+  phaseCardTaskGuard("body", "taskId"),
+  requireTaskUpdate,
+  buildAgentSessionCommentRoute("generic"),
+);
+
+app.post(
+  "/collaboration-comments",
+  describeRoute({
+    operationId: "createAgentCollaborationComment",
+    tags: ["Agent Sessions"],
+    description:
+      "Comment-only cross-card comment by a bound or unbound Pi/Li session; no task CRUD beyond the comment",
+  }),
+  validator("json", agentSessionCommentBody),
+  workspaceAccess.fromTaskId(),
+  phaseCardTaskGuard("body", "taskId"),
+  requireTaskUpdate,
+  buildAgentSessionCommentRoute("collaboration"),
+);
+
+app.post(
+  "/comments/assets",
+  describeRoute({
+    operationId: "createAgentSessionAssetComment",
+    tags: ["Agent Sessions"],
+    description:
+      "Upload-asset auto-comment attributed to a Pi/Li session; server re-verifies the asset/task relation and keeps legacy member share visibility",
+  }),
+  validator("json", agentSessionCommentBody),
+  workspaceAccess.fromTaskId(),
+  phaseCardTaskGuard("body", "taskId"),
+  requireTaskUpdate,
+  buildAgentSessionCommentRoute("asset_auto"),
 );
 
 // Typed stale-binding errors surface as 409 with the stable code so the

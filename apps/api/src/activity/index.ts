@@ -42,7 +42,10 @@ const activity = new Hono<{
     workspaceAccess.fromTaskId(),
     async (c) => {
       const { taskId } = c.req.valid("param");
-      const activities = await getActivities(taskId);
+      const activities = await getActivities(taskId, {
+        userId: c.get("userId"),
+        apiKey: c.get("apiKey"),
+      });
       return c.json(activities);
     },
   )

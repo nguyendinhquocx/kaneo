@@ -28,6 +28,18 @@ function hasApiKeyScope(
   );
 }
 
+/**
+ * Viewer-side scope gate for projections: an API key (when present) must
+ * satisfy the requested permission map for ANY projected data to surface.
+ * Session-cookie callers (apiKey === undefined) pass implicitly.
+ */
+export function apiKeySatisfiesPermissions(
+  apiKey: { permissions?: PermissionMap | null } | undefined,
+  permissions: PermissionMap,
+): boolean {
+  return hasApiKeyScope(apiKey, permissions);
+}
+
 function builtInRoleStatements(
   role: string,
 ): Record<string, readonly string[]> | null {

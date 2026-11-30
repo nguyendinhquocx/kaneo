@@ -1,5 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
+import { stripReservedActorFromEventData } from "../../agent-session/agent-actor-projection";
 import { markQueuedCommentDeliveriesStaleWith } from "../../agent-session/delivery-service";
 import db from "../../database";
 import { activityTable, taskTable } from "../../database/schema";
@@ -120,7 +121,7 @@ async function updateComment(userId: string, id: string, content: string) {
     taskId: updated.taskId,
   }).catch(() => {});
 
-  return updated;
+  return { ...updated, eventData: stripReservedActorFromEventData(updated.eventData) };
 }
 
 export default updateComment;

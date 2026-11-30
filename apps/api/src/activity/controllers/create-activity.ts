@@ -2,6 +2,10 @@ import { and, eq } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../../database";
 import {
+  AGENT_SESSION_SOURCE,
+  stripReservedAgentActor,
+} from "../../agent-session/agent-actor";
+import {
   assertContentAssetReferencesAvailable,
   extractAssetIds,
 } from "../../storage/cleanup-assets";
@@ -155,13 +159,17 @@ async function createActivity(
   eventData?: Record<string, unknown> | null,
   authorization?: CreateActivityAuthorization,
 ) {
+  // SPEC-2026-11-30: the reserved agent-attribution namespace is server-
+  // owned. Public writers strip eventData.agentActor regardless of type.
+  // (externalSource is not an accepted field on this route, so the
+  // agent-session sentinel cannot enter through here.)
   return insertActivityWithAssetGuard(
     {
       taskId,
       type,
       userId,
       content,
-      eventData: eventData ?? null,
+      eventData: stripReservedAgentActor(eventData) ?? null,
     },
     { authorization },
   );
@@ -170,6 +178,11 @@ async function createActivity(
 export async function createExternalCommentActivity(
   input: ExternalCommentInput,
 ) {
+  if (input.externalSource === AGENT_SESSION_SOURCE) {
+    throw new HTTPException(403, {
+      message: "externalSource is a reserved server value",
+    });
+  }
   return insertActivityWithAssetGuard(
     {
       taskId: input.taskId,
@@ -179,7 +192,7 @@ export async function createExternalCommentActivity(
       externalUrl: input.externalUrl,
       externalUserName: input.externalUserName,
       externalUserAvatar: input.externalUserAvatar ?? null,
-      eventData: input.eventData ?? null,
+      eventData: stripReservedAgentActor(input.eventData) ?? null,
     },
     { dedupeExternalComment: true },
   );

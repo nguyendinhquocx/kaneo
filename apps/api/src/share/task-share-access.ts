@@ -9,6 +9,9 @@
 // `fullGetTaskDetail` or any project share payload, and it never exposes
 // blocks/related edges, assignee identity, workspace ids, or execution state.
 import { and, asc, desc, eq, inArray, lt, max, type SQL } from "drizzle-orm";
+import {
+  reducedShareExcludesAgentComment,
+} from "../agent-session/agent-actor";
 import { HTTPException } from "hono/http-exception";
 import { assertNoActiveBindingTreeTouchesTasks } from "../agent-session/binding-scope-guard";
 import db, { schema } from "../database";
@@ -327,6 +330,7 @@ async function loadCommentsPage(
       userId: schema.activityTable.userId,
       externalUserName: schema.activityTable.externalUserName,
       externalSource: schema.activityTable.externalSource,
+      eventData: schema.activityTable.eventData,
       authorName: schema.userTable.name,
     })
     .from(schema.activityTable)
@@ -338,8 +342,17 @@ async function loadCommentsPage(
     .orderBy(desc(schema.activityTable.createdAt))
     .limit(limit + 1);
 
-  const hasMore = rows.length > limit;
-  const page = hasMore ? rows.slice(0, limit) : rows;
+  // SPEC-2026-11-30: reduced share filters on the server-derived share
+  // classification. bound_agent comments (bound root/subtask and cross-card
+  // comments by a bound session) are excluded; member-class rows keep the
+  // legacy account-authored visibility. A sentinel row with a missing or
+  // malformed actor payload is excluded fail-closed.
+  const visibleRows = rows.filter(
+    (row) => !reducedShareExcludesAgentComment(row),
+  );
+
+  const hasMore = visibleRows.length > limit;
+  const page = hasMore ? visibleRows.slice(0, limit) : visibleRows;
   const items = page.map((row) => {
     const authorType = row.userId
       ? "member"

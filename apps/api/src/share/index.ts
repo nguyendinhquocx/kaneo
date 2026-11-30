@@ -1,4 +1,7 @@
 import { and, eq, isNull } from "drizzle-orm";
+import {
+  reducedShareExcludesAgentComment,
+} from "../agent-session/agent-actor";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import * as v from "valibot";
@@ -288,6 +291,8 @@ async function getPublicActivityComment(token: string) {
       taskId: schema.activityTable.taskId,
       content: schema.activityTable.content,
       createdAt: schema.activityTable.createdAt,
+      externalSource: schema.activityTable.externalSource,
+      eventData: schema.activityTable.eventData,
     })
     .from(schema.activityTable)
     .where(
@@ -297,7 +302,13 @@ async function getPublicActivityComment(token: string) {
       ),
     )
     .limit(1);
-  if (!comment) {
+  if (
+    !comment ||
+    // SPEC-2026-11-30: bound-origin comments are excluded from reduced
+    // share fail-closed; a malformed sentinel payload is excluded the same
+    // way. Share views never expose agent metadata.
+    reducedShareExcludesAgentComment(comment)
+  ) {
     throw new HTTPException(404, { message: "Not found" });
   }
   return { link, comment };
