@@ -6,6 +6,7 @@ import {
   desc,
   eq,
   gt,
+  gte,
   inArray,
   isNotNull,
   isNull,
@@ -15,11 +16,19 @@ import {
   sql,
 } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
+import {
+  AGENT_ACTOR_EVENT_KEY,
+  AGENT_ACTOR_VERSION,
+  AGENT_SESSION_SOURCE,
+  type AgentActor,
+  clampSessionTitle,
+} from "../agent-session/agent-actor";
 import { fenceBindingForRunClaim } from "../agent-session/card-tools";
 import db from "../database";
 import {
   activityTable,
   agentPrincipalTable,
+  agentSessionPresenceTable,
   columnTable,
   executionControlRequestTable,
   executionIdempotencyTable,
@@ -2936,6 +2945,17 @@ export async function reportTaskRun({
     });
   });
   await publishTaskRunUpdated(taskId, result.id, userId, result.state);
+  // SPEC-2026-11-30: lease-fenced in_review marker (was extension-side).
+  if (result.state === "in_review") {
+    await insertExecutionRunMarkerBestEffort({
+      taskId,
+      userId,
+      runId,
+      leaseEpoch,
+      content: `[✅ DONE] ${runId} epoch ${leaseEpoch} reported in_review — awaiting parent review`,
+      idempotencyKey: `in_review:${runId}:${leaseEpoch}`,
+    });
+  }
   return result;
 }
 
@@ -3284,6 +3304,16 @@ export async function createTaskRunCheckpoint({
     });
   });
   await publishTaskRunUpdated(taskId, result.id, userId, result.state);
+  // SPEC-2026-11-30: lease-fenced checkpoint marker (was extension-side);
+  // best-effort, never fails the checkpoint.
+  await insertExecutionRunMarkerBestEffort({
+    taskId,
+    userId,
+    runId,
+    leaseEpoch,
+    content: `[kaneo-checkpoint:${runId}:${normalizedCommitSha}]\n\n[Kaneo] Checkpoint\nBranch: ${result.branchName ?? "unknown"}\nCommit: ${normalizedCommitSha}`,
+    idempotencyKey: `checkpoint:${runId}:${normalizedCommitSha}`,
+  });
   return result;
 }
 
@@ -3582,6 +3612,127 @@ export type ControlRequestActorType = "parent" | "telegram";
  * active lease — the caller (comment controller) ignores the outcome so a
  * plain comment never fails because steering is unavailable.
  */
+const RUN_MARKER_TTL_MS = 5 * 60_000;
+
+/**
+ * SPEC-2026-11-30 §4.2: lease-fenced execution run marker. Formal claim/
+ * checkpoint/in_review markers are created by the execution service (the
+ * only authority) inside/after the validated lease operation — never via a
+ * generic agent-comment route and never with model-chosen targets. The
+ * actor records actorType=execution_run with the run/lease context taken
+ * from the DB; session id/title join ONLY when a fresh presence row matches
+ * the run principal. Share classification is always member. Insertion is
+ * best-effort: a failure never fails the enclosing claim/checkpoint/report.
+ */
+export async function insertExecutionRunMarkerBestEffort(input: {
+  taskId: string;
+  userId: string;
+  runId: string;
+  leaseEpoch: number;
+  // Optional: when provided the run row must match; otherwise the run's own
+  // DB principal is used (server-derived, never caller-chosen).
+  agentPrincipalId?: string;
+  content: string;
+  idempotencyKey: string;
+}): Promise<void> {
+  try {
+    // The marker targets the run's own task. Phase-child cards are ledger
+    // projections and never receive markers; the FULL-run fence is enforced
+    // by the enclosing operation's lease validation.
+    const phaseContext = await getPhaseCardContext(db, input.taskId);
+    if (phaseContext.isPhaseChild) return;
+
+    const [run] = await db
+      .select({
+        id: taskRunTable.id,
+        leaseEpoch: taskRunTable.leaseEpoch,
+        agentPrincipalId: taskRunTable.agentPrincipalId,
+        hostId: taskRunTable.hostId,
+        branchName: taskRunTable.branchName,
+      })
+      .from(taskRunTable)
+      .where(
+        and(
+          eq(taskRunTable.id, input.runId),
+          eq(taskRunTable.taskId, input.taskId),
+        ),
+      )
+      .limit(1);
+    if (!run || run.leaseEpoch !== input.leaseEpoch) return;
+    if (!run.agentPrincipalId) return;
+    const principalId = input.agentPrincipalId ?? run.agentPrincipalId;
+    if (run.agentPrincipalId !== principalId) return;
+    const [principal] = await db
+      .select({ hostId: agentPrincipalTable.hostId })
+      .from(agentPrincipalTable)
+      .where(eq(agentPrincipalTable.id, run.agentPrincipalId))
+      .limit(1);
+
+    // Session identity only when fresh presence matches this principal.
+    const freshCutoff = new Date(Date.now() - RUN_MARKER_TTL_MS);
+    const [presence] = await db
+      .select({
+        sessionId: agentSessionPresenceTable.sessionId,
+        title: agentSessionPresenceTable.title,
+      })
+      .from(agentSessionPresenceTable)
+      .where(
+        and(
+          eq(
+            agentSessionPresenceTable.agentPrincipalId,
+            run.agentPrincipalId,
+          ),
+          gte(agentSessionPresenceTable.lastSeenAt, freshCutoff),
+        ),
+      )
+      .orderBy(desc(agentSessionPresenceTable.lastSeenAt))
+      .limit(1);
+
+    const existing = await db
+      .select({ id: activityTable.id })
+      .from(activityTable)
+      .where(
+        and(
+          eq(activityTable.taskId, input.taskId),
+          eq(activityTable.type, "comment"),
+          eq(activityTable.externalSource, AGENT_SESSION_SOURCE),
+          sql`${activityTable.eventData} ->> 'agentMarkerIdempotencyKey' = ${input.idempotencyKey}`,
+        ),
+      )
+      .limit(1);
+    if (existing.length > 0) return;
+
+    const actor: AgentActor = {
+      version: AGENT_ACTOR_VERSION,
+      actorType: "execution_run",
+      agentPrincipalId: run.agentPrincipalId,
+      hostId: principal?.hostId ?? run.hostId ?? "unknown-host",
+      sessionId: presence?.sessionId,
+      sessionTitle: presence ? clampSessionTitle(presence.title) : undefined,
+      executionContext: {
+        runId: input.runId,
+        taskRunId: input.runId,
+        leaseEpoch: input.leaseEpoch,
+      },
+      bindingAtCreation: null,
+      shareVisibilityAtCreation: "member",
+    };
+    await db.insert(activityTable).values({
+      taskId: input.taskId,
+      type: "comment",
+      userId: input.userId,
+      content: input.content,
+      externalSource: AGENT_SESSION_SOURCE,
+      eventData: {
+        [AGENT_ACTOR_EVENT_KEY]: actor,
+        agentMarkerIdempotencyKey: input.idempotencyKey,
+      },
+    });
+  } catch {
+    // Best-effort: marker failures never fail claim/checkpoint/report.
+  }
+}
+
 export async function maybeSteerActiveRunFromComment(input: {
   taskId: string;
   userId: string;
