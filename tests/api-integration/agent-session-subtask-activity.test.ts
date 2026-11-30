@@ -514,13 +514,20 @@ describe("API integration: bound child Activity and comment delivery", () => {
       .select()
       .from(schema.activityTable)
       .where(eq(schema.activityTable.id, created.id));
+    // SPEC-2026-11-30: bound comments carry the server-reserved sentinel,
+    // the authenticated account on userId (audit), and the structured actor.
     expect(comment).toMatchObject({
       taskId: fixture.child.id,
       type: "comment",
-      externalSource: "agent-binding",
+      externalSource: "agent-session",
     });
+    const actorData = (comment?.eventData as { agentActor?: Record<string, unknown> })
+      .agentActor;
+    expect(actorData?.actorType).toBe("agent_session");
+    expect(actorData?.shareVisibilityAtCreation).toBe("bound_agent");
 
     const queued = await queueComment(fixture, created.id);
+    // The author session cannot send its own comment back to itself.
     expect(queued.status).toBe(404);
   });
 

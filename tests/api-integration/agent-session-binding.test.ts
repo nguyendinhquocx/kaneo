@@ -178,6 +178,9 @@ describe("API integration: agent session card binding (SPEC T4)", () => {
       rootTaskId: task.id,
       sessionId: "pi-session-a",
       bindingGeneration: 1,
+      // SPEC-2026-11-30: poller capability surfaces for agent Send-to-Pi
+      // gating; old sessions without the field report version 0.
+      commentDeliveryVersion: 0,
     });
 
     mockAnonymousSession();
