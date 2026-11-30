@@ -1585,7 +1585,9 @@
       "copySessionIdFailed": "Δεν ήταν δυνατή η αντιγραφή. Δοκιμάστε ξανά.",
       "atCommentTime": "Κατά το σχόλιο: #{{number}} — {{title}}",
       "sendToPiSameSession": "Ο συγγραφέας του σχολίου είναι η ίδια συνεδρία",
-      "sendToPiReloadRequired": "Επαναφόρτωση αυτής της συνεδρίας Pi για λήψη σχολίων agent"
+      "sendToPiReloadRequired": "Επαναφόρτωση αυτής της συνεδρίας Pi για λήψη σχολίων agent",
+      "agentSessionFallback": "Συνεδρία Pi {{id}}",
+      "executionRunLabel": "Εκτέλεση {{id}}"
     }
   },
   "tasks": {

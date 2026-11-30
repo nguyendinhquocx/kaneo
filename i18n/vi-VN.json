@@ -1585,7 +1585,9 @@
       "copySessionIdFailed": "Không thể sao chép. Thử lại.",
       "atCommentTime": "Lúc gửi: #{{number}} — {{title}}",
       "sendToPiSameSession": "Tác giả comment chính là session này",
-      "sendToPiReloadRequired": "Reload session Pi này để nhận được comment từ agent"
+      "sendToPiReloadRequired": "Reload session Pi này để nhận được comment từ agent",
+      "agentSessionFallback": "Pi session {{id}}",
+      "executionRunLabel": "Execution run {{id}}"
     }
   },
   "tasks": {

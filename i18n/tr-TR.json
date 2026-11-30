@@ -1585,7 +1585,9 @@
       "copySessionIdFailed": "Kopyalanamadı. Tekrar deneyin.",
       "atCommentTime": "Yorum yapıldığı anda: #{{number}} — {{title}}",
       "sendToPiSameSession": "Yorumun yazarı bu oturumun kendisi",
-      "sendToPiReloadRequired": "Ajan yorumlarını alabilmesi için bu Pi oturumunu yeniden yükleyin"
+      "sendToPiReloadRequired": "Ajan yorumlarını alabilmesi için bu Pi oturumunu yeniden yükleyin",
+      "agentSessionFallback": "Pi oturumu {{id}}",
+      "executionRunLabel": "Yürütme {{id}}"
     }
   },
   "tasks": {

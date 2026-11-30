@@ -1585,7 +1585,9 @@
       "copySessionIdFailed": "Tidak dapat menyalin. Coba lagi.",
       "atCommentTime": "Saat berkomentar: #{{number}} — {{title}}",
       "sendToPiSameSession": "Penulis komentar adalah sesi yang sama",
-      "sendToPiReloadRequired": "Muat ulang sesi Pi ini agar bisa menerima komentar agen"
+      "sendToPiReloadRequired": "Muat ulang sesi Pi ini agar bisa menerima komentar agen",
+      "agentSessionFallback": "Sesi Pi {{id}}",
+      "executionRunLabel": "Eksekusi {{id}}"
     }
   },
   "tasks": {

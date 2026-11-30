@@ -1585,7 +1585,9 @@
       "copySessionIdFailed": "Could not copy. Try again.",
       "atCommentTime": "At comment time: #{{number}} — {{title}}",
       "sendToPiSameSession": "The comment author is this same session",
-      "sendToPiReloadRequired": "Reload this Pi session so it can receive agent comments"
+      "sendToPiReloadRequired": "Reload this Pi session so it can receive agent comments",
+      "agentSessionFallback": "Pi session {{id}}",
+      "executionRunLabel": "Execution run {{id}}"
     }
   },
   "tasks": {

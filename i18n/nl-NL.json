@@ -1585,7 +1585,9 @@
       "copySessionIdFailed": "Kopiëren mislukt. Probeer het opnieuw.",
       "atCommentTime": "Bij het reageren: #{{number}} — {{title}}",
       "sendToPiSameSession": "De auteur van de reactie is dezelfde sessie",
-      "sendToPiReloadRequired": "Herlaad deze Pi-sessie zodat deze agentreacties kan ontvangen"
+      "sendToPiReloadRequired": "Herlaad deze Pi-sessie zodat deze agentreacties kan ontvangen",
+      "agentSessionFallback": "Pi-sessie {{id}}",
+      "executionRunLabel": "Uitvoering {{id}}"
     }
   },
   "tasks": {

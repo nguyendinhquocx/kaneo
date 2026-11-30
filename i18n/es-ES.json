@@ -1585,7 +1585,9 @@
       "copySessionIdFailed": "No se pudo copiar. Inténtalo de nuevo.",
       "atCommentTime": "Al comentar: #{{number}} — {{title}}",
       "sendToPiSameSession": "El autor del comentario es esta misma sesión",
-      "sendToPiReloadRequired": "Recarga esta sesión Pi para que pueda recibir comentarios de agentes"
+      "sendToPiReloadRequired": "Recarga esta sesión Pi para que pueda recibir comentarios de agentes",
+      "agentSessionFallback": "Sesión Pi {{id}}",
+      "executionRunLabel": "Ejecución {{id}}"
     }
   },
   "tasks": {

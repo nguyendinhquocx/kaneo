@@ -1593,7 +1593,9 @@
       "copySessionIdFailed": "Не удалось скопировать. Попробуйте снова.",
       "atCommentTime": "На момент комментария: #{{number}} — {{title}}",
       "sendToPiSameSession": "Автор комментария — эта же сессия",
-      "sendToPiReloadRequired": "Перезагрузите эту сессию Pi, чтобы она могла получать комментарии агентов"
+      "sendToPiReloadRequired": "Перезагрузите эту сессию Pi, чтобы она могла получать комментарии агентов",
+      "agentSessionFallback": "Сессия Pi {{id}}",
+      "executionRunLabel": "Запуск {{id}}"
     },
     "created": "created this task",
     "moved": "moved task from \"{{from}}\" to \"{{to}}\""

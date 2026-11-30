@@ -61,12 +61,20 @@ export default function CommentCard({
   const { canManageShareLinks, canManageTasks } = useWorkspacePermission();
   const shareCapability = getShareCapability();
   const [isEditing, setIsEditing] = useState(false);
+  // SPEC-2026-11-30: sendability is actor-type aware. execution_run markers
+  // are never sendable; an agent_session comment without a trusted session
+  // id is hidden too. Human/GitHub/legacy keep the old rule.
+  const agentSessionId = agentActor?.actorType === "agent_session"
+    ? (agentActor.sessionId ?? null)
+    : null;
   const canSendToPi = Boolean(
     currentUser?.id &&
       !shareCapability &&
       canManageTasks() &&
       !isEditing &&
-      externalSource !== "agent-binding",
+      externalSource !== "agent-binding" &&
+      agentActor?.actorType !== "execution_run" &&
+      (agentActor == null || agentSessionId != null),
   );
   const [editedContent, setEditedContent] = useState(content);
   const { mutateAsync: updateComment, isPending } = useUpdateComment();
@@ -86,10 +94,7 @@ export default function CommentCard({
   const isAgentRendered =
     agentActor?.actorType === "agent_session" ||
     agentActor?.actorType === "execution_run";
-  const authorSessionId =
-    agentActor?.actorType === "agent_session" && agentActor.sessionId
-      ? agentActor.sessionId
-      : null;
+  const authorSessionId = agentSessionId;
 
   const handleEdit = useCallback(() => {
     setEditedContent(content);
@@ -138,7 +143,10 @@ export default function CommentCard({
   return (
     <TooltipProvider>
       <div className="group relative w-full rounded-xl border border-border/80 bg-card/60">
-        <div className="flex items-center gap-2 px-3 pt-2.5">
+        {/* Reserve inline-end space so the absolute share/edit/delete
+        cluster can never overlap the identity/chip/timestamp row on narrow
+        viewports (320/375px reflow). */}
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pr-16 pl-3 pt-2.5">
           {isAgentRendered && agentActor ? (
             <>
               <Avatar className="h-6 w-6 shrink-0">

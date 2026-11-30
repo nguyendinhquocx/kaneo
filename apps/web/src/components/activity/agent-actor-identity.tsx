@@ -36,10 +36,9 @@ export type AgentActorView = {
   };
 };
 
-function sessionDisplayName(actor: AgentActorView) {
+function sessionDisplayName(actor: AgentActorView, fallbackName: string) {
   const title = (actor.sessionTitle ?? "").trim();
-  const name = title || `Pi session ${(actor.sessionId ?? "").slice(0, 8)}`;
-  return { name, host: actor.hostId ?? "" };
+  return { name: title || fallbackName, host: actor.hostId ?? "" };
 }
 
 function AgentSessionPopover({
@@ -80,7 +79,7 @@ function AgentSessionPopover({
         </span>
       </PopoverTrigger>
       <PopoverContent align="start" className="w-72 p-3">
-        <p className="truncate text-sm font-medium text-foreground leading-none">
+        <p className="text-sm font-medium text-foreground leading-snug break-words whitespace-normal">
           {displayName.name}
         </p>
         {displayName.host ? (
@@ -108,7 +107,11 @@ function AgentSessionPopover({
           ) : (
             <Copy className="size-3.5" aria-hidden />
           )}
-          {t("activity:comment.copySessionId")}
+          {/* Owner UI contract: the button label itself flips to the
+          translated success state after the clipboard promise resolves. */}
+          {copied
+            ? t("activity:comment.sessionIdCopied")
+            : t("activity:comment.copySessionId")}
         </Button>
         <p aria-live="polite" className="sr-only">
           {copied ? t("activity:comment.sessionIdCopied") : ""}
@@ -173,6 +176,7 @@ export default function AgentActorIdentity({
   actor: AgentActorView;
   className?: string;
 }) {
+  const { t } = useTranslation();
   if (actor.actorType === "execution_run") {
     // Execution markers are account-scoped run labels, not interactive
     // identities: run id + host, session title appended when verified.
@@ -182,7 +186,7 @@ export default function AgentActorIdentity({
         <span className="inline-flex min-w-0 items-center gap-1 text-sm font-medium text-foreground/92">
           <GitBranch className="size-3.5 shrink-0 text-muted-foreground/70" aria-hidden />
           <span className="truncate">
-            Execution run {shortRunId}
+            {t("activity:comment.executionRunLabel", { id: shortRunId })}
             {actor.hostId ? (
               <span className="text-muted-foreground/62"> · {actor.hostId}</span>
             ) : null}
@@ -192,7 +196,12 @@ export default function AgentActorIdentity({
     );
   }
 
-  const displayName = sessionDisplayName(actor);
+  const displayName = sessionDisplayName(
+    actor,
+    t("activity:comment.agentSessionFallback", {
+      id: (actor.sessionId ?? "").slice(0, 8),
+    }),
+  );
   return (
     <span
       className={cn(
