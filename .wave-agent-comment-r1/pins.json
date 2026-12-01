@@ -1,5 +1,5 @@
 {
-  "CUR_IMAGE": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-6eaafb24-subtask-toast-r2@sha256:97eae1c70e0adb98505dc5155a55a98d8bd62741c3dbaba52359b744a9256a6d9",
+  "CUR_IMAGE": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-6eaafb24-subtask-toast-r2@sha256:97eae1c70e0adb98505dc515a55a98d8bd62741c3dbaba52359b744a9256a6d9",
   "CUR_COMPOSE": "fba5f544860a321245866e3a62234ec74d9efe5605868c3ba259e924511362ce",
   "CUR_SRC": "6eaafb24ee4ec8ee83d2a8ef40b1fae25cbd2257",
   "CUR_WRAPPER": "f6b5df77ed00748b5ecd826a15d55f8c85ad8703e11b9a65d8516345d25f030c",

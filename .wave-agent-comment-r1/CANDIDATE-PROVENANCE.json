@@ -39,7 +39,7 @@
   },
   "deployment_lane": "Fresh R10 guarded no-R2 wave. Plan must verify current image/Compose/wrapper/source metadata, strict encrypted local-outbox snapshot identity/freshness, candidate image label, and schema. Apply order: metadata/backup wrapper pin, digest-pinned Compose flip, local encrypted pre-snapshot, pull/up (API starts and becomes healthy before nginx starts), read-only migration/schema 0059 verification, local encrypted post-snapshot, HTTPS health. R2 mirror is explicitly excluded.",
   "rollback": {
-    "image": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-6eaafb24-subtask-toast-r2@sha256:97eae1c70e0adb98505dc5155a55a98d8bd62741c3dbaba52359b744a9256a6d9",
+    "image": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-6eaafb24-subtask-toast-r2@sha256:97eae1c70e0adb98505dc515a55a98d8bd62741c3dbaba52359b744a9256a6d9",
     "compose_sha256": "fba5f544860a321245866e3a62234ec74d9efe5605868c3ba259e924511362ce",
     "note": "Migration 0059 is additive. Roll back image only after candidate health/compatibility review; if data compatibility is uncertain, use the approved encrypted fresh-target recovery path, never overwrite production data."
   },
