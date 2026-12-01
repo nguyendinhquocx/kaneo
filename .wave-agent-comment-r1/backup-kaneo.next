@@ -15,7 +15,7 @@ LOCK_FILE=/var/lock/home-server-recovery-kaneo.lock
 # Accepted release pairs: the wrapper must stay valid across a deploy wave
 # (pre-flip sees the previous compose, post-flip sees the candidate).
 PREVIOUS_COMPOSE_SHA256=fba5f544860a321245866e3a62234ec74d9efe5605868c3ba259e924511362ce
-PREVIOUS_IMAGE_REF='ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-6eaafb24-subtask-toast-r2@sha256:97eae1c70e0adb98505dc5155a55a98d8bd62741c3dbaba52359b744a9256a6d9'
+PREVIOUS_IMAGE_REF='ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-6eaafb24-subtask-toast-r2@sha256:97eae1c70e0adb98505dc515a55a98d8bd62741c3dbaba52359b744a9256a6d9'
 CANDIDATE_COMPOSE_SHA256=3894fe5bc8c2fed114a17f39dd772b074f4acef7fef056434dca2ce38707d84f
 CANDIDATE_IMAGE_REF='ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-8b5d099f-agent-comment-r1@sha256:9b401796e08ceaac494d916bee740e5e0d991d544ac19412b88407213e336cbd'
 RECIPIENT_FINGERPRINT='age1vy947l9h8w8t8rykv67a8d030cm0m9h05j8d6pgvj3n67j03q4nqu8t8js'

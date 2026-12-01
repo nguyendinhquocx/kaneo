@@ -11,7 +11,7 @@ METADATA=$RECOVERY_ROOT/kaneo-install-metadata
 EXPECTED_SOURCE_REVISION='8b5d099fb361c5fe968767519be319e7ed8be053'
 EXPECTED_COMPOSE_SHA256=3894fe5bc8c2fed114a17f39dd772b074f4acef7fef056434dca2ce38707d84f
 EXPECTED_IMAGE='ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-8b5d099f-agent-comment-r1@sha256:9b401796e08ceaac494d916bee740e5e0d991d544ac19412b88407213e336cbd'
-EXPECTED_PREVIOUS_IMAGE='ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-6eaafb24-subtask-toast-r2@sha256:97eae1c70e0adb98505dc5155a55a98d8bd62741c3dbaba52359b744a9256a6d9'
+EXPECTED_PREVIOUS_IMAGE='ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-6eaafb24-subtask-toast-r2@sha256:97eae1c70e0adb98505dc515a55a98d8bd62741c3dbaba52359b744a9256a6d9'
 EXPECTED_BACKUP_WRAPPER_SHA256=014afca1a0efc5f8cebcb4817aa39083503bbd6e1f8715dcbf494176bb24d2d2
 
 fail() { printf '%s\n' "Kaneo recovery metadata BLOCKED: $*" >&2; exit 2; }
