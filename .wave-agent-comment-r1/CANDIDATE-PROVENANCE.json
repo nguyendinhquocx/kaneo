@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "spec": "SPEC-2026-11-30-kaneo-agent-comment-collaboration",
+  "wave": "agent-comment-r1",
+  "source_sha": "8b5d099fb361c5fe968767519be319e7ed8be053",
+  "base_source_sha": "6eaafb24ee4ec8ee83d2a8ef40b1fae25cbd2257",
+  "candidate_image": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-8b5d099f-agent-comment-r1@sha256:9b401796e08ceaac494d916bee740e5e0d991d544ac19412b88407213e336cbd",
+  "candidate_manifest_digest": "sha256:9b401796e08ceaac494d916bee740e5e0d991d544ac19412b88407213e336cbd",
+  "candidate_compose_sha256": "3894fe5bc8c2fed114a17f39dd772b074f4acef7fef056434dca2ce38707d84f",
+  "source_archive_sha256": "cedd10885c3f88950c5d5f006851d52e760ac2b0e56e9f66f794e873b1f21008",
+  "platform": "linux/amd64",
+  "dockerfile": "Dockerfile.kaneo",
+  "dirty_state": "Built from git archive of committed source 8b5d099f only; untracked worktree state is excluded. Dockerfile uses explicit COPY rules for runtime build inputs.",
+  "build": {
+    "builder": "ProDesk native Docker Buildx",
+    "command": "docker buildx build --platform linux/amd64 --no-cache --push --label org.opencontainers.image.revision=8b5d099fb361c5fe968767519be319e7ed8be053 --label org.opencontainers.image.source=https://github.com/nguyendinhquocx/kaneo -f Dockerfile.kaneo -t ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-8b5d099f-agent-comment-r1 .",
+    "result": "PASS; candidate pushed to GHCR, index digest verified as 9b401796…; pulled on ProDesk and full org.opencontainers.image.revision label matches source SHA 8b5d099fb361c5fe968767519be319e7ed8be053.",
+    "github_actions": "Not used; candidate built with the reviewed ProDesk native Buildx lane.",
+    "docker_scout": "not run"
+  },
+  "verify": [
+    "Kaneo API integration 393/393; API unit 264/264; API TypeScript check PASS.",
+    "Kaneo web 224/224; focused identity/share-reader 6/6; web typecheck/build, i18n check, and git diff --check PASS.",
+    "Kaneo MCP extension 136/136 via scoped node:test files.",
+    "Independent residual API reviewer APPROVED; final web continuation reviewer PASS.",
+    "Local browser UAT report/screens at D:/pcloud/workspace/code/kaneo/.agent-workbench/ui-matrix-r2/REPORT.md; desktop/320/375, snapshot permission/rebind, keyboard/clipboard, long host, and send gating PASS. Real touch hardware remains unverified; no live browser fixture with >20 hidden windows was staged."
+  ],
+  "migration_head_before": {
+    "id": 61,
+    "count": 61,
+    "tag": "0058_share_upload_cleanup_fence",
+    "hash": "99e75cd5d606dbd18b8755f767be2bedce80dcb5fcdd606fb34ed4b8fa25e2a7"
+  },
+  "migration_head_after_expected": {
+    "id": 62,
+    "count": 62,
+    "tag": "0059_agent_session_presence_delivery_version",
+    "hash": "1e855187a0a401d2b508edbc84c5ea0ddf0d417611f7e797e900838f3f2f4544"
+  },
+  "deployment_lane": "Fresh R10 guarded no-R2 wave. Plan must verify current image/Compose/wrapper/source metadata, strict encrypted local-outbox snapshot identity/freshness, candidate image label, and schema. Apply order: metadata/backup wrapper pin, digest-pinned Compose flip, local encrypted pre-snapshot, pull/up (API starts and becomes healthy before nginx starts), read-only migration/schema 0059 verification, local encrypted post-snapshot, HTTPS health. R2 mirror is explicitly excluded.",
+  "rollback": {
+    "image": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-6eaafb24-subtask-toast-r2@sha256:97eae1c70e0adb98505dc5155a55a98d8bd62741c3dbaba52359b744a9256a6d9",
+    "compose_sha256": "fba5f544860a321245866e3a62234ec74d9efe5605868c3ba259e924511362ce",
+    "note": "Migration 0059 is additive. Roll back image only after candidate health/compatibility review; if data compatibility is uncertain, use the approved encrypted fresh-target recovery path, never overwrite production data."
+  },
+  "deployment_status": "PENDING_GUARDED_PLAN"
+}

@@ -1,0 +1,13 @@
+{
+  "CUR_IMAGE": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-6eaafb24-subtask-toast-r2@sha256:97eae1c70e0adb98505dc5155a55a98d8bd62741c3dbaba52359b744a9256a6d9",
+  "CUR_COMPOSE": "fba5f544860a321245866e3a62234ec74d9efe5605868c3ba259e924511362ce",
+  "CUR_SRC": "6eaafb24ee4ec8ee83d2a8ef40b1fae25cbd2257",
+  "CUR_WRAPPER": "f6b5df77ed00748b5ecd826a15d55f8c85ad8703e11b9a65d8516345d25f030c",
+  "NEW_IMAGE": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-8b5d099f-agent-comment-r1@sha256:9b401796e08ceaac494d916bee740e5e0d991d544ac19412b88407213e336cbd",
+  "NEW_COMPOSE": "3894fe5bc8c2fed114a17f39dd772b074f4acef7fef056434dca2ce38707d84f",
+  "NEW_WRAPPER": "014afca1a0efc5f8cebcb4817aa39083503bbd6e1f8715dcbf494176bb24d2d2",
+  "NEW_SYNC": "977ac4d201193d78c8e9ff856bdae755f12276c35e3234b13710ca991f23125f",
+  "NEW_MIG": "fb296744c4da93333323e3e162b972e79f74ed23e94297818446f80fe2224ddf",
+  "SRC_ARCHIVE": "cedd10885c3f88950c5d5f006851d52e760ac2b0e56e9f66f794e873b1f21008",
+  "SRC_REV": "8b5d099fb361c5fe968767519be319e7ed8be053"
+}
