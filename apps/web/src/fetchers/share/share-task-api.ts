@@ -57,6 +57,9 @@ export type ShareTaskComment = {
 export type ShareTaskCommentsPage = {
   items: ShareTaskComment[];
   nextCursor: string | null;
+  // True only when a bounded reduced-share filter scan stopped before the
+  // source feed was exhausted; callers can continue with nextCursor.
+  scanTruncated?: boolean;
 };
 
 export type TaskShareRootPayload = {
@@ -142,8 +145,14 @@ function deserializeCard(task: {
   } as ShareTaskCard;
 }
 
-export async function getTaskShareRoot(token: string) {
-  const payload = await request<TaskShareRootPayload>(token, "");
+export async function getTaskShareRoot(
+  token: string,
+  commentsCursor?: string,
+) {
+  const path = commentsCursor
+    ? `?commentsCursor=${encodeURIComponent(commentsCursor)}`
+    : "";
+  const payload = await request<TaskShareRootPayload>(token, path);
   return {
     ...payload,
     root: deserializeCard(payload.root),
@@ -151,11 +160,16 @@ export async function getTaskShareRoot(token: string) {
   };
 }
 
-export async function getTaskShareSubtree(token: string, taskId: string) {
-  const payload = await request<TaskShareSubtreePayload>(
-    token,
-    `/task/${encodeURIComponent(taskId)}`,
-  );
+export async function getTaskShareSubtree(
+  token: string,
+  taskId: string,
+  commentsCursor?: string,
+) {
+  const path = `/task/${encodeURIComponent(taskId)}`;
+  const query = commentsCursor
+    ? `?commentsCursor=${encodeURIComponent(commentsCursor)}`
+    : "";
+  const payload = await request<TaskShareSubtreePayload>(token, `${path}${query}`);
   return {
     ...payload,
     task: deserializeCard(payload.task),

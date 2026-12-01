@@ -44,6 +44,11 @@ type TaskShareReaderProps = {
   subtasks: ShareTaskCard[];
   subtaskRelations?: TaskShareRelation[];
   comments: TaskShareRootPayload["commentsPage"]["items"];
+  commentsScanTruncated?: boolean;
+  commentsHasMore?: boolean;
+  loadingOlderComments?: boolean;
+  olderCommentsFailed?: boolean;
+  onLoadOlderComments?: () => void;
   parent: TaskShareSubtreePayload["parent"];
   statusOptions: Array<{ slug: string; name: string; isFinal: boolean }>;
   childRouteEnabled?: boolean;
@@ -66,6 +71,11 @@ export default function TaskShareReader({
   subtasks,
   subtaskRelations = [],
   comments,
+  commentsScanTruncated = false,
+  commentsHasMore = false,
+  loadingOlderComments = false,
+  olderCommentsFailed = false,
+  onLoadOlderComments,
   parent,
   statusOptions,
   childRouteEnabled = true,
@@ -544,12 +554,36 @@ export default function TaskShareReader({
                 </div>
               </li>
             ))}
-            {comments.length === 0 ? (
+            {comments.length === 0 && !commentsScanTruncated ? (
               <li className="text-xs text-muted-foreground">
                 {t("taskNoComments")}
               </li>
             ) : null}
           </ul>
+          {commentsScanTruncated ? (
+            <p role="status" className="text-xs text-muted-foreground">
+              {t("taskCommentsTruncated")}
+            </p>
+          ) : null}
+          {olderCommentsFailed ? (
+            <p role="alert" className="text-xs text-destructive">
+              {t("taskCommentsLoadFailed")}
+            </p>
+          ) : null}
+          {commentsHasMore && onLoadOlderComments ? (
+            <Button
+              variant="secondary"
+              size="xs"
+              className="min-h-11 sm:min-h-8"
+              disabled={loadingOlderComments}
+              aria-busy={loadingOlderComments}
+              onClick={onLoadOlderComments}
+            >
+              {loadingOlderComments
+                ? t("taskCommentsLoadingOlder")
+                : t("taskCommentsLoadOlder")}
+            </Button>
+          ) : null}
           {canEdit ? (
             <div className="space-y-1.5">
               <Textarea

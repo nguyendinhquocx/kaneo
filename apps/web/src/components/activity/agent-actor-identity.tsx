@@ -73,14 +73,14 @@ function AgentSessionPopover({
     <Popover>
       <PopoverTrigger
         aria-label={`${displayName.name}${displayName.host ? ` · ${displayName.host}` : ""} — ${t("activity:comment.agentSessionDetails")}`}
-        className="flex min-h-[44px] max-w-full min-w-0 cursor-pointer items-center rounded-sm text-left text-sm font-medium text-foreground/92 outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+        className="flex min-h-[44px] w-full max-w-full min-w-0 cursor-pointer flex-wrap items-center gap-x-1 rounded-sm text-left text-sm font-medium text-foreground/92 outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background sm:w-auto"
       >
         {/* Title truncates first; the host keeps its own visible spot so a
         long session title can never push the host out of the identity row.
         The full host also lives in the popover and the accessible name. */}
-        <span className="min-w-0 truncate">{displayName.name}</span>
+        <span className="min-w-0 max-w-full truncate">{displayName.name}</span>
         {displayName.host ? (
-          <span className="max-w-[14rem] shrink-0 truncate whitespace-nowrap text-muted-foreground/62">
+          <span className="min-w-0 max-w-full shrink-0 basis-full break-all whitespace-normal text-muted-foreground/62 sm:max-w-[14rem] sm:basis-auto sm:truncate sm:whitespace-nowrap">
             · {displayName.host}
           </span>
         ) : null}
@@ -90,7 +90,7 @@ function AgentSessionPopover({
           {displayName.name}
         </p>
         {displayName.host ? (
-          <p className="mt-1.5 truncate text-xs text-muted-foreground">
+          <p className="mt-1.5 break-all whitespace-normal text-xs text-muted-foreground">
             {displayName.host}
           </p>
         ) : null}

@@ -106,6 +106,15 @@ describe("AgentActorIdentity review hardening (R1/F5)", () => {
     ).toBe(true);
   });
 
+  it("keeps a pathological host fully readable inside the open popover", () => {
+    const longHost = `host-${"x".repeat(320)}`;
+    renderIdentity({ hostId: longHost });
+    const popoverHost = screen.getByText(longHost);
+    expect(popoverHost).toBeVisible();
+    expect(popoverHost.className).toContain("break-all");
+    expect(popoverHost.className).not.toContain("truncate");
+  });
+
   it("shows the host after the title and truncates the title, not the host", () => {
     const { container } = renderIdentity();
     const trigger = container.querySelector("button");
@@ -118,5 +127,8 @@ describe("AgentActorIdentity review hardening (R1/F5)", () => {
       span.textContent?.includes(HOST),
     );
     expect(hostSpan?.className).toContain("shrink-0");
+    expect(hostSpan?.className).toContain("basis-full");
+    expect(trigger?.className).toContain("w-full");
+    expect(trigger?.className).toContain("sm:w-auto");
   });
 });

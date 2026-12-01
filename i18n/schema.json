@@ -6428,6 +6428,36 @@
 						},
 						"sendToPiOffline": {
 							"type": "string"
+						},
+						"agentSessionDetails": {
+							"type": "string"
+						},
+						"fullSessionId": {
+							"type": "string"
+						},
+						"copySessionId": {
+							"type": "string"
+						},
+						"sessionIdCopied": {
+							"type": "string"
+						},
+						"copySessionIdFailed": {
+							"type": "string"
+						},
+						"atCommentTime": {
+							"type": "string"
+						},
+						"sendToPiSameSession": {
+							"type": "string"
+						},
+						"sendToPiReloadRequired": {
+							"type": "string"
+						},
+						"agentSessionFallback": {
+							"type": "string"
+						},
+						"executionRunLabel": {
+							"type": "string"
 						}
 					},
 					"required": [
@@ -6457,7 +6487,17 @@
 						"unknownResendWarning",
 						"delivery",
 						"sendToPiUnbound",
-						"sendToPiOffline"
+						"sendToPiOffline",
+						"agentSessionDetails",
+						"fullSessionId",
+						"copySessionId",
+						"sessionIdCopied",
+						"copySessionIdFailed",
+						"atCommentTime",
+						"sendToPiSameSession",
+						"sendToPiReloadRequired",
+						"agentSessionFallback",
+						"executionRunLabel"
 					]
 				}
 			},
@@ -7548,6 +7588,78 @@
 						},
 						"noDate": {
 							"type": "string"
+						},
+						"agents": {
+							"type": "object",
+							"additionalProperties": false,
+							"properties": {
+								"heading": {
+									"type": "string"
+								},
+								"assign": {
+									"type": "string"
+								},
+								"runningCount": {
+									"type": "string"
+								},
+								"empty": {
+									"type": "string"
+								},
+								"searchPlaceholder": {
+									"type": "string"
+								},
+								"loading": {
+									"type": "string"
+								},
+								"loadError": {
+									"type": "string"
+								},
+								"retry": {
+									"type": "string"
+								},
+								"connected": {
+									"type": "string"
+								},
+								"change": {
+									"type": "string"
+								},
+								"unbind": {
+									"type": "string"
+								},
+								"rebindTitle": {
+									"type": "string"
+								},
+								"unbindTitle": {
+									"type": "string"
+								},
+								"bindFailed": {
+									"type": "string"
+								},
+								"unbindFailed": {
+									"type": "string"
+								},
+								"pickerLabel": {
+									"type": "string"
+								}
+							},
+							"required": [
+								"heading",
+								"assign",
+								"runningCount",
+								"empty",
+								"searchPlaceholder",
+								"loading",
+								"loadError",
+								"retry",
+								"connected",
+								"change",
+								"unbind",
+								"rebindTitle",
+								"unbindTitle",
+								"bindFailed",
+								"unbindFailed",
+								"pickerLabel"
+							]
 						}
 					},
 					"required": [
@@ -7557,7 +7669,8 @@
 						"copyTaskBranch",
 						"start",
 						"startDate",
-						"noDate"
+						"noDate",
+						"agents"
 					]
 				},
 				"move": {
@@ -9559,6 +9672,18 @@
 				"taskComments": {
 					"type": "string"
 				},
+				"taskCommentsTruncated": {
+					"type": "string"
+				},
+				"taskCommentsLoadOlder": {
+					"type": "string"
+				},
+				"taskCommentsLoadingOlder": {
+					"type": "string"
+				},
+				"taskCommentsLoadFailed": {
+					"type": "string"
+				},
 				"taskAddSubtask": {
 					"type": "string"
 				},
@@ -10022,6 +10147,10 @@
 				"taskPostComment",
 				"taskCommentPlaceholder",
 				"taskComments",
+				"taskCommentsTruncated",
+				"taskCommentsLoadOlder",
+				"taskCommentsLoadingOlder",
+				"taskCommentsLoadFailed",
 				"taskAddSubtask",
 				"taskNewSubtask",
 				"taskSubtasks",

@@ -3699,82 +3699,82 @@ export async function insertExecutionRunMarkerBestEffort(input: {
     const phaseContext = await getPhaseCardContext(db, input.taskId);
     if (phaseContext.isPhaseChild) return;
 
-    const [run] = await db
-      .select({
-        id: taskRunTable.id,
-        leaseEpoch: taskRunTable.leaseEpoch,
-        leaseActive: taskRunTable.leaseActive,
-        leaseExpiresAt: taskRunTable.leaseExpiresAt,
-        leaseTokenHash: taskRunTable.leaseTokenHash,
-        agentPrincipalId: taskRunTable.agentPrincipalId,
-        hostId: taskRunTable.hostId,
-        branchName: taskRunTable.branchName,
-      })
-      .from(taskRunTable)
-      .where(
-        and(
-          eq(taskRunTable.id, input.runId),
-          eq(taskRunTable.taskId, input.taskId),
-        ),
-      )
-      .limit(1);
-    if (!run || run.leaseEpoch !== normalizedLeaseEpoch) return;
-    if (hashLeaseToken(input.leaseToken) !== run.leaseTokenHash) return;
-    if (isLeaseExpired(run.leaseExpiresAt)) return;
-    if (!run.agentPrincipalId) return;
-    const principalId = input.agentPrincipalId ?? run.agentPrincipalId;
-    if (run.agentPrincipalId !== principalId) return;
-    // Lifecycle posture: "held" requires the lease to still be active;
-    // "released" requires the report's own release to be the last word —
-    // a still-active lease here means the state change was reverted or a
-    // newer lease took over, so the marker must not be created.
-    if (input.leasePhase === "held" && !run.leaseActive) return;
-    if (input.leasePhase === "released" && run.leaseActive) return;
-    const [principal] = await db
-      .select({ hostId: agentPrincipalTable.hostId })
-      .from(agentPrincipalTable)
-      .where(eq(agentPrincipalTable.id, run.agentPrincipalId))
-      .limit(1);
-
-    // Session identity only when fresh presence matches this principal.
-    const freshCutoff = new Date(Date.now() - RUN_MARKER_TTL_MS);
-    const [presence] = await db
-      .select({
-        sessionId: agentSessionPresenceTable.sessionId,
-        title: agentSessionPresenceTable.title,
-      })
-      .from(agentSessionPresenceTable)
-      .where(
-        and(
-          eq(agentSessionPresenceTable.agentPrincipalId, run.agentPrincipalId),
-          gte(agentSessionPresenceTable.lastSeenAt, freshCutoff),
-        ),
-      )
-      .orderBy(desc(agentSessionPresenceTable.lastSeenAt))
-      .limit(1);
-
-    const actor: AgentActor = {
-      version: AGENT_ACTOR_VERSION,
-      actorType: "execution_run",
-      agentPrincipalId: run.agentPrincipalId,
-      hostId: principal?.hostId ?? run.hostId ?? "unknown-host",
-      sessionId: presence?.sessionId,
-      sessionTitle: presence ? clampSessionTitle(presence.title) : undefined,
-      executionContext: {
-        runId: input.runId,
-        taskRunId: input.runId,
-        leaseEpoch: input.leaseEpoch,
-      },
-      bindingAtCreation: null,
-      shareVisibilityAtCreation: "member",
-    };
-    // Serialize concurrent retries on this exact marker key inside ONE
-    // transaction: the lookup-then-insert pair must not race into a
-    // duplicate marker.
+    // Serialize this marker key first, then lock and validate the current run
+    // row in the SAME transaction as the insert. Without the row lock, a
+    // lease takeover could commit between a valid SELECT and the marker write.
     await db.transaction(async (tx) => {
       await tx.execute(
         sql`select pg_advisory_xact_lock(hashtext(${`agent-marker:${input.idempotencyKey}`}))`,
       );
+      const [run] = await tx
+        .select({
+          id: taskRunTable.id,
+          leaseEpoch: taskRunTable.leaseEpoch,
+          leaseActive: taskRunTable.leaseActive,
+          leaseExpiresAt: taskRunTable.leaseExpiresAt,
+          leaseTokenHash: taskRunTable.leaseTokenHash,
+          agentPrincipalId: taskRunTable.agentPrincipalId,
+          hostId: taskRunTable.hostId,
+        })
+        .from(taskRunTable)
+        .where(
+          and(
+            eq(taskRunTable.id, input.runId),
+            eq(taskRunTable.taskId, input.taskId),
+          ),
+        )
+        .for("update")
+        .limit(1);
+      if (!run || run.leaseEpoch !== normalizedLeaseEpoch) return;
+      if (hashLeaseToken(input.leaseToken) !== run.leaseTokenHash) return;
+      if (isLeaseExpired(run.leaseExpiresAt)) return;
+      if (!run.agentPrincipalId) return;
+      const principalId = input.agentPrincipalId ?? run.agentPrincipalId;
+      if (run.agentPrincipalId !== principalId) return;
+      // Lifecycle posture: "held" requires the lease to still be active;
+      // "released" requires the report's own release to be the last word —
+      // a still-active lease here means the state change was reverted or a
+      // newer lease took over, so the marker must not be created.
+      if (input.leasePhase === "held" && !run.leaseActive) return;
+      if (input.leasePhase === "released" && run.leaseActive) return;
+      const [principal] = await tx
+        .select({ hostId: agentPrincipalTable.hostId })
+        .from(agentPrincipalTable)
+        .where(eq(agentPrincipalTable.id, run.agentPrincipalId))
+        .limit(1);
+
+      // Session identity only when fresh presence matches this principal.
+      const freshCutoff = new Date(Date.now() - RUN_MARKER_TTL_MS);
+      const [presence] = await tx
+        .select({
+          sessionId: agentSessionPresenceTable.sessionId,
+          title: agentSessionPresenceTable.title,
+        })
+        .from(agentSessionPresenceTable)
+        .where(
+          and(
+            eq(agentSessionPresenceTable.agentPrincipalId, run.agentPrincipalId),
+            gte(agentSessionPresenceTable.lastSeenAt, freshCutoff),
+          ),
+        )
+        .orderBy(desc(agentSessionPresenceTable.lastSeenAt))
+        .limit(1);
+
+      const actor: AgentActor = {
+        version: AGENT_ACTOR_VERSION,
+        actorType: "execution_run",
+        agentPrincipalId: run.agentPrincipalId,
+        hostId: principal?.hostId ?? run.hostId ?? "unknown-host",
+        sessionId: presence?.sessionId,
+        sessionTitle: presence ? clampSessionTitle(presence.title) : undefined,
+        executionContext: {
+          runId: input.runId,
+          taskRunId: input.runId,
+          leaseEpoch: normalizedLeaseEpoch,
+        },
+        bindingAtCreation: null,
+        shareVisibilityAtCreation: "member",
+      };
       const existing = await tx
         .select({ id: activityTable.id })
         .from(activityTable)

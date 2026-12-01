@@ -8,7 +8,7 @@
 // This module owns the explicit allowlisted task DTO. It must never reuse
 // `fullGetTaskDetail` or any project share payload, and it never exposes
 // blocks/related edges, assignee identity, workspace ids, or execution state.
-import { and, asc, desc, eq, inArray, lt, max, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lt, max, or, sql, type SQL } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import { reducedShareExcludesAgentComment } from "../agent-session/agent-actor";
 import { assertNoActiveBindingTreeTouchesTasks } from "../agent-session/binding-scope-guard";
@@ -61,6 +61,68 @@ const FULL_LINK_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 const FULL_LINK_MAX_FILES_PER_RESOURCE = 20;
 const COMMENTS_DEFAULT_LIMIT = 10;
 const COMMENTS_MAX_LIMIT = 50;
+const SHARE_COMMENT_CURSOR_PREFIX = "share-comment-v1:";
+
+type ShareCommentCursor = {
+  createdAt: Date;
+  id?: string;
+  exactCreatedAt?: string;
+};
+type ShareCommentPosition = {
+  createdAt: Date;
+  exactCreatedAt: string;
+  id: string;
+};
+
+function parseShareCommentCursor(cursor?: string): ShareCommentCursor | null {
+  if (!cursor || cursor.length > 512) return null;
+  if (cursor.startsWith(SHARE_COMMENT_CURSOR_PREFIX)) {
+    const payload = cursor.slice(SHARE_COMMENT_CURSOR_PREFIX.length);
+    const separator = payload.indexOf("~");
+    if (separator <= 0) return null;
+    let exactCreatedAt: string;
+    let id: string;
+    try {
+      exactCreatedAt = decodeURIComponent(payload.slice(0, separator));
+      id = decodeURIComponent(payload.slice(separator + 1));
+    } catch {
+      return null;
+    }
+    const createdAt = new Date(`${exactCreatedAt.replace(" ", "T")}Z`);
+    if (
+      Number.isNaN(createdAt.getTime()) ||
+      !exactCreatedAt ||
+      !id ||
+      id.length > 256
+    ) {
+      return null;
+    }
+    return { createdAt, exactCreatedAt, id };
+  }
+
+  // Accept the old ISO timestamp cursor during rollout. It cannot disambiguate
+  // equal timestamps, but new responses use the stable composite format.
+  const createdAt = new Date(cursor);
+  return Number.isNaN(createdAt.getTime()) ? null : { createdAt };
+}
+
+function serializeShareCommentCursor(cursor: ShareCommentPosition) {
+  return `${SHARE_COMMENT_CURSOR_PREFIX}${encodeURIComponent(cursor.exactCreatedAt)}~${encodeURIComponent(cursor.id)}`;
+}
+
+function beforeShareCommentCursor(cursor: ShareCommentCursor): SQL {
+  const timestamp = cursor.exactCreatedAt
+    ? sql`${cursor.exactCreatedAt}::timestamp`
+    : cursor.createdAt;
+  if (!cursor.id) return lt(schema.activityTable.createdAt, timestamp);
+  return or(
+    lt(schema.activityTable.createdAt, timestamp),
+    and(
+      eq(schema.activityTable.createdAt, timestamp),
+      lt(schema.activityTable.id, cursor.id),
+    ),
+  )!;
+}
 
 type ShareTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type ShareQueryExecutor = typeof db | ShareTransaction;
@@ -307,35 +369,26 @@ async function loadCommentsPage(
   const limit = Number.isInteger(parsedLimit)
     ? Math.min(Math.max(parsedLimit, 1), COMMENTS_MAX_LIMIT)
     : COMMENTS_DEFAULT_LIMIT;
+  const initialCursor = parseShareCommentCursor(cursor);
 
-  const conditions: SQL[] = [
+  const baseConditions: SQL[] = [
     eq(schema.activityTable.taskId, taskId),
     eq(schema.activityTable.type, "comment"),
+    ...(initialCursor ? [beforeShareCommentCursor(initialCursor)] : []),
   ];
-  if (cursor) {
-    const cursorDate = new Date(cursor);
-    if (!Number.isNaN(cursorDate.getTime())) {
-      conditions.push(lt(schema.activityTable.createdAt, cursorDate));
-    }
-  }
 
   // SPEC-2026-11-30: reduced share filters on the server-derived share
-  // classification. bound_agent comments (bound root/subtask and cross-card
-  // comments by a bound session) are excluded; member-class rows keep the
-  // legacy account-authored visibility. A sentinel row with a missing or
-  // malformed actor payload is excluded fail-closed. This loader only serves
-  // the reduced capability views; full-share comment surfaces live in
-  // full-access.ts and keep their inclusion behavior unchanged. Filtering
-  // happens AFTER the fetch, so keep pulling windows until the visible page
-  // is filled or the source is exhausted — the cursor must advance past
-  // every consumed row (visible OR excluded), otherwise an excluded tail
-  // would strand the cursor and hide older visible comments.
-  const selectRows = (windowConditions: SQL[]) =>
+  // classification. Bound-origin and malformed sentinel rows are excluded;
+  // member-class rows keep legacy visibility. Full-share surfaces do not use
+  // this loader. The scan advances with a stable (createdAt,id) cursor so
+  // equal-timestamp rows cannot fall between windows or pages.
+  const selectRows = (windowConditions: SQL[], windowLimit = limit + 1) =>
     db
       .select({
         id: schema.activityTable.id,
         content: schema.activityTable.content,
         createdAt: schema.activityTable.createdAt,
+        createdAtCursor: sql<string>`${schema.activityTable.createdAt}::text`,
         updatedAt: schema.activityTable.updatedAt,
         userId: schema.activityTable.userId,
         externalUserName: schema.activityTable.externalUserName,
@@ -349,39 +402,70 @@ async function loadCommentsPage(
         eq(schema.activityTable.userId, schema.userTable.id),
       )
       .where(and(...windowConditions))
-      .orderBy(desc(schema.activityTable.createdAt))
-      .limit(limit + 1);
+      .orderBy(
+        desc(schema.activityTable.createdAt),
+        desc(schema.activityTable.id),
+      )
+      .limit(windowLimit);
 
-  // Bounded scan: an all-excluded tail must not read the table forever.
-  // 20 windows of (limit+1) covers any realistic page and keeps the walk
-  // proportional to the requested page size.
+  // Bound work for an all-excluded tail. If the cap is reached while the
+  // page is still underfilled, return both a continuation cursor and an
+  // explicit truncation flag; the caller must not mistake it for end-of-feed.
   const MAX_FILTER_SCAN_WINDOWS = 20;
-  const baseConditions = conditions.slice();
   const visibleRows: Array<Awaited<ReturnType<typeof selectRows>>[number]> = [];
-  let scanCursor: Date | null = null;
+  let scanCursor: ShareCommentPosition | null = null;
+  let sourceExhausted = false;
+  let windowsScanned = 0;
   for (
-    let windowIndex = 0;
-    visibleRows.length <= limit && windowIndex < MAX_FILTER_SCAN_WINDOWS;
-    windowIndex += 1
+    ; visibleRows.length <= limit && windowsScanned < MAX_FILTER_SCAN_WINDOWS;
+    windowsScanned += 1
   ) {
     const windowConditions = scanCursor
-      ? [...baseConditions, lt(schema.activityTable.createdAt, scanCursor)]
+      ? [...baseConditions, beforeShareCommentCursor(scanCursor)]
       : baseConditions;
     const windowRows = await selectRows(windowConditions);
-    if (windowRows.length === 0) break;
+    if (windowRows.length === 0) {
+      sourceExhausted = true;
+      break;
+    }
     for (const row of windowRows) {
       if (!reducedShareExcludesAgentComment(row)) {
         visibleRows.push(row);
       }
-      // Advance past EVERY consumed row — visible or excluded — so the
-      // next window never re-reads or skips anything older.
-      scanCursor = row.createdAt;
+      // Advance past every consumed row, visible or excluded.
+      scanCursor = {
+        createdAt: row.createdAt,
+        exactCreatedAt: row.createdAtCursor,
+        id: row.id,
+      };
     }
-    if (windowRows.length <= limit) break;
+    if (windowRows.length <= limit) {
+      sourceExhausted = true;
+      break;
+    }
   }
 
-  const hasMore = visibleRows.length > limit;
-  const page = hasMore ? visibleRows.slice(0, limit) : visibleRows;
+  const pageHasMore = visibleRows.length > limit;
+  const page = pageHasMore ? visibleRows.slice(0, limit) : visibleRows;
+  let scanTruncated = false;
+  if (
+    !pageHasMore &&
+    !sourceExhausted &&
+    windowsScanned >= MAX_FILTER_SCAN_WINDOWS &&
+    scanCursor
+  ) {
+    // One-row lookahead distinguishes a true cap from an exactly exhausted
+    // final window, without allowing an unbounded filtered scan.
+    const [remaining] = await db
+      .select({ id: schema.activityTable.id })
+      .from(schema.activityTable)
+      .where(
+        and(...baseConditions, beforeShareCommentCursor(scanCursor)),
+      )
+      .limit(1);
+    scanTruncated = Boolean(remaining);
+  }
+
   const items = page.map((row) => {
     const authorType = row.userId
       ? "member"
@@ -398,10 +482,16 @@ async function loadCommentsPage(
     };
   });
   const last = page[page.length - 1];
-  return {
-    items,
-    nextCursor: hasMore && last ? last.createdAt.toISOString() : null,
-  };
+  const nextCursor = pageHasMore && last
+    ? serializeShareCommentCursor({
+        createdAt: last.createdAt,
+        exactCreatedAt: last.createdAtCursor,
+        id: last.id,
+      })
+    : scanTruncated && scanCursor
+      ? serializeShareCommentCursor(scanCursor)
+      : null;
+  return { items, nextCursor, scanTruncated };
 }
 
 async function loadProjectColumns(projectId: string) {
@@ -419,7 +509,10 @@ async function loadProjectColumns(projectId: string) {
 // Parent breadcrumbs are computed inside `buildTaskShareSubtreePayload` with
 // a direct edge lookup; no separate helper is needed.
 
-export async function buildTaskShareRootPayload(link: ResolvedShareLink) {
+export async function buildTaskShareRootPayload(
+  link: ResolvedShareLink,
+  commentsCursor?: string,
+) {
   const scope = await resolveTaskShareScope(link);
   const columns = await loadProjectColumns(scope.projectId);
   const [dto] = await buildTaskShareDtos(scope, [scope.root]);
@@ -428,7 +521,7 @@ export async function buildTaskShareRootPayload(link: ResolvedShareLink) {
     scope,
     scope.tasks.filter((task) => task.id !== scope.rootTaskId),
   );
-  const commentsPage = await loadCommentsPage(scope.rootTaskId);
+  const commentsPage = await loadCommentsPage(scope.rootTaskId, commentsCursor);
 
   return {
     permission: link.permission,
@@ -451,6 +544,7 @@ export async function buildTaskShareRootPayload(link: ResolvedShareLink) {
 export async function buildTaskShareSubtreePayload(
   link: ResolvedShareLink,
   taskId: string,
+  commentsCursor?: string,
 ) {
   const scope = await resolveTaskShareScope(link);
   const task = await assertTaskInShareScope(scope, taskId);
@@ -478,7 +572,7 @@ export async function buildTaskShareSubtreePayload(
       Boolean(candidate),
     );
   const subtaskDtos = await buildTaskShareDtos(scope, childTasks);
-  const commentsPage = await loadCommentsPage(task.id);
+  const commentsPage = await loadCommentsPage(task.id, commentsCursor);
 
   // Parent breadcrumb only when the parent is inside this shared subtree.
   const [parentEdge] = await db

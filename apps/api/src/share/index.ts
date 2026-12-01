@@ -1284,7 +1284,10 @@ app.get("/task/:token", async (c) => {
   assertShareRateLimit(c, "read", hashShareToken(token));
   const link = await resolveShareLink(token, "task", "view");
   const origin = shareOrigin(new URL(c.req.url).origin);
-  const payload = await buildTaskShareRootPayload(link);
+  const payload = await buildTaskShareRootPayload(
+    link,
+    c.req.query("commentsCursor"),
+  );
   return c.json({
     ...payload,
     root: {
@@ -1311,7 +1314,11 @@ app.get("/task/:token/task/:taskId", async (c) => {
   assertShareRateLimit(c, "read", hashShareToken(token));
   const link = await resolveShareLink(token, "task", "view");
   const origin = shareOrigin(new URL(c.req.url).origin);
-  const payload = await buildTaskShareSubtreePayload(link, taskId);
+  const payload = await buildTaskShareSubtreePayload(
+    link,
+    taskId,
+    c.req.query("commentsCursor"),
+  );
   const rewriteTask = <T extends { description: string | null }>(task: T): T => ({
     ...task,
     description: rewriteTaskShareContent(task.description, origin, token),

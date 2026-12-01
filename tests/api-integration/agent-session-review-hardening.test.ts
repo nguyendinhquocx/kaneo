@@ -13,9 +13,9 @@
 //      carry the typed actor projection, never raw eventData.agentActor.
 
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
-import db, { schema } from "../../apps/api/src/database";
+import db, { getDatabasePool, schema } from "../../apps/api/src/database";
 import { insertExecutionRunMarkerBestEffort } from "../../apps/api/src/execution/service";
 import {
   createLeaseToken,
@@ -145,6 +145,7 @@ function agentActorFixture(input: {
 }
 
 async function seedComment(input: {
+  id?: string;
   taskId: string;
   content: string;
   createdAt: Date;
@@ -154,6 +155,7 @@ async function seedComment(input: {
   eventData?: Record<string, unknown> | null;
 }) {
   await db.insert(schema.activityTable).values({
+    ...(input.id ? { id: input.id } : {}),
     taskId: input.taskId,
     type: "comment",
     userId: input.userId ?? null,
@@ -164,6 +166,34 @@ async function seedComment(input: {
     externalUserName: input.externalUserName ?? null,
     eventData: input.eventData ?? null,
   });
+}
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function waitForSqlLockWaiter(queryFragment: string, blockerPid: number) {
+  const pool = getDatabasePool();
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    const result = await pool.query<{ count: string }>(
+      `SELECT count(*)::text AS count
+       FROM pg_stat_activity AS waiter
+       WHERE wait_event_type = 'Lock'
+         AND query ILIKE $1
+         AND $2::int = ANY(pg_blocking_pids(waiter.pid))`,
+      [`%${queryFragment}%`, blockerPid],
+    );
+    if (Number(result.rows[0]?.count ?? 0) > 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(
+    `Postgres did not report a waiting query blocked by PID ${blockerPid}`,
+  );
 }
 
 async function seedApiKey(
@@ -493,6 +523,232 @@ describe("SPEC-2026-11-30 review hardening (R1)", () => {
     expect(contents).toContain("full bound included");
   });
 
+  it("F1 residual: a composite timestamp/id cursor returns same-timestamp comments without skips or duplicates", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const root = await createTask(project.id, "Same timestamp cursor", 1);
+    const createdAt = new Date("2026-11-30T10:10:00.000Z");
+    const expectedIds = Array.from({ length: 11 }, (_, index) =>
+      `same-time-${index.toString().padStart(2, "0")}`,
+    );
+    await db.insert(schema.activityTable).values(
+      expectedIds.map((id) => ({
+        id,
+        taskId: root.id,
+        type: "comment" as const,
+        userId: admin.user.id,
+        content: id,
+        createdAt,
+        updatedAt: createdAt,
+      })),
+    );
+    // Postgres timestamps keep microseconds while Node Date keeps milliseconds.
+    // Force sub-millisecond precision so a cursor serialized from Date alone
+    // would skip the remaining rows on the next page.
+    for (const id of expectedIds) {
+      await db.execute(
+        sql`UPDATE activity SET created_at = '2026-11-30 10:10:00.123456'::timestamp WHERE id = ${id}`,
+      );
+    }
+
+    mockAuthenticatedSession(admin.user);
+    const { app } = createApp();
+    const link = await createLink(app, "task", root.id, "view");
+    mockAnonymousSession();
+    const { app: publicApp } = createApp();
+
+    const first = await publicApp.request(`/api/share/task/${link.token}`);
+    expect(first.status).toBe(200);
+    const firstPayload = (await first.json()) as {
+      commentsPage: {
+        items: Array<{ id: string; content: string }>;
+        nextCursor: string | null;
+      };
+    };
+    expect(firstPayload.commentsPage.items).toHaveLength(10);
+    expect(firstPayload.commentsPage.nextCursor).toContain("share-comment-v1:");
+
+    const second = await publicApp.request(
+      `/api/share/task/${link.token}?commentsCursor=${encodeURIComponent(firstPayload.commentsPage.nextCursor ?? "")}`,
+    );
+    expect(second.status).toBe(200);
+    const secondPayload = (await second.json()) as typeof firstPayload;
+    expect(secondPayload.commentsPage.items).toHaveLength(1);
+    const returnedIds = [
+      ...firstPayload.commentsPage.items,
+      ...secondPayload.commentsPage.items,
+    ].map((comment) => comment.id);
+    expect(new Set(returnedIds).size).toBe(11);
+    expect(new Set(returnedIds)).toEqual(new Set(expectedIds));
+  });
+
+  it("F1 residual: legacy ISO commentsCursor still starts after the timestamp boundary", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const root = await createTask(project.id, "Legacy cursor compatibility", 1);
+    await seedComment({
+      id: "legacy-cursor-old",
+      taskId: root.id,
+      content: "legacy cursor older comment",
+      createdAt: new Date("2026-11-30T10:01:00.000Z"),
+      userId: admin.user.id,
+    });
+    await seedComment({
+      id: "legacy-cursor-boundary",
+      taskId: root.id,
+      content: "legacy cursor boundary comment",
+      createdAt: new Date("2026-11-30T10:02:00.000Z"),
+      userId: admin.user.id,
+    });
+
+    mockAuthenticatedSession(admin.user);
+    const { app } = createApp();
+    const link = await createLink(app, "task", root.id, "view");
+    mockAnonymousSession();
+    const { app: publicApp } = createApp();
+    const legacyCursor = encodeURIComponent(
+      new Date("2026-11-30T10:02:00.000Z").toISOString(),
+    );
+    const response = await publicApp.request(
+      `/api/share/task/${link.token}?commentsCursor=${legacyCursor}`,
+    );
+    expect(response.status).toBe(200);
+    const payload = (await response.json()) as {
+      commentsPage: { items: Array<{ id: string; content: string }> };
+    };
+    expect(payload.commentsPage.items).toEqual([
+      expect.objectContaining({
+        id: "legacy-cursor-old",
+        content: "legacy cursor older comment",
+      }),
+    ]);
+  });
+
+  it("F1 residual: the filtered multi-window scan advances across same-timestamp excluded rows", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const root = await createTask(project.id, "Filtered tie cursor", 1);
+    const createdAt = new Date("2026-11-30T10:11:00.000Z");
+    await db.insert(schema.activityTable).values([
+      ...Array.from({ length: 11 }, (_, index) => ({
+        id: `z-bound-${index.toString().padStart(2, "0")}`,
+        taskId: root.id,
+        type: "comment" as const,
+        userId: admin.user.id,
+        content: `bound hidden ${index}`,
+        createdAt,
+        updatedAt: createdAt,
+        externalSource: "agent-session",
+        eventData: {
+          agentActor: agentActorFixture({
+            sessionId: `same-time-bound-${index}`,
+            shareVisibilityAtCreation: "bound_agent" as const,
+          }),
+        },
+      })),
+      {
+        id: "a-visible-member",
+        taskId: root.id,
+        type: "comment" as const,
+        userId: admin.user.id,
+        content: "same timestamp visible member",
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]);
+
+    mockAuthenticatedSession(admin.user);
+    const { app } = createApp();
+    const link = await createLink(app, "task", root.id, "view");
+    mockAnonymousSession();
+    const { app: publicApp } = createApp();
+
+    const response = await publicApp.request(`/api/share/task/${link.token}`);
+    expect(response.status).toBe(200);
+    const payload = (await response.json()) as {
+      commentsPage: { items: Array<{ id: string; content: string }> };
+    };
+    expect(payload.commentsPage.items).toEqual([
+      expect.objectContaining({
+        id: "a-visible-member",
+        content: "same timestamp visible member",
+      }),
+    ]);
+  });
+
+  it("F1 residual: the bounded scan exposes a truncation notice and a usable continuation cursor", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const root = await createTask(project.id, "Bounded scan cursor", 1);
+    const createdAt = new Date("2026-11-30T10:12:00.000Z");
+    await db.insert(schema.activityTable).values(
+      Array.from({ length: 221 }, (_, index) => ({
+        id: `z-cap-${index.toString().padStart(3, "0")}`,
+        taskId: root.id,
+        type: "comment" as const,
+        userId: admin.user.id,
+        content: `bound cap hidden ${index}`,
+        createdAt,
+        updatedAt: createdAt,
+        externalSource: "agent-session",
+        eventData: {
+          agentActor: agentActorFixture({
+            sessionId: `cap-bound-${index}`,
+            shareVisibilityAtCreation: "bound_agent" as const,
+          }),
+        },
+      })),
+    );
+    await seedComment({
+      id: "a-cap-visible-member",
+      taskId: root.id,
+      content: "visible after the bounded scan",
+      createdAt: new Date(createdAt.getTime() - 1000),
+      userId: admin.user.id,
+    });
+
+    mockAuthenticatedSession(admin.user);
+    const { app } = createApp();
+    const link = await createLink(app, "task", root.id, "view");
+    mockAnonymousSession();
+    const { app: publicApp } = createApp();
+
+    const first = await publicApp.request(`/api/share/task/${link.token}`);
+    expect(first.status).toBe(200);
+    const firstPayload = (await first.json()) as {
+      commentsPage: {
+        items: Array<{ id: string; content: string }>;
+        nextCursor: string | null;
+        scanTruncated: boolean;
+      };
+    };
+    expect(firstPayload.commentsPage.items).toEqual([]);
+    expect(firstPayload.commentsPage.scanTruncated).toBe(true);
+    expect(firstPayload.commentsPage.nextCursor).toBeTruthy();
+
+    const second = await publicApp.request(
+      `/api/share/task/${link.token}?commentsCursor=${encodeURIComponent(firstPayload.commentsPage.nextCursor ?? "")}`,
+    );
+    expect(second.status).toBe(200);
+    const secondPayload = (await second.json()) as typeof firstPayload;
+    expect(secondPayload.commentsPage.items).toEqual([
+      expect.objectContaining({
+        id: "a-cap-visible-member",
+        content: "visible after the bounded scan",
+      }),
+    ]);
+    expect(secondPayload.commentsPage.scanTruncated).toBe(false);
+    expect(secondPayload.commentsPage.nextCursor).toBeNull();
+  });
+
   // --- F2: delivery claim source-snapshot gating ----------------------------
   it("F2: claim returns bindingAtCreation for cookie and API-key callers with current source-task read", async () => {
     const owner = await createWorkspaceMember();
@@ -740,6 +996,119 @@ describe("SPEC-2026-11-30 review hardening (R1)", () => {
     expect(keyClaim.delivery?.commentAuthor?.bindingAtCreation).toBeUndefined();
   });
 
+  it("F2 residual: target-scope revocation and capability downgrade fail before sending any delivery payload", async () => {
+    const owner = await createWorkspaceMember({ role: "admin" });
+    mockAuthenticatedSession(owner.user);
+    const { project } = await createProjectFixture({
+      workspaceId: owner.workspace.id,
+    });
+    const sourceRoot = await createTask(project.id, "Delivery source", 1);
+    const targetRoot = await createTask(project.id, "Delivery target", 2);
+    const authorPrincipal = await seedPrincipal(owner.user.id, "target-revoke-author");
+    const recipientPrincipal = await seedPrincipal(owner.user.id, "target-revoke-recipient");
+    await seedFreshPresence({
+      userId: owner.user.id,
+      sessionId: "target-revoke-author-session",
+      agentPrincipalId: authorPrincipal.id,
+      title: "author",
+    });
+    await seedFreshPresence({
+      userId: owner.user.id,
+      sessionId: "target-revoke-recipient-session",
+      agentPrincipalId: recipientPrincipal.id,
+      title: "recipient",
+      commentDeliveryVersion: 1,
+    });
+    const { app } = createApp();
+    await bindCard(
+      app,
+      sourceRoot.id,
+      owner.user.id,
+      "target-revoke-author-session",
+      authorPrincipal.id,
+    );
+    const recipientBinding = await bindCard(
+      app,
+      targetRoot.id,
+      owner.user.id,
+      "target-revoke-recipient-session",
+      recipientPrincipal.id,
+    );
+    const recipientKey = await seedApiKey(owner.user.id, {
+      task: ["read", "update"],
+    });
+
+    const revokedComment = await createAgentComment(
+      app,
+      targetRoot.id,
+      "target-revoke-author-session",
+      "must not leave the server after target scope is revoked",
+    );
+    await queueDelivery(
+      app,
+      recipientBinding.bindingId,
+      "target-revoke-recipient-session",
+      revokedComment.id,
+      "target-revoked-before-claim",
+    );
+    await db
+      .update(schema.apikeyTable)
+      .set({ permissions: JSON.stringify({ task: ["update"] }) })
+      .where(eq(schema.apikeyTable.key, await hashApiKeyForTest(recipientKey)));
+
+    const revokedClaim = await claimDelivery(
+      app,
+      recipientBinding.bindingId,
+      "target-revoke-recipient-session",
+      { apiKey: recipientKey },
+    );
+    expect(revokedClaim.delivery).toBeNull();
+    const revokedReceipt = await app.request(
+      `/api/agent-session/bindings/${recipientBinding.bindingId}/deliveries/by-comment/${revokedComment.id}`,
+    );
+    expect(revokedReceipt.status).toBe(200);
+    expect(await revokedReceipt.json()).toMatchObject({
+      delivery: { state: "failed_before_send" },
+    });
+
+    const downgradeComment = await createAgentComment(
+      app,
+      targetRoot.id,
+      "target-revoke-author-session",
+      "must not target a poller after its protocol is downgraded",
+    );
+    await queueDelivery(
+      app,
+      recipientBinding.bindingId,
+      "target-revoke-recipient-session",
+      downgradeComment.id,
+      "version-downgrade-before-claim",
+    );
+    await db
+      .update(schema.agentSessionPresenceTable)
+      .set({ commentDeliveryVersion: 0 })
+      .where(
+        eq(
+          schema.agentSessionPresenceTable.sessionId,
+          "target-revoke-recipient-session",
+        ),
+      );
+    const downgradedClaim = await claimDelivery(
+      app,
+      recipientBinding.bindingId,
+      "target-revoke-recipient-session",
+      { apiKey: await seedApiKey(owner.user.id, { task: ["read", "update"] }) },
+    );
+    expect(downgradedClaim.delivery).toBeNull();
+    const downgradedReceipt = await app.request(
+      `/api/agent-session/bindings/${recipientBinding.bindingId}/deliveries/by-comment/${downgradeComment.id}`,
+    );
+    expect(downgradedReceipt.status).toBe(200);
+    expect(await downgradedReceipt.json()).toMatchObject({
+      delivery: { state: "failed_before_send" },
+    });
+  });
+
   // --- F3: execution marker lease fence -------------------------------------
   it("F3: marker fence requires matching token/epoch/principal and the right lease lifecycle", async () => {
     const admin = await createWorkspaceMember({ role: "admin" });
@@ -850,6 +1219,99 @@ describe("SPEC-2026-11-30 review hardening (R1)", () => {
     await marker("released", rawToken);
     expect(await countMarkerRows(task.id)).toBe(2);
   });
+
+  it("F3 residual: marker insertion rechecks the lease after a concurrent takeover commits", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const task = await createTask(project.id, "Marker takeover race", 1);
+    const principal = await seedPrincipal(admin.user.id, "marker-takeover");
+    const oldToken = createLeaseToken().raw;
+    const newToken = createLeaseToken().raw;
+    const markerKey = `marker-takeover:${randomUUID()}`;
+    const [run] = await db
+      .insert(schema.taskRunTable)
+      .values({
+        taskId: task.id,
+        manifestVersion: 1,
+        protocolVersion: 1,
+        repositoryOwner: "owner",
+        repositoryName: "repository",
+        baseBranch: "main",
+        state: "in_progress",
+        role: "worker",
+        agentPrincipalId: principal.id,
+        hostId: "test-host",
+        branchName: "pi-laptop/run",
+        scope: [],
+        requestKey: `marker-takeover-${randomUUID()}`,
+        requestHash: `hash-${randomUUID()}`,
+        leaseEpoch: 1,
+        leaseTokenHash: hashLeaseToken(oldToken),
+        leaseActive: true,
+        leaseExpiresAt: new Date(Date.now() + 10 * 60_000),
+      })
+      .returning();
+    if (!run) throw new Error("expected seeded run");
+
+    const rowLocked = deferred<number>();
+    const releaseTakeover = deferred();
+    const takeover = db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${`agent-marker:${markerKey}`}))`,
+      );
+      const pidResult = await tx.execute(
+        sql`select pg_backend_pid()::int as pid`,
+      );
+      const pidRows =
+        (pidResult as { rows?: Array<{ pid: number }> }).rows ?? [];
+      const blockerPid = Number(pidRows[0]?.pid);
+      if (!blockerPid) throw new Error("Could not read takeover transaction PID");
+      await tx
+        .select({ id: schema.taskRunTable.id })
+        .from(schema.taskRunTable)
+        .where(eq(schema.taskRunTable.id, run.id))
+        .for("update");
+      rowLocked.resolve(blockerPid);
+      await releaseTakeover.promise;
+      await tx
+        .update(schema.taskRunTable)
+        .set({
+          leaseEpoch: 2,
+          leaseTokenHash: hashLeaseToken(newToken),
+          leaseActive: true,
+          leaseExpiresAt: new Date(Date.now() + 10 * 60_000),
+        })
+        .where(eq(schema.taskRunTable.id, run.id));
+    });
+
+    const blockerPid = await rowLocked.promise;
+    const marker = insertExecutionRunMarkerBestEffort({
+      taskId: task.id,
+      userId: admin.user.id,
+      runId: run.id,
+      leaseEpoch: 1,
+      leaseToken: oldToken,
+      leasePhase: "held",
+      agentPrincipalId: principal.id,
+      content: "[⭕ DOING] stale lease must not be recorded",
+      idempotencyKey: markerKey,
+    });
+    try {
+      // The marker attempt must wait on the same idempotency lock before it
+      // reads the run row. Once takeover commits, it sees epoch 2 and rejects.
+      await waitForSqlLockWaiter("pg_advisory_xact_lock", blockerPid);
+      releaseTakeover.resolve();
+      await takeover;
+      await marker;
+      expect(await countMarkerRows(task.id)).toBe(0);
+    } finally {
+      releaseTakeover.resolve();
+      await takeover.catch(() => {});
+      await marker.catch(() => {});
+    }
+  }, 10_000);
 
   it("F3: idempotent claim replay with a null lease token creates no marker", async () => {
     const member = await createWorkspaceMember({ role: "admin" });
