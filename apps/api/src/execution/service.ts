@@ -1788,18 +1788,23 @@ export async function claimTaskRun(
       userId,
       result.run.state,
     );
-    // SPEC-2026-11-30: lease-fenced DOING marker (was extension-side). The
-    // claim already validated lease + principal; the marker insert is
-    // best-effort and never fails the claim.
-    await insertExecutionRunMarkerBestEffort({
-      taskId,
-      userId,
-      runId: result.run.id,
-      leaseEpoch: result.run.leaseEpoch,
-      agentPrincipalId,
-      content: `[⭕ DOING] ${result.run.id} epoch ${result.run.leaseEpoch} claimed by ${result.run.agentPrincipalId} — starting implementation`,
-      idempotencyKey: `doing:${result.run.id}:${result.run.leaseEpoch}`,
-    });
+    // SPEC-2026-11-30: lease-fenced DOING marker (was extension-side). Only
+    // a claim that WON a fresh lease inserts the marker; an idempotent
+    // replay returns the existing run with a null lease token — it holds no
+    // lease, so the fence must not create (or re-create) a marker.
+    if (result.leaseToken) {
+      await insertExecutionRunMarkerBestEffort({
+        taskId,
+        userId,
+        runId: result.run.id,
+        leaseEpoch: result.run.leaseEpoch,
+        leaseToken: result.leaseToken,
+        leasePhase: "held",
+        agentPrincipalId,
+        content: `[⭕ DOING] ${result.run.id} epoch ${result.run.leaseEpoch} claimed by ${result.run.agentPrincipalId} — starting implementation`,
+        idempotencyKey: `doing:${result.run.id}:${result.run.leaseEpoch}`,
+      });
+    }
   }
   return result;
 }
@@ -2798,7 +2803,10 @@ export async function reportTaskRun({
       .select({ commitSha: taskRunCheckpointTable.commitSha })
       .from(taskRunCheckpointTable)
       .where(eq(taskRunCheckpointTable.runId, runId))
-      .orderBy(desc(taskRunCheckpointTable.createdAt), desc(taskRunCheckpointTable.id))
+      .orderBy(
+        desc(taskRunCheckpointTable.createdAt),
+        desc(taskRunCheckpointTable.id),
+      )
       .limit(1);
     const resolvedCommitSha =
       nextCommitSha ??
@@ -2958,13 +2966,17 @@ export async function reportTaskRun({
   });
   await publishTaskRunUpdated(taskId, result.id, userId, result.state);
   // SPEC-2026-11-30: lease-fenced in_review/failure markers (were
-  // extension-side).
+  // extension-side). The report itself released the lease (leaseActive
+  // cleared); the "released" phase fence still requires the epoch/token to
+  // match the CURRENT run row so a superseded caller cannot marker.
   if (result.state === "in_review") {
     await insertExecutionRunMarkerBestEffort({
       taskId,
       userId,
       runId,
       leaseEpoch,
+      leaseToken,
+      leasePhase: "released",
       content: `[✅ DONE] ${runId} epoch ${leaseEpoch} reported in_review — awaiting parent review`,
       idempotencyKey: `in_review:${runId}:${leaseEpoch}`,
     });
@@ -2974,6 +2986,8 @@ export async function reportTaskRun({
       userId,
       runId,
       leaseEpoch,
+      leaseToken,
+      leasePhase: "released",
       content: `[❌ FAILED] ${runId} epoch ${leaseEpoch} reported failed — see notification for details`,
       idempotencyKey: `failed:${runId}:${leaseEpoch}`,
     });
@@ -3327,12 +3341,16 @@ export async function createTaskRunCheckpoint({
   });
   await publishTaskRunUpdated(taskId, result.id, userId, result.state);
   // SPEC-2026-11-30: lease-fenced checkpoint marker (was extension-side);
-  // best-effort, never fails the checkpoint.
+  // best-effort, never fails the checkpoint. The checkpoint held a valid
+  // lease through its transaction; the "held" fence re-proves it against
+  // the committed run row.
   await insertExecutionRunMarkerBestEffort({
     taskId,
     userId,
     runId,
     leaseEpoch,
+    leaseToken,
+    leasePhase: "held",
     content: `[kaneo-checkpoint:${runId}:${normalizedCommitSha}]\n\n[Kaneo] Checkpoint\nBranch: ${result.branchName ?? "unknown"}\nCommit: ${normalizedCommitSha}`,
     idempotencyKey: `checkpoint:${runId}:${normalizedCommitSha}`,
   });
@@ -3640,17 +3658,33 @@ const RUN_MARKER_TTL_MS = 5 * 60_000;
  * SPEC-2026-11-30 §4.2: lease-fenced execution run marker. Formal claim/
  * checkpoint/in_review markers are created by the execution service (the
  * only authority) inside/after the validated lease operation — never via a
- * generic agent-comment route and never with model-chosen targets. The
- * actor records actorType=execution_run with the run/lease context taken
- * from the DB; session id/title join ONLY when a fresh presence row matches
- * the run principal. Share classification is always member. Insertion is
- * best-effort: a failure never fails the enclosing claim/checkpoint/report.
+ * generic agent-comment route and never with model-chosen targets. The actor
+ * records actorType=execution_run with the run/lease context taken from the
+ * DB; session id/title join ONLY when a fresh presence row matches the run
+ * principal. Share classification is always member. Insertion is best-effort:
+ * a failure never fails the enclosing claim/checkpoint/report.
+ *
+ * Marker fence: the caller must present the RAW lease token of the run's
+ * CURRENT lease. The fence re-checks, against the committed run row, that
+ * epoch, token hash and principal all match, and that the lease lifecycle
+ * matches the enclosing operation: "held" markers (claim/checkpoint) need
+ * an active, unexpired lease; "released" markers (in_review/failed report)
+ * are written right after the report intentionally cleared leaseActive, so
+ * they require the lease to be released but NOT expired/taken over — the
+ * token+epoch match proves nobody else moved the run since. A caller
+ * without a matching current lease (e.g. an idempotent claim replay whose
+ * original lease token is long gone) creates NO marker.
  */
 export async function insertExecutionRunMarkerBestEffort(input: {
   taskId: string;
   userId: string;
   runId: string;
   leaseEpoch: number;
+  // Raw lease token of the CURRENT run lease; hash-compared against the
+  // run row before any marker row is written.
+  leaseToken: string;
+  // Lease lifecycle of the enclosing validated operation.
+  leasePhase: "held" | "released";
   // Optional: when provided the run row must match; otherwise the run's own
   // DB principal is used (server-derived, never caller-chosen).
   agentPrincipalId?: string;
@@ -3658,6 +3692,7 @@ export async function insertExecutionRunMarkerBestEffort(input: {
   idempotencyKey: string;
 }): Promise<void> {
   try {
+    const normalizedLeaseEpoch = validateLeaseEpoch(input.leaseEpoch);
     // The marker targets the run's own task. Phase-child cards are ledger
     // projections and never receive markers; the FULL-run fence is enforced
     // by the enclosing operation's lease validation.
@@ -3668,6 +3703,9 @@ export async function insertExecutionRunMarkerBestEffort(input: {
       .select({
         id: taskRunTable.id,
         leaseEpoch: taskRunTable.leaseEpoch,
+        leaseActive: taskRunTable.leaseActive,
+        leaseExpiresAt: taskRunTable.leaseExpiresAt,
+        leaseTokenHash: taskRunTable.leaseTokenHash,
         agentPrincipalId: taskRunTable.agentPrincipalId,
         hostId: taskRunTable.hostId,
         branchName: taskRunTable.branchName,
@@ -3680,10 +3718,18 @@ export async function insertExecutionRunMarkerBestEffort(input: {
         ),
       )
       .limit(1);
-    if (!run || run.leaseEpoch !== input.leaseEpoch) return;
+    if (!run || run.leaseEpoch !== normalizedLeaseEpoch) return;
+    if (hashLeaseToken(input.leaseToken) !== run.leaseTokenHash) return;
+    if (isLeaseExpired(run.leaseExpiresAt)) return;
     if (!run.agentPrincipalId) return;
     const principalId = input.agentPrincipalId ?? run.agentPrincipalId;
     if (run.agentPrincipalId !== principalId) return;
+    // Lifecycle posture: "held" requires the lease to still be active;
+    // "released" requires the report's own release to be the last word —
+    // a still-active lease here means the state change was reverted or a
+    // newer lease took over, so the marker must not be created.
+    if (input.leasePhase === "held" && !run.leaseActive) return;
+    if (input.leasePhase === "released" && run.leaseActive) return;
     const [principal] = await db
       .select({ hostId: agentPrincipalTable.hostId })
       .from(agentPrincipalTable)
@@ -3700,10 +3746,7 @@ export async function insertExecutionRunMarkerBestEffort(input: {
       .from(agentSessionPresenceTable)
       .where(
         and(
-          eq(
-            agentSessionPresenceTable.agentPrincipalId,
-            run.agentPrincipalId,
-          ),
+          eq(agentSessionPresenceTable.agentPrincipalId, run.agentPrincipalId),
           gte(agentSessionPresenceTable.lastSeenAt, freshCutoff),
         ),
       )

@@ -1,0 +1,122 @@
+// SPEC-2026-11-30 post-handoff review hardening R1/F5: the agent identity
+// trigger and the snapshot chip are ~44px touch targets, and the accessible
+// (and visible) identity carries the FULL host — a long session title may
+// truncate, but it can never push the host out of the row or the a11y name.
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import AgentActorIdentity from "./agent-actor-identity";
+
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({
+    t: (key: string, vars?: Record<string, unknown>) => {
+      if (key === "activity:comment.agentSessionFallback") {
+        return `Pi session ${vars?.id}`;
+      }
+      if (key === "activity:comment.atCommentTime") {
+        return `At comment time: #${vars?.number} — ${vars?.title}`;
+      }
+      if (key === "activity:comment.executionRunLabel") {
+        return `Execution run ${vars?.id}`;
+      }
+      return key;
+    },
+  }),
+}));
+
+vi.mock("@/components/ui/popover", () => ({
+  Popover: ({ children }: { children: React.ReactNode }) => (
+    <div data-testid="popover-root">{children}</div>
+  ),
+  PopoverTrigger: ({
+    children,
+    ...props
+  }: React.ButtonHTMLAttributes<HTMLButtonElement> & {
+    children: React.ReactNode;
+  }) => (
+    <button type="button" {...props}>
+      {children}
+    </button>
+  ),
+  PopoverContent: ({ children }: { children: React.ReactNode }) => (
+    <div>{children}</div>
+  ),
+}));
+
+vi.mock("@tanstack/react-router", () => ({
+  useNavigate: () => vi.fn(),
+}));
+
+vi.mock("@/lib/toast", () => ({
+  toast: { success: vi.fn(), error: vi.fn() },
+}));
+
+afterEach(() => cleanup());
+
+const HOST = "pi-prodesk-host";
+const TITLE = "a very long session title that should truncate before host";
+
+function renderIdentity(actorOverrides: Record<string, unknown> = {}) {
+  return render(
+    <AgentActorIdentity
+      actor={{
+        actorType: "agent_session",
+        sessionId: "session-id-1234",
+        sessionTitle: TITLE,
+        hostId: HOST,
+        ...(actorOverrides as object),
+      }}
+    />,
+  );
+}
+
+describe("AgentActorIdentity review hardening (R1/F5)", () => {
+  it("keeps the full host in the identity trigger accessible name", () => {
+    renderIdentity();
+    const trigger = screen.getByRole("button", {
+      name: new RegExp(
+        `${TITLE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} · ${HOST}`,
+      ),
+    });
+    expect(trigger).toBeVisible();
+    expect(trigger.textContent).toContain(HOST);
+  });
+
+  it("gives the identity trigger and the snapshot chip ~44px touch targets", () => {
+    const { container } = renderIdentity({
+      bindingAtCreation: {
+        taskId: "task-1",
+        taskNumber: 53,
+        taskTitle: "Letter quoc app",
+        projectId: "project-1",
+        workspaceId: "workspace-1",
+      },
+    });
+    const targets = container.querySelectorAll<HTMLButtonElement>("button");
+    const hitTargets = [...targets].filter((button) =>
+      button.className.includes("min-h-[44px]"),
+    );
+    const labels = hitTargets.map((button) =>
+      button.getAttribute("aria-label"),
+    );
+    // Identity trigger + snapshot chip both expose the ~44px target class.
+    expect(hitTargets.length).toBeGreaterThanOrEqual(2);
+    expect(labels.some((label) => label?.includes(HOST))).toBe(true);
+    expect(
+      labels.some((label) => label?.includes("At comment time: #53")),
+    ).toBe(true);
+  });
+
+  it("shows the host after the title and truncates the title, not the host", () => {
+    const { container } = renderIdentity();
+    const trigger = container.querySelector("button");
+    expect(trigger).not.toBeNull();
+    const spans = trigger?.querySelectorAll("span") ?? [];
+    // First span truncates the long title; the host span keeps its own
+    // visible slot (shrink-0) so the title can never push it out.
+    expect(spans[0]?.className).toContain("truncate");
+    const hostSpan = [...spans].find((span) =>
+      span.textContent?.includes(HOST),
+    );
+    expect(hostSpan?.className).toContain("shrink-0");
+  });
+});

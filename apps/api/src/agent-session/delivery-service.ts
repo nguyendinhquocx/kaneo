@@ -7,11 +7,6 @@ import { createHash } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, lte } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
-import {
-  type AgentActorBindingSnapshot,
-  isAgentSessionCommentSendable,
-  parseTrustedAgentActor,
-} from "./agent-actor";
 import { resolveTaskSubtreeScope } from "../share/task-share-access";
 import { extractAssetIds } from "../storage/cleanup-assets";
 import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
@@ -21,6 +16,11 @@ import {
   type PermissionMap,
 } from "../utils/require-workspace-permission";
 import { parseApiKeyPermissions } from "../utils/verify-api-key";
+import {
+  type AgentActorBindingSnapshot,
+  isAgentSessionCommentSendable,
+  parseTrustedAgentActor,
+} from "./agent-actor";
 import { getOwnedAgentPrincipal } from "./binding-service";
 
 const staleBinding = () => new HTTPException(409, { message: "stale_binding" });
@@ -562,32 +562,41 @@ async function claimOneDelivery(input: ScopedInput) {
         await markDeliveryFailedBeforeSend(tx, delivery.id);
         return { kind: "stale" as const };
       }
-      if (actor.bindingAtCreation && input.apiKey !== undefined) {
-        // Source snapshot: only when the recipient key still holds read on
-        // the source task + its workspace scope; revoked source scope strips
-        // the snapshot but the body + author still deliver.
-        const [sourceTask] = await tx
-          .select({ projectId: schema.taskTable.projectId })
-          .from(schema.taskTable)
-          .where(
-            eq(schema.taskTable.id, actor.bindingAtCreation.taskId),
-          )
-          .limit(1);
-        if (sourceTask) {
-          const [sourceProject] = await tx
-            .select({ workspaceId: schema.projectTable.workspaceId })
-            .from(schema.projectTable)
-            .where(eq(schema.projectTable.id, sourceTask.projectId))
+      if (actor.bindingAtCreation) {
+        // Source snapshot: included only when THIS caller still holds
+        // current source-task read authorization. Both auth shapes are
+        // gated: an API key must satisfy its own permission map (workspace
+        // restrictions) AND the user must hold task-read on the source
+        // workspace right now — a cookie caller skips only the key map, it
+        // never skips the workspace re-check. When source access is absent,
+        // ONLY the snapshot is stripped; the body + author still deliver.
+        const keyAllowsSourceRead = apiKeySatisfiesPermissions(input.apiKey, {
+          task: ["read"],
+        });
+        if (keyAllowsSourceRead) {
+          const [sourceTask] = await tx
+            .select({ projectId: schema.taskTable.projectId })
+            .from(schema.taskTable)
+            .where(eq(schema.taskTable.id, actor.bindingAtCreation.taskId))
             .limit(1);
-          if (
-            sourceProject &&
-            (await hasUserWorkspaceRead(tx, input.userId, sourceProject.workspaceId))
-          ) {
-            bindingAtCreationIncluded = actor.bindingAtCreation;
+          if (sourceTask) {
+            const [sourceProject] = await tx
+              .select({ workspaceId: schema.projectTable.workspaceId })
+              .from(schema.projectTable)
+              .where(eq(schema.projectTable.id, sourceTask.projectId))
+              .limit(1);
+            if (
+              sourceProject &&
+              (await hasUserWorkspaceRead(
+                tx,
+                input.userId,
+                sourceProject.workspaceId,
+              ))
+            ) {
+              bindingAtCreationIncluded = actor.bindingAtCreation;
+            }
           }
         }
-      } else if (actor.bindingAtCreation) {
-        bindingAtCreationIncluded = actor.bindingAtCreation;
       }
     }
     const commentAuthor: CommentAuthorUnion = actor
@@ -687,7 +696,12 @@ async function hasUserWorkspaceRead(
   workspaceId: string,
 ) {
   try {
-    await assertUserWorkspacePermission(userId, workspaceId, { task: ["read"] }, tx);
+    await assertUserWorkspacePermission(
+      userId,
+      workspaceId,
+      { task: ["read"] },
+      tx,
+    );
     return true;
   } catch {
     return false;

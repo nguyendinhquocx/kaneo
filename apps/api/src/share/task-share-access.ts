@@ -9,10 +9,8 @@
 // `fullGetTaskDetail` or any project share payload, and it never exposes
 // blocks/related edges, assignee identity, workspace ids, or execution state.
 import { and, asc, desc, eq, inArray, lt, max, type SQL } from "drizzle-orm";
-import {
-  reducedShareExcludesAgentComment,
-} from "../agent-session/agent-actor";
 import { HTTPException } from "hono/http-exception";
+import { reducedShareExcludesAgentComment } from "../agent-session/agent-actor";
 import { assertNoActiveBindingTreeTouchesTasks } from "../agent-session/binding-scope-guard";
 import db, { schema } from "../database";
 import {
@@ -325,11 +323,14 @@ async function loadCommentsPage(
   // classification. bound_agent comments (bound root/subtask and cross-card
   // comments by a bound session) are excluded; member-class rows keep the
   // legacy account-authored visibility. A sentinel row with a missing or
-  // malformed actor payload is excluded fail-closed. Filtering happens AFTER
-  // the fetch, so keep pulling windows until the visible page is filled or
-  // the source is exhausted — otherwise an excluded tail would strand the
-  // cursor and hide older visible comments.
-  const selectRows = () =>
+  // malformed actor payload is excluded fail-closed. This loader only serves
+  // the reduced capability views; full-share comment surfaces live in
+  // full-access.ts and keep their inclusion behavior unchanged. Filtering
+  // happens AFTER the fetch, so keep pulling windows until the visible page
+  // is filled or the source is exhausted — the cursor must advance past
+  // every consumed row (visible OR excluded), otherwise an excluded tail
+  // would strand the cursor and hide older visible comments.
+  const selectRows = (windowConditions: SQL[]) =>
     db
       .select({
         id: schema.activityTable.id,
@@ -347,26 +348,37 @@ async function loadCommentsPage(
         schema.userTable,
         eq(schema.activityTable.userId, schema.userTable.id),
       )
-      .where(and(...conditions))
+      .where(and(...windowConditions))
       .orderBy(desc(schema.activityTable.createdAt))
       .limit(limit + 1);
 
-  const visibleRows: Array<
-    Awaited<ReturnType<typeof selectRows>>[number]
-  > = [];
-  let windowRows = await selectRows();
-  let exhausted = windowRows.length <= limit;
-  while (visibleRows.length <= limit && !exhausted) {
-    visibleRows.push(...windowRows);
-    // Advance the cursor to the last (oldest) row of the consumed window.
-    const lastRow = visibleRows[visibleRows.length - 1];
-    if (!lastRow) break;
-    conditions.length = conditions.length > 1 ? 1 : conditions.length;
-    conditions.push(lt(schema.activityTable.createdAt, lastRow.createdAt));
-    windowRows = await selectRows();
-    exhausted = windowRows.length <= limit;
+  // Bounded scan: an all-excluded tail must not read the table forever.
+  // 20 windows of (limit+1) covers any realistic page and keeps the walk
+  // proportional to the requested page size.
+  const MAX_FILTER_SCAN_WINDOWS = 20;
+  const baseConditions = conditions.slice();
+  const visibleRows: Array<Awaited<ReturnType<typeof selectRows>>[number]> = [];
+  let scanCursor: Date | null = null;
+  for (
+    let windowIndex = 0;
+    visibleRows.length <= limit && windowIndex < MAX_FILTER_SCAN_WINDOWS;
+    windowIndex += 1
+  ) {
+    const windowConditions = scanCursor
+      ? [...baseConditions, lt(schema.activityTable.createdAt, scanCursor)]
+      : baseConditions;
+    const windowRows = await selectRows(windowConditions);
+    if (windowRows.length === 0) break;
+    for (const row of windowRows) {
+      if (!reducedShareExcludesAgentComment(row)) {
+        visibleRows.push(row);
+      }
+      // Advance past EVERY consumed row — visible or excluded — so the
+      // next window never re-reads or skips anything older.
+      scanCursor = row.createdAt;
+    }
+    if (windowRows.length <= limit) break;
   }
-  visibleRows.push(...windowRows);
 
   const hasMore = visibleRows.length > limit;
   const page = hasMore ? visibleRows.slice(0, limit) : visibleRows;

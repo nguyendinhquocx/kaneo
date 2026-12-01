@@ -50,11 +50,6 @@ import {
 } from "../task/validate-task-fields";
 import { normalizeWorkMarkerCounts } from "../task/work-marker-counts";
 import {
-  type AgentSessionBinding,
-  getOwnedAgentPrincipal,
-  loadScopedBinding,
-} from "./binding-service";
-import {
   AGENT_ACTOR_EVENT_KEY,
   AGENT_ACTOR_VERSION,
   AGENT_SESSION_SOURCE,
@@ -66,6 +61,11 @@ import {
   type AgentActorViewer,
   projectAgentActorsForViewer,
 } from "./agent-actor-projection";
+import {
+  type AgentSessionBinding,
+  getOwnedAgentPrincipal,
+  loadScopedBinding,
+} from "./binding-service";
 
 const notFound = () => new HTTPException(404, { message: "Not found" });
 
@@ -1016,13 +1016,10 @@ export async function bindingCardListComments(
 ) {
   const { scope } = await loadScopedBinding(ctx);
   assertInScope(scope, scope.rootTaskId);
-  return listCommentsForTask(
-    scope.rootTaskId,
-    rawLimit,
-    cursor,
-    db,
-    { userId: ctx.userId, apiKey: ctx.apiKey },
-  );
+  return listCommentsForTask(scope.rootTaskId, rawLimit, cursor, db, {
+    userId: ctx.userId,
+    apiKey: ctx.apiKey,
+  });
 }
 
 export async function bindingCardListSubtaskComments(
@@ -1036,13 +1033,10 @@ export async function bindingCardListSubtaskComments(
   return db.transaction(async (tx) => {
     const freshScope = await lockBindingScope(tx, ctx, binding, task.id);
     const freshTask = assertSubtaskInScope(freshScope, task.id);
-    return listCommentsForTask(
-      freshTask.id,
-      rawLimit,
-      cursor,
-      tx,
-      { userId: ctx.userId, apiKey: ctx.apiKey },
-    );
+    return listCommentsForTask(freshTask.id, rawLimit, cursor, tx, {
+      userId: ctx.userId,
+      apiKey: ctx.apiKey,
+    });
   });
 }
 
@@ -1099,7 +1093,7 @@ export async function bindingCardCreateSubtaskComment(
 ) {
   const { binding, scope } = await loadScopedBinding(ctx);
   const task = assertSubtaskInScope(scope, subtaskId);
-  const comment = await db.transaction(async (tx) => {
+  const row = await db.transaction(async (tx) => {
     const freshScope = await lockBindingScope(tx, ctx, binding, task.id);
     const scopedTask = assertSubtaskInScope(freshScope, task.id);
     await assertContentAssetReferencesAvailable(
@@ -1117,7 +1111,7 @@ export async function bindingCardCreateSubtaskComment(
       rootTask,
       tx,
     );
-    const [row] = await tx
+    const [inserted] = await tx
       .insert(schema.activityTable)
       .values({
         taskId: scopedTask.id,
@@ -1129,22 +1123,30 @@ export async function bindingCardCreateSubtaskComment(
         eventData: { [AGENT_ACTOR_EVENT_KEY]: actor },
       })
       .returning();
-    if (!row) {
+    if (!inserted) {
       throw new HTTPException(500, { message: "Failed to create comment" });
     }
-    return {
-      id: row.id,
-      content: row.content ?? "",
-      createdAt: row.createdAt,
-    };
+    return inserted;
   });
   await publishEvent("comment.created", {
     taskId: task.id,
     projectId: scope.projectId,
     userId: ctx.userId,
-    id: comment.id,
+    id: row.id,
   });
-  return comment;
+  // SPEC-2026-11-30 §4.4: create responses rebuild the same typed actor
+  // projection as reads — never pass-through raw eventData.agentActor, and
+  // the snapshot card surfaces only when this caller can read the source.
+  const projections = await projectAgentActorsForViewer([row], {
+    userId: ctx.userId,
+    apiKey: ctx.apiKey,
+  });
+  return {
+    id: row.id,
+    content: row.content ?? "",
+    createdAt: row.createdAt,
+    agentActor: projections.get(row.id) ?? null,
+  };
 }
 
 export async function bindingCardCreateComment(
@@ -1153,7 +1155,7 @@ export async function bindingCardCreateComment(
 ) {
   const { binding, scope } = await loadScopedBinding(ctx);
   assertInScope(scope, scope.rootTaskId);
-  const comment = await db.transaction(async (tx) => {
+  const row = await db.transaction(async (tx) => {
     await lockBindingScope(tx, ctx, binding, scope.rootTaskId);
     // Build the snapshot AFTER the task-row locks so a concurrent root
     // rename/rebind cannot store a stale title in the creation snapshot
@@ -1171,7 +1173,7 @@ export async function bindingCardCreateComment(
       { taskId: scope.rootTaskId },
       tx,
     );
-    const [comment] = await tx
+    const [inserted] = await tx
       .insert(schema.activityTable)
       .values({
         taskId: scope.rootTaskId,
@@ -1183,22 +1185,27 @@ export async function bindingCardCreateComment(
         eventData: { [AGENT_ACTOR_EVENT_KEY]: actor },
       })
       .returning();
-    if (!comment) {
+    if (!inserted) {
       throw new HTTPException(500, { message: "Failed to create comment" });
     }
-    return {
-      id: comment.id,
-      content: comment.content ?? "",
-      createdAt: comment.createdAt,
-    };
+    return inserted;
   });
   await publishEvent("comment.created", {
     taskId: scope.rootTaskId,
     projectId: scope.projectId,
     userId: ctx.userId,
-    id: comment.id,
+    id: row.id,
   });
-  return comment;
+  const projections = await projectAgentActorsForViewer([row], {
+    userId: ctx.userId,
+    apiKey: ctx.apiKey,
+  });
+  return {
+    id: row.id,
+    content: row.content ?? "",
+    createdAt: row.createdAt,
+    agentActor: projections.get(row.id) ?? null,
+  };
 }
 
 export async function bindingCardUpdateWorkMarkers(

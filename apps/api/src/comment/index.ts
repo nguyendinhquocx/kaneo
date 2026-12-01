@@ -120,7 +120,9 @@ const comment = new Hono<{
       const { id } = c.req.valid("param");
       const { content } = c.req.valid("json");
       const userId = c.get("userId");
-      const updated = await updateComment(userId, id, content);
+      const updated = await updateComment(userId, id, content, {
+        apiKey: c.get("apiKey"),
+      });
       return c.json(updated);
     },
   )

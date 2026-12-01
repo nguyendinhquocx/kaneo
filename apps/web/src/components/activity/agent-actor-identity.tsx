@@ -4,18 +4,19 @@
 // comment time), progressive disclosure via a click-triggered popover with
 // a copyable session ID. Account-scoped labels only — never a "verified"
 // badge. Human/GitHub/legacy rendering is untouched.
+
+import { useNavigate } from "@tanstack/react-router";
 import { Check, Copy, GitBranch, Link2 } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "@tanstack/react-router";
 import { Button } from "@/components/ui/button";
 import {
   Popover,
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import { toast } from "@/lib/toast";
 import { cn } from "@/lib/cn";
+import { toast } from "@/lib/toast";
 
 export type AgentActorView = {
   actorType: "agent_session" | "execution_run";
@@ -71,15 +72,18 @@ function AgentSessionPopover({
   return (
     <Popover>
       <PopoverTrigger
-        aria-label={`${displayName.name} — ${t("activity:comment.agentSessionDetails")}`}
-        className="max-w-full min-w-0 cursor-pointer truncate rounded-sm text-left text-sm font-medium text-foreground/92 outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+        aria-label={`${displayName.name}${displayName.host ? ` · ${displayName.host}` : ""} — ${t("activity:comment.agentSessionDetails")}`}
+        className="flex min-h-[44px] max-w-full min-w-0 cursor-pointer items-center rounded-sm text-left text-sm font-medium text-foreground/92 outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
       >
-        <span className="truncate">
-          {displayName.name}
-          {displayName.host ? (
-            <span className="text-muted-foreground/62"> · {displayName.host}</span>
-          ) : null}
-        </span>
+        {/* Title truncates first; the host keeps its own visible spot so a
+        long session title can never push the host out of the identity row.
+        The full host also lives in the popover and the accessible name. */}
+        <span className="min-w-0 truncate">{displayName.name}</span>
+        {displayName.host ? (
+          <span className="max-w-[14rem] shrink-0 truncate whitespace-nowrap text-muted-foreground/62">
+            · {displayName.host}
+          </span>
+        ) : null}
       </PopoverTrigger>
       <PopoverContent align="start" className="w-72 p-3">
         <p className="text-sm font-medium text-foreground leading-snug break-words whitespace-normal">
@@ -164,7 +168,8 @@ function SnapshotCardChip({ actor }: { actor: AgentActorView }) {
         <button
           type="button"
           onClick={openSnapshot}
-          className="max-w-[16rem] min-w-0 cursor-pointer truncate rounded-sm text-left underline-offset-2 outline-none hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+          aria-label={label}
+          className="flex min-h-[44px] max-w-[16rem] min-w-0 cursor-pointer items-center truncate rounded-sm text-left underline-offset-2 outline-none hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
           title={label}
         >
           {label}
@@ -192,16 +197,27 @@ export default function AgentActorIdentity({
     const shortRunId = (actor.executionContext?.runId ?? "").slice(0, 8);
     const verifiedTitle = (actor.sessionTitle ?? "").trim();
     return (
-      <span className={cn("flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5", className)}>
+      <span
+        className={cn(
+          "flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5",
+          className,
+        )}
+      >
         <span className="inline-flex min-w-0 items-center gap-1 text-sm font-medium text-foreground/92">
-          <GitBranch className="size-3.5 shrink-0 text-muted-foreground/70" aria-hidden />
+          <GitBranch
+            className="size-3.5 shrink-0 text-muted-foreground/70"
+            aria-hidden
+          />
           <span className="truncate">
             {t("activity:comment.executionRunLabel", { id: shortRunId })}
             {verifiedTitle ? (
               <span className="text-muted-foreground"> — {verifiedTitle}</span>
             ) : null}
             {actor.hostId ? (
-              <span className="text-muted-foreground/62"> · {actor.hostId}</span>
+              <span className="text-muted-foreground/62">
+                {" "}
+                · {actor.hostId}
+              </span>
             ) : null}
           </span>
         </span>

@@ -1,6 +1,10 @@
 import { and, eq } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
-import { stripReservedActorFromEventData } from "../../agent-session/agent-actor-projection";
+import {
+  type AgentActorViewer,
+  projectAgentActorsForViewer,
+  stripReservedActorFromEventData,
+} from "../../agent-session/agent-actor-projection";
 import { markQueuedCommentDeliveriesStaleWith } from "../../agent-session/delivery-service";
 import db from "../../database";
 import { activityTable, taskTable } from "../../database/schema";
@@ -11,7 +15,15 @@ import {
 } from "../../storage/cleanup-assets";
 import { lockBindingProjectScope } from "../../task/lock-binding-project-scope";
 
-async function updateComment(userId: string, id: string, content: string) {
+async function updateComment(
+  userId: string,
+  id: string,
+  content: string,
+  // SPEC-2026-11-30 §4.4: the updated-comment response carries the typed
+  // actor projection for THIS viewer (never raw eventData.agentActor), so
+  // the caller's API-key workspace restrictions gate the projection.
+  viewer?: { apiKey?: AgentActorViewer["apiKey"] },
+) {
   const [existing] = await db
     .select({ taskId: activityTable.taskId })
     .from(activityTable)
@@ -121,7 +133,17 @@ async function updateComment(userId: string, id: string, content: string) {
     taskId: updated.taskId,
   }).catch(() => {});
 
-  return { ...updated, eventData: stripReservedActorFromEventData(updated.eventData) };
+  // Typed actor projection rebuilt from the row for the updater's viewer;
+  // raw eventData.agentActor stays stripped from the response payload.
+  const projections = await projectAgentActorsForViewer([updated], {
+    userId,
+    apiKey: viewer?.apiKey,
+  });
+  return {
+    ...updated,
+    eventData: stripReservedActorFromEventData(updated.eventData),
+    agentActor: projections.get(updated.id) ?? null,
+  };
 }
 
 export default updateComment;

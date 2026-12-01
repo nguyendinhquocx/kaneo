@@ -161,7 +161,9 @@ const activity = new Hono<{
     async (c) => {
       const { activityId, comment } = c.req.valid("json");
       const userId = c.get("userId");
-      const updatedComment = await updateComment(userId, activityId, comment);
+      const updatedComment = await updateComment(userId, activityId, comment, {
+        apiKey: c.get("apiKey"),
+      });
       return c.json(updatedComment);
     },
   )
