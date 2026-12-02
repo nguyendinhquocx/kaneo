@@ -287,9 +287,10 @@ async function getTasks(projectId: string, options: GetTasksOptions = {}) {
     relatedTaskRows.map((task) => [task.id, task]),
   );
 
-  // A task is a subtask card only when it is a child of a parent in the same
-  // project whose status maps to a real board column (planned/archived
-  // parents must NOT hide their children from the board).
+  // A task is a subtask card whenever it is a same-project child of any
+  // parent, regardless of the parent's status — planned/archived parents
+  // hide their children together with themselves (SPEC-2026-12-02 owner
+  // decision; reverses the SPEC-2026-10-27 board-visible-parent rule).
   const childRelationByTaskId = new Map<string, boolean>();
   const subtaskChildrenByParentId = new Map<
     string,
@@ -304,18 +305,18 @@ async function getTasks(projectId: string, options: GetTasksOptions = {}) {
     if (!child || !parent) {
       continue;
     }
-    if (
-      child.projectId !== projectId ||
-      parent.projectId !== projectId ||
-      !isBoardVisibleStatus(parent.status)
-    ) {
+    if (child.projectId !== projectId || parent.projectId !== projectId) {
       continue;
     }
 
     childRelationByTaskId.set(child.id, true);
-    const children = subtaskChildrenByParentId.get(parent.id) ?? [];
-    children.push({ targetTaskId: child.id });
-    subtaskChildrenByParentId.set(parent.id, children);
+    // Preview data stays anchored to board-visible parents so the
+    // "next work" row keeps its existing semantics.
+    if (isBoardVisibleStatus(parent.status)) {
+      const children = subtaskChildrenByParentId.get(parent.id) ?? [];
+      children.push({ targetTaskId: child.id });
+      subtaskChildrenByParentId.set(parent.id, children);
+    }
   }
 
   // First same-project, board-visible, non-final child in relation order is

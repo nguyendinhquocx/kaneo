@@ -458,7 +458,7 @@ describe("API integration: work markers, project default and subtask projection"
     expect(await readPreview()).toBeNull();
   });
 
-  it("keeps children of planned parents visible and excludes virtual children from preview", async () => {
+  it("marks children of planned parents as hidden subtasks and excludes planned children from preview", async () => {
     await resetTestDatabase();
     const member = await createWorkspaceMember({ role: "admin" });
     const { project, columns } = await createProjectFixture({
@@ -501,9 +501,9 @@ describe("API integration: work markers, project default and subtask projection"
     const todoTasks = todoColumnTasks(payload);
     const boardChildRow = todoTasks.find((task) => task.id === boardChild.id);
     expect(boardChildRow).toBeDefined();
-    // The planned parent is not board-visible, so its children are not
-    // treated as hidden subtask cards.
-    expect(boardChildRow?.isSubtask).toBe(false);
+    // SPEC-2026-12-02: same-project children are hidden subtask cards even
+    // when the planned parent itself is not board-visible.
+    expect(boardChildRow?.isSubtask).toBe(true);
 
     const plannedChildRow = payload.data.plannedTasks.find(
       (task) => task.id === plannedChild.id,
@@ -724,8 +724,9 @@ describe("API integration: work markers, project default and subtask projection"
     );
     expect(childRow?.isSubtask).toBe(true);
 
-    // Archived parent is not board-visible: its child stays visible and is
-    // not treated as a hidden subtask card.
+    // SPEC-2026-12-02: archived parents hide their children too, so the
+    // child is marked as a hidden subtask card even though the parent only
+    // exists in the archived lane.
     const full = await app.request(`/api/task/tasks/${project.id}`);
     expect(full.status).toBe(200);
     const fullPayload = (await full.json()) as {
@@ -738,6 +739,11 @@ describe("API integration: work markers, project default and subtask projection"
       (task) => task.id === archivedChild.id,
     );
     expect(archivedChildRow).toBeDefined();
-    expect(archivedChildRow?.isSubtask).toBe(false);
+    expect(archivedChildRow?.isSubtask).toBe(true);
+    const archivedParentRow = fullPayload.data.archivedTasks.find(
+      (task) => task.id === archivedParent.id,
+    );
+    expect(archivedParentRow).toBeDefined();
+    expect(archivedParentRow?.nextSubtaskPreview).toBeNull();
   });
 });
