@@ -1,10 +1,12 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
   CalendarDays,
+  Calendar,
   FileText,
   Network,
   SquareKanban,
   SquircleDashed,
+  Target,
 } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -34,7 +36,14 @@ type ProjectLayoutProps = {
   headerActions?: ReactNode;
   children: ReactNode;
   showViewSwitcher?: boolean;
-  activeView?: "backlog" | "board" | "gantt" | "docs" | "mindmap";
+  activeView?:
+    | "backlog"
+    | "board"
+    | "gantt"
+    | "docs"
+    | "mindmap"
+    | "goals"
+    | "calendar";
 };
 
 export default function ProjectLayout({
@@ -48,6 +57,7 @@ export default function ProjectLayout({
   const navigate = useNavigate();
   const location = useLocation();
   const { t } = useTranslation("embedded");
+  const { t: tGoals } = useTranslation("goals");
   const { data: project } = useGetProject({ id: projectId, workspaceId });
   const { data: embeddedServices, isSuccess: embeddedServicesLoaded } =
     useEmbeddedServicesConfig(workspaceId);
@@ -68,7 +78,11 @@ export default function ProjectLayout({
           ? "mindmap"
           : location.pathname.includes("/docs")
             ? "docs"
-            : "board");
+            : location.pathname.includes("/goals")
+              ? "goals"
+              : location.pathname.includes("/calendar")
+                ? "calendar"
+                : "board");
 
   const handleNavigateToBacklog = () => {
     navigate({
@@ -105,7 +119,24 @@ export default function ProjectLayout({
     });
   };
 
+  const handleNavigateToGoals = () => {
+    navigate({
+      to: "/dashboard/workspace/$workspaceId/project/$projectId/goals",
+      params: { workspaceId, projectId },
+    });
+  };
+
+  const handleNavigateToCalendar = () => {
+    navigate({
+      to: "/dashboard/workspace/$workspaceId/project/$projectId/calendar",
+      params: { workspaceId, projectId },
+    });
+  };
+
   const handleProjectSwitch = (nextProjectId: string) => {
+    // SPEC-2026-12-02 T3/T4: keep the current view across a project
+    // switch. Docs list and detail both land on the new project's Docs
+    // LIST — the old document id never leaks into the other project.
     navigate({
       to:
         resolvedView === "backlog"
@@ -114,11 +145,18 @@ export default function ProjectLayout({
             ? "/dashboard/workspace/$workspaceId/project/$projectId/gantt"
             : resolvedView === "mindmap" && showMindMap
               ? "/dashboard/workspace/$workspaceId/project/$projectId/mindmap"
-              : "/dashboard/workspace/$workspaceId/project/$projectId/board",
+              : resolvedView === "docs"
+                ? "/dashboard/workspace/$workspaceId/project/$projectId/docs"
+                : resolvedView === "goals"
+                  ? "/dashboard/workspace/$workspaceId/project/$projectId/goals"
+                  : resolvedView === "calendar"
+                    ? "/dashboard/workspace/$workspaceId/project/$projectId/calendar"
+                    : "/dashboard/workspace/$workspaceId/project/$projectId/board",
       params: {
         workspaceId,
         projectId: nextProjectId,
       },
+      search: {},
     });
   };
 
@@ -170,6 +208,8 @@ export default function ProjectLayout({
                 onSelectGantt={handleNavigateToGantt}
                 onSelectDocs={handleNavigateToDocs}
                 onSelectMindMap={handleNavigateToMindMap}
+                onSelectGoals={handleNavigateToGoals}
+                onSelectCalendar={handleNavigateToCalendar}
                 showMindMap={showMindMap}
                 onSelectProject={handleProjectSwitch}
                 onAddProject={() => setIsCreateProjectModalOpen(true)}
@@ -177,7 +217,11 @@ export default function ProjectLayout({
             </div>
 
             {showViewSwitcher && (
-              <div className="hidden h-8 items-center gap-0.5 rounded-lg border border-border/80 bg-background p-0.5 md:inline-flex">
+              // SPEC-2026-12-02 T3: only this view-navigation area scrolls
+              // horizontally when the tabs outgrow the header; keyboard
+              // focus/active tabs scroll into view (native focus behavior)
+              // and breadcrumb/headerActions are never overlapped.
+              <div className="hidden h-8 max-w-full min-w-0 items-center gap-0.5 overflow-x-auto overflow-y-hidden rounded-lg border border-border/80 bg-background p-0.5 md:inline-flex">
                 <Button
                   variant={resolvedView === "backlog" ? "secondary" : "ghost"}
                   aria-current={resolvedView === "backlog" ? "true" : undefined}
@@ -247,6 +291,36 @@ export default function ProjectLayout({
                     {t("mindMapPageTitle")}
                   </Button>
                 )}
+                <Button
+                  variant={resolvedView === "goals" ? "secondary" : "ghost"}
+                  aria-current={resolvedView === "goals" ? "true" : undefined}
+                  size="xs"
+                  onClick={handleNavigateToGoals}
+                  className={cn(
+                    "h-6 gap-1.5 rounded-md px-2 text-xs",
+                    resolvedView !== "goals" && "text-muted-foreground",
+                  )}
+                >
+                  <Target className="size-3.5" />
+                  {tGoals("pageTitle")}
+                </Button>
+                <Button
+                  variant={
+                    resolvedView === "calendar" ? "secondary" : "ghost"
+                  }
+                  aria-current={
+                    resolvedView === "calendar" ? "true" : undefined
+                  }
+                  size="xs"
+                  onClick={handleNavigateToCalendar}
+                  className={cn(
+                    "h-6 gap-1.5 rounded-md px-2 text-xs",
+                    resolvedView !== "calendar" && "text-muted-foreground",
+                  )}
+                >
+                  <Calendar className="size-3.5" />
+                  {t("calendarPageTitle")}
+                </Button>
               </div>
             )}
           </div>

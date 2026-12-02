@@ -2549,6 +2549,7 @@
     "nextWeek": "Next week",
     "noteAria": "Open note details",
     "pageTitle": "Goals",
+    "workspaceScopeLabel": "Всё рабочее пространство",
     "previousWeek": "Previous week",
     "sheet": {
       "completed": "done",
@@ -2596,6 +2597,7 @@
   "embedded": {
     "calendarPageTitle": "Календарь",
     "mindMapPageTitle": "Интеллектуальная карта",
+    "projectNavigationLabel": "Навигация по проекту",
     "loading": "Загрузка...",
     "retry": "Повторить",
     "reload": "Обновить",

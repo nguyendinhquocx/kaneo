@@ -2483,6 +2483,7 @@
   },
   "goals": {
     "pageTitle": "Mục tiêu",
+    "workspaceScopeLabel": "Toàn workspace",
     "previousWeek": "Tuần trước",
     "nextWeek": "Tuần sau",
     "thisWeek": "Tuần này",
@@ -2538,6 +2539,7 @@
   "embedded": {
     "calendarPageTitle": "Lịch",
     "mindMapPageTitle": "Mind Map",
+    "projectNavigationLabel": "Điều hướng dự án",
     "loading": "Đang tải...",
     "retry": "Thử lại",
     "reload": "Tải lại",

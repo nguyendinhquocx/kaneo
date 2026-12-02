@@ -2483,6 +2483,7 @@
   },
   "goals": {
     "pageTitle": "Goals",
+    "workspaceScopeLabel": "Whole workspace",
     "previousWeek": "Previous week",
     "nextWeek": "Next week",
     "thisWeek": "This week",
@@ -2538,6 +2539,7 @@
   "embedded": {
     "calendarPageTitle": "Calendar",
     "mindMapPageTitle": "Mind Map",
+    "projectNavigationLabel": "Project navigation",
     "loading": "Loading...",
     "retry": "Retry",
     "reload": "Reload",

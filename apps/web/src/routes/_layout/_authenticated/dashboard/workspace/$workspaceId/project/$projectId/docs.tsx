@@ -60,7 +60,6 @@ function RouteComponent() {
       projectId={projectId}
       workspaceId={workspaceId}
       activeView="docs"
-      showViewSwitcher={false}
     >
       <PageTitle title={`${project?.name ?? ""} — ${t("title")}`} hideAppName />
       <div className="flex h-full min-h-0 flex-col overflow-hidden">

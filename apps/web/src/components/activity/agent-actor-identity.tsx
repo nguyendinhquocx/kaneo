@@ -162,14 +162,17 @@ function SnapshotCardChip({ actor }: { actor: AgentActorView }) {
   const canNavigate = Boolean(snapshot.projectId && snapshot.workspaceId);
 
   return (
-    <span className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full bg-muted/60 px-2 py-0.5 text-xs text-muted-foreground">
+    // SPEC-2026-12-02 T2: the chip is metadata, not a pill control — no
+    // background fill, pill radius or padding. The outer comment card
+    // surface, the icon, the label and the snapshot navigation stay.
+    <span className="inline-flex max-w-full min-w-0 items-center gap-1 text-xs text-muted-foreground">
       <Link2 className="size-3 shrink-0" aria-hidden />
       {canNavigate ? (
         <button
           type="button"
           onClick={openSnapshot}
           aria-label={label}
-          className="flex min-h-[44px] max-w-[16rem] min-w-0 cursor-pointer items-center truncate rounded-sm text-left underline-offset-2 outline-none hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+          className="flex min-h-[44px] max-w-[16rem] min-w-0 cursor-pointer items-center truncate rounded-sm text-left outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
           title={label}
         >
           {label}

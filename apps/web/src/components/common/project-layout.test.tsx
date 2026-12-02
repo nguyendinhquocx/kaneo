@@ -1,18 +1,26 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ProjectLayout from "./project-layout";
 
 const locationPathname = vi.hoisted(() => vi.fn());
+const navigateSpy = vi.hoisted(() => vi.fn());
 const embeddedConfigMock = vi.hoisted(() => vi.fn());
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
-    t: (key: string) => (key === "mindMapPageTitle" ? "Mind Map" : key),
+    t: (key: string) =>
+      (
+        {
+          mindMapPageTitle: "Mind Map",
+          calendarPageTitle: "Calendar",
+          pageTitle: "Goals",
+        } as Record<string, string>
+      )[key] ?? key,
   }),
 }));
 
 vi.mock("@tanstack/react-router", () => ({
-  useNavigate: () => vi.fn(),
+  useNavigate: () => navigateSpy,
   useLocation: () => ({ pathname: locationPathname() }),
 }));
 
@@ -36,7 +44,13 @@ vi.mock("@/components/common/header/mobile-project-nav", () => ({
 }));
 
 vi.mock("@/components/common/header/project-crumb-select", () => ({
-  default: () => <div />,
+  default: (props: { onSelectProject?: (projectId: string) => void }) => (
+    <button
+      type="button"
+      data-testid="crumb-project"
+      onClick={() => props.onSelectProject?.("p-2")}
+    />
+  ),
 }));
 
 vi.mock("@/components/common/header/workspace-crumb-select", () => ({
@@ -84,6 +98,7 @@ vi.mock("@/hooks/use-project-websocket", () => ({
 afterEach(cleanup);
 
 beforeEach(() => {
+  navigateSpy.mockClear();
   embeddedConfigMock.mockReturnValue({
     data: { wisemapping: { enabled: true } },
     isSuccess: true,
@@ -171,5 +186,129 @@ describe("ProjectLayout mind map view", () => {
     expect(
       screen.getByRole("button", { name: "Mind Map" }),
     ).toBeInTheDocument();
+  });
+});
+
+describe("ProjectLayout goals/calendar views (SPEC-2026-12-02 T3/T4)", () => {
+  it("detects the goals route and shows the Goals tab", () => {
+    locationPathname.mockReturnValue(
+      "/dashboard/workspace/ws-1/project/p-1/goals",
+    );
+
+    render(
+      <ProjectLayout projectId="p-1" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+
+    expect(screen.getByTestId("mobile-nav-mock")).toHaveAttribute(
+      "data-active-view",
+      "goals",
+    );
+    const goalsTab = screen.getByRole("button", { name: "Goals" });
+    expect(goalsTab).toHaveAttribute("aria-current", "true");
+  });
+
+  it("detects the calendar route and shows the Calendar tab", () => {
+    locationPathname.mockReturnValue(
+      "/dashboard/workspace/ws-1/project/p-1/calendar",
+    );
+
+    render(
+      <ProjectLayout projectId="p-1" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+
+    expect(screen.getByTestId("mobile-nav-mock")).toHaveAttribute(
+      "data-active-view",
+      "calendar",
+    );
+    const calendarTab = screen.getByRole("button", { name: "Calendar" });
+    expect(calendarTab).toHaveAttribute("aria-current", "true");
+  });
+
+  it("orders the switcher tabs backlog -> tasks -> gantt -> docs -> mind map -> goals -> calendar", () => {
+    locationPathname.mockReturnValue(
+      "/dashboard/workspace/ws-1/project/p-1/board",
+    );
+
+    render(
+      <ProjectLayout projectId="p-1" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+
+    const switcher = screen.getByRole("button", {
+      name: "Goals",
+    }).parentElement as HTMLElement;
+    const order = [
+      "Backlog",
+      "Tasks",
+      "Gantt",
+      "Docs",
+      "Mind Map",
+      "Goals",
+      "Calendar",
+    ].map((name) => {
+      const tab = screen.getByRole("button", { name });
+      return [...switcher.children].indexOf(tab);
+    });
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(new Set(order).size).toBe(7);
+  });
+
+  it("keeps Docs across a project switch (list, never a stale document id)", () => {
+    locationPathname.mockReturnValue(
+      "/dashboard/workspace/ws-1/project/p-1/docs",
+    );
+
+    render(
+      <ProjectLayout projectId="p-1" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+
+    fireEvent.click(screen.getByTestId("crumb-project"));
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    const call = navigateSpy.mock.calls[0]?.[0] as {
+      to: string;
+      search: Record<string, unknown>;
+    };
+    expect(call.to).toContain("/docs");
+    expect(call.to).not.toContain("p-1");
+    expect(call.search).toEqual({});
+  });
+
+  it("keeps Goals across a project switch", () => {
+    locationPathname.mockReturnValue(
+      "/dashboard/workspace/ws-1/project/p-1/goals",
+    );
+
+    render(
+      <ProjectLayout projectId="p-1" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+
+    fireEvent.click(screen.getByTestId("crumb-project"));
+    const call = navigateSpy.mock.calls[0]?.[0] as { to: string };
+    expect(call.to).toContain("/goals");
+  });
+
+  it("keeps Calendar across a project switch", () => {
+    locationPathname.mockReturnValue(
+      "/dashboard/workspace/ws-1/project/p-1/calendar",
+    );
+
+    render(
+      <ProjectLayout projectId="p-1" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+
+    fireEvent.click(screen.getByTestId("crumb-project"));
+    const call = navigateSpy.mock.calls[0]?.[0] as { to: string };
+    expect(call.to).toContain("/calendar");
   });
 });

@@ -2487,6 +2487,7 @@
     "nextWeek": "Next week",
     "noteAria": "Open note details",
     "pageTitle": "Goals",
+    "workspaceScopeLabel": "전체 워크스페이스",
     "previousWeek": "Previous week",
     "sheet": {
       "completed": "done",
@@ -2534,6 +2535,7 @@
   "embedded": {
     "calendarPageTitle": "캘린더",
     "mindMapPageTitle": "마인드맵",
+    "projectNavigationLabel": "프로젝트 탐색",
     "loading": "불러오는 중...",
     "retry": "다시 시도",
     "reload": "새로 고침",

@@ -106,6 +106,38 @@ describe("AgentActorIdentity review hardening (R1/F5)", () => {
     ).toBe(true);
   });
 
+  it("renders the snapshot chip without pill background, radius or underline hover", () => {
+    const { container } = renderIdentity({
+      bindingAtCreation: {
+        taskId: "task-1",
+        taskNumber: 53,
+        taskTitle: "Letter quoc app",
+        projectId: "project-1",
+        workspaceId: "workspace-1",
+      },
+    });
+    const chipButton =
+      screen.getByRole<HTMLButtonElement>("button", {
+        name: /At comment time: #53/,
+      });
+    // SPEC-2026-12-02 T2: chip surface is bare metadata — no muted pill
+    // background, no pill radius, no underline hover cue on the button.
+    expect(chipButton.className).not.toContain("bg-muted");
+    expect(chipButton.className).not.toContain("rounded-full");
+    expect(chipButton.className).not.toContain("hover:underline");
+    expect(chipButton.className).not.toContain("underline-offset");
+    // Still a perceivable keyboard focus + hover cue via ring/text color.
+    expect(chipButton.className).toContain("focus-visible:ring-2");
+    expect(chipButton.className).toContain("hover:text-foreground");
+    expect(chipButton.className).toContain("min-h-[44px]");
+    // Outer comment card surface untouched: the identity wrapper keeps its
+    // own classes and the chip wrapper carries no background either.
+    const chipWrapper = chipButton.parentElement as HTMLElement;
+    expect(chipWrapper.className).not.toContain("bg-muted");
+    expect(chipWrapper.className).not.toContain("rounded-full");
+    expect(container).toBeTruthy();
+  });
+
   it("keeps a pathological host fully readable inside the open popover", () => {
     const longHost = `host-${"x".repeat(320)}`;
     renderIdentity({ hostId: longHost });

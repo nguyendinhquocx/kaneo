@@ -1,11 +1,13 @@
 import {
   CalendarDays,
+  Calendar,
   Check,
   FileText,
   Menu,
   Network,
   Plus,
   SquareKanban,
+  Target,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -21,12 +23,21 @@ import { cn } from "@/lib/cn";
 type MobileProjectNavProps = {
   workspaceId: string;
   projectId: string;
-  activeView: "backlog" | "board" | "gantt" | "docs" | "mindmap";
+  activeView:
+    | "backlog"
+    | "board"
+    | "gantt"
+    | "docs"
+    | "mindmap"
+    | "goals"
+    | "calendar";
   onSelectBoard: () => void;
   onSelectBacklog: () => void;
   onSelectGantt: () => void;
   onSelectDocs: () => void;
   onSelectMindMap: () => void;
+  onSelectGoals: () => void;
+  onSelectCalendar: () => void;
   showMindMap: boolean;
   onSelectProject: (projectId: string) => void;
   onAddProject: () => void;
@@ -49,11 +60,14 @@ export default function MobileProjectNav({
   onSelectGantt,
   onSelectDocs,
   onSelectMindMap,
+  onSelectGoals,
+  onSelectCalendar,
   showMindMap,
   onSelectProject,
   onAddProject,
 }: MobileProjectNavProps) {
   const { t } = useTranslation("embedded");
+  const { t: tGoals } = useTranslation("goals");
   const { data: projects = [] } = useGetProjects({ workspaceId });
 
   const views: Array<{
@@ -82,6 +96,18 @@ export default function MobileProjectNav({
       onSelect: onSelectMindMap,
     },
     { key: "docs", label: "Docs", icon: FileText, onSelect: onSelectDocs },
+    {
+      key: "goals",
+      label: tGoals("pageTitle"),
+      icon: Target,
+      onSelect: onSelectGoals,
+    },
+    {
+      key: "calendar",
+      label: t("calendarPageTitle"),
+      icon: Calendar,
+      onSelect: onSelectCalendar,
+    },
   ];
 
   return (
@@ -92,6 +118,7 @@ export default function MobileProjectNav({
             variant="ghost"
             size="icon-xs"
             className="size-7 border border-transparent pointer-coarse:size-11"
+            aria-label={t("projectNavigationLabel")}
           />
         }
       >
