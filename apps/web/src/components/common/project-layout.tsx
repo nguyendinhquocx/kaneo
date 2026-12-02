@@ -186,7 +186,7 @@ export default function ProjectLayout({
 
             <div className="h-4 w-px shrink-0 bg-border/80" />
 
-            <div className="hidden min-w-0 items-center gap-1 md:flex">
+            <div className="hidden min-w-0 items-center gap-1 md:flex [&>*]:min-w-0 [&>*]:shrink [&_span.truncate]:min-w-0">
               <WorkspaceCrumbSelect />
               <span className="text-foreground/30 text-xs">/</span>
               <ProjectCrumbSelect
