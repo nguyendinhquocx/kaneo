@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "spec": "SPEC-2026-12-02-kaneo-subtask-hide-follows-parent",
+  "wave": "subtask-hide-parent-r1",
+  "source_sha": "31ad505b105ae95fa6c7cb92f725d28296ad5165",
+  "base_source_sha": "0619ef40a2d4617c2ccf0a473e7eeeb685ef32f2",
+  "candidate_image": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-7d68e67d-subtask-hide-parent-r1@sha256:8219a13efc9f4c7f08c5d82e5bb70480b0889d8a80909835d9244d3c52bf74d2",
+  "candidate_manifest_digest": "sha256:8219a13efc9f4c7f08c5d82e5bb70480b0889d8a80909835d9244d3c52bf74d2",
+  "candidate_compose_sha256": "8c6ff20777788c48fa9067aa0e3c55c7515124954cc3cce89dec220ec5432333",
+  "source_archive_sha256": "16323f42f4f58534e379c3932a58e4dcb4eea685355f0f49ba42049ea5801b74",
+  "platform": "linux/amd64",
+  "dockerfile": "Dockerfile.kaneo",
+  "dirty_state": "Built from filtered git archive of committed source at 31ad505b (prior .wave-* bundles excluded).",
+  "build": {
+    "builder": "ProDesk native Docker Buildx",
+    "command": "docker buildx build --platform linux/amd64 --no-cache --push --label org.opencontainers.image.revision=31ad505b105ae95fa6c7cb92f725d28296ad5165 --label org.opencontainers.image.source=https://github.com/nguyendinhquocx/kaneo -f Dockerfile.kaneo -t ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-7d68e67d-subtask-hide-parent-r1 .",
+    "result": "PASS; GHCR index digest sha256:8219a13efc9f4c7f08c5d82e5bb70480b0889d8a80909835d9244d3c52bf74d2 verified by pull on ProDesk; image revision label matches full source SHA 31ad505b105ae95fa6c7cb92f725d28296ad5165 (amd64).",
+    "github_actions": "Not used; native ProDesk Buildx lane per prior reviewed waves.",
+    "docker_scout": "not run"
+  },
+  "verify": [
+    "API integration 35 files/408 tests PASS; API unit 42 files/264 tests PASS; API build PASS (commit 7d68e67d).",
+    "Integration expectations updated: planned-parent child and archived-parent child both projected isSubtask=true; previews for non-board-visible parents stay null.",
+    "Production H7 drift/preflight PASS via PLAN PASS: current image/compose/wrapper/source identity matched, schema head 0059 unchanged, latest backup receipt verified.",
+    "Owner UAT for this behavior change remains pending after activation."
+  ],
+  "migration_head_before": {
+    "id": 62,
+    "count": 62,
+    "tag": "0059_agent_session_presence_delivery_version",
+    "hash": "1e855187a0a401d2b508edbc84c5ea0ddf0d417611f7e797e900838f3f2f4544"
+  },
+  "migration_head_after_expected": {
+    "id": 62,
+    "count": 62,
+    "tag": "0059_agent_session_presence_delivery_version",
+    "hash": "1e855187a0a401d2b508edbc84c5ea0ddf0d417611f7e797e900838f3f2f4544"
+  },
+  "deployment_lane": "R10 guarded no-R2 wave. Previous image ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-0619ef40-notifications-nav-r1@sha256:d3688955c88e106b1058cc139c014be2c5231da4f40877836ad780809f7f7f4d; new source 31ad505b105ae95fa6c7cb92f725d28296ad5165; candidate Compose 8c6ff20777788c48fa9067aa0e3c55c7515124954cc3cce89dec220ec5432333. Plan verified host metadata/current backup identity/freshness, candidate label, and unchanged schema before apply; encrypted local pre/post snapshots only; no R2 mirror.",
+  "rollback": {
+    "image": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-0619ef40-notifications-nav-r1@sha256:d3688955c88e106b1058cc139c014be2c5231da4f40877836ad780809f7f7f4d",
+    "compose_sha256": "650f378742126cc462e79141f7ba25a71988f15c76d37edda0684cd31032fe14",
+    "note": "Migration head unchanged. Roll back to the exact live notifications-nav-r1 image/Compose pair only after candidate health/compatibility review; never overwrite production data."
+  }
+}
