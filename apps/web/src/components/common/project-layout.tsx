@@ -1,14 +1,14 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
-  CalendarDays,
   Calendar,
+  CalendarDays,
   FileText,
   Network,
   SquareKanban,
   SquircleDashed,
   Target,
 } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import MobileProjectNav from "@/components/common/header/mobile-project-nav";
 import ProjectCrumbSelect from "@/components/common/header/project-crumb-select";
@@ -65,6 +65,7 @@ export default function ProjectLayout({
     embeddedServicesLoaded && embeddedServices?.wisemapping?.enabled === true;
   const [isCreateProjectModalOpen, setIsCreateProjectModalOpen] =
     useState(false);
+  const activeViewTabRef = useRef<HTMLButtonElement>(null);
 
   useProjectWebSocket(projectId);
 
@@ -83,6 +84,17 @@ export default function ProjectLayout({
               : location.pathname.includes("/calendar")
                 ? "calendar"
                 : "board");
+
+  // Project switches can retain the current view, so projectId must also
+  // retrigger the reveal even when resolvedView itself stays unchanged.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: project changes need to reveal the same active tab again.
+  useEffect(() => {
+    if (!showViewSwitcher) return;
+    activeViewTabRef.current?.scrollIntoView?.({
+      block: "nearest",
+      inline: "nearest",
+    });
+  }, [resolvedView, projectId, showViewSwitcher]);
 
   const handleNavigateToBacklog = () => {
     navigate({
@@ -218,15 +230,16 @@ export default function ProjectLayout({
 
             {showViewSwitcher && (
               // SPEC-2026-12-02 T3: only this view-navigation area scrolls
-              // horizontally when the tabs outgrow the header; keyboard
-              // focus/active tabs scroll into view (native focus behavior)
-              // and breadcrumb/headerActions are never overlapped.
+              // horizontally when the tabs outgrow the header. The active tab
+              // scrolls into view on direct URL/reload/project switch too;
+              // breadcrumb/headerActions never overlap the view strip.
               <div className="hidden h-8 max-w-full min-w-0 items-center gap-0.5 overflow-x-auto overflow-y-hidden rounded-lg border border-border/80 bg-background p-0.5 md:inline-flex">
                 <Button
                   variant={resolvedView === "backlog" ? "secondary" : "ghost"}
                   aria-current={resolvedView === "backlog" ? "true" : undefined}
                   size="xs"
                   onClick={handleNavigateToBacklog}
+                  ref={resolvedView === "backlog" ? activeViewTabRef : null}
                   className={cn(
                     "h-6 gap-1.5 rounded-md px-2 text-xs",
                     resolvedView !== "backlog" && "text-muted-foreground",
@@ -240,6 +253,7 @@ export default function ProjectLayout({
                   aria-current={resolvedView === "board" ? "true" : undefined}
                   size="xs"
                   onClick={handleNavigateToBoard}
+                  ref={resolvedView === "board" ? activeViewTabRef : null}
                   className={cn(
                     "h-6 gap-1.5 rounded-md px-2 text-xs",
                     resolvedView !== "board" && "text-muted-foreground",
@@ -253,6 +267,7 @@ export default function ProjectLayout({
                   aria-current={resolvedView === "gantt" ? "true" : undefined}
                   size="xs"
                   onClick={handleNavigateToGantt}
+                  ref={resolvedView === "gantt" ? activeViewTabRef : null}
                   className={cn(
                     "h-6 gap-1.5 rounded-md px-2 text-xs",
                     resolvedView !== "gantt" && "text-muted-foreground",
@@ -266,6 +281,7 @@ export default function ProjectLayout({
                   aria-current={resolvedView === "docs" ? "true" : undefined}
                   size="xs"
                   onClick={handleNavigateToDocs}
+                  ref={resolvedView === "docs" ? activeViewTabRef : null}
                   className={cn(
                     "h-6 gap-1.5 rounded-md px-2 text-xs",
                     resolvedView !== "docs" && "text-muted-foreground",
@@ -282,6 +298,7 @@ export default function ProjectLayout({
                     }
                     size="xs"
                     onClick={handleNavigateToMindMap}
+                    ref={resolvedView === "mindmap" ? activeViewTabRef : null}
                     className={cn(
                       "h-6 gap-1.5 rounded-md px-2 text-xs",
                       resolvedView !== "mindmap" && "text-muted-foreground",
@@ -296,6 +313,7 @@ export default function ProjectLayout({
                   aria-current={resolvedView === "goals" ? "true" : undefined}
                   size="xs"
                   onClick={handleNavigateToGoals}
+                  ref={resolvedView === "goals" ? activeViewTabRef : null}
                   className={cn(
                     "h-6 gap-1.5 rounded-md px-2 text-xs",
                     resolvedView !== "goals" && "text-muted-foreground",
@@ -305,14 +323,13 @@ export default function ProjectLayout({
                   {tGoals("pageTitle")}
                 </Button>
                 <Button
-                  variant={
-                    resolvedView === "calendar" ? "secondary" : "ghost"
-                  }
+                  variant={resolvedView === "calendar" ? "secondary" : "ghost"}
                   aria-current={
                     resolvedView === "calendar" ? "true" : undefined
                   }
                   size="xs"
                   onClick={handleNavigateToCalendar}
+                  ref={resolvedView === "calendar" ? activeViewTabRef : null}
                   className={cn(
                     "h-6 gap-1.5 rounded-md px-2 text-xs",
                     resolvedView !== "calendar" && "text-muted-foreground",

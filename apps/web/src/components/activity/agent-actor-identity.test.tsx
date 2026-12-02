@@ -2,9 +2,11 @@
 // trigger and the snapshot chip are ~44px touch targets, and the accessible
 // (and visible) identity carries the FULL host — a long session title may
 // truncate, but it can never push the host out of the row or the a11y name.
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import AgentActorIdentity from "./agent-actor-identity";
+
+const navigateSpy = vi.hoisted(() => vi.fn());
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -43,7 +45,7 @@ vi.mock("@/components/ui/popover", () => ({
 }));
 
 vi.mock("@tanstack/react-router", () => ({
-  useNavigate: () => vi.fn(),
+  useNavigate: () => navigateSpy,
 }));
 
 vi.mock("@/lib/toast", () => ({
@@ -106,7 +108,8 @@ describe("AgentActorIdentity review hardening (R1/F5)", () => {
     ).toBe(true);
   });
 
-  it("renders the snapshot chip without pill background, radius or underline hover", () => {
+  it("renders the snapshot chip without pill surface/padding and keeps snapshot navigation", () => {
+    navigateSpy.mockClear();
     const { container } = renderIdentity({
       bindingAtCreation: {
         taskId: "task-1",
@@ -116,14 +119,14 @@ describe("AgentActorIdentity review hardening (R1/F5)", () => {
         workspaceId: "workspace-1",
       },
     });
-    const chipButton =
-      screen.getByRole<HTMLButtonElement>("button", {
-        name: /At comment time: #53/,
-      });
+    const chipButton = screen.getByRole<HTMLButtonElement>("button", {
+      name: /At comment time: #53/,
+    });
     // SPEC-2026-12-02 T2: chip surface is bare metadata — no muted pill
     // background, no pill radius, no underline hover cue on the button.
     expect(chipButton.className).not.toContain("bg-muted");
     expect(chipButton.className).not.toContain("rounded-full");
+    expect(chipButton.className).not.toMatch(/(?:^|\s)px-/);
     expect(chipButton.className).not.toContain("hover:underline");
     expect(chipButton.className).not.toContain("underline-offset");
     // Still a perceivable keyboard focus + hover cue via ring/text color.
@@ -135,6 +138,17 @@ describe("AgentActorIdentity review hardening (R1/F5)", () => {
     const chipWrapper = chipButton.parentElement as HTMLElement;
     expect(chipWrapper.className).not.toContain("bg-muted");
     expect(chipWrapper.className).not.toContain("rounded-full");
+    expect(chipWrapper.className).not.toMatch(/(?:^|\s)px-/);
+
+    fireEvent.click(chipButton);
+    expect(navigateSpy).toHaveBeenCalledWith({
+      to: "/dashboard/workspace/$workspaceId/project/$projectId/task/$taskId",
+      params: {
+        workspaceId: "workspace-1",
+        projectId: "project-1",
+        taskId: "task-1",
+      },
+    });
     expect(container).toBeTruthy();
   });
 

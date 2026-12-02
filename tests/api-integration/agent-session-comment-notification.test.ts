@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const notificationInjector = vi.hoisted(() => ({
   failTypes: null as null | string[],
+  failUserIds: null as null | string[],
 }));
 
 vi.mock(
@@ -25,11 +26,14 @@ vi.mock(
         ...args: Parameters<typeof actual.default>
       ): Promise<Awaited<ReturnType<typeof actual.default>>> => {
         if (
-          notificationInjector.failTypes !== null &&
-          args[0].type !== undefined &&
-          notificationInjector.failTypes.includes(args[0].type as string)
+          (notificationInjector.failTypes !== null &&
+            args[0].type !== undefined &&
+            notificationInjector.failTypes.includes(args[0].type as string)) ||
+          notificationInjector.failUserIds?.includes(args[0].userId)
         ) {
-          throw new Error(`injected notification failure: ${args[0].type}`);
+          throw new Error(
+            `injected notification failure for ${args[0].userId} (${args[0].type})`,
+          );
         }
         return actual.default(...args);
       },
@@ -49,7 +53,7 @@ import {
 
 const HOST_ID = "notify-host";
 
-async function seedPrincipal(userId: string, title = "") {
+async function seedPrincipal(userId: string, _title = "") {
   const [principal] = await db
     .insert(schema.agentPrincipalTable)
     .values({
@@ -78,12 +82,7 @@ async function seedFreshPresence(input: {
   await db
     .update(schema.agentSessionPresenceTable)
     .set({ lastSeenAt: new Date() })
-    .where(
-      eq(
-        schema.agentSessionPresenceTable.sessionId,
-        input.sessionId,
-      ),
-    );
+    .where(eq(schema.agentSessionPresenceTable.sessionId, input.sessionId));
 }
 
 async function createTask(
@@ -173,6 +172,7 @@ describe("SPEC-2026-12-02 T1: agent comment notifications", () => {
   beforeEach(async () => {
     await resetTestDatabase();
     notificationInjector.failTypes = null;
+    notificationInjector.failUserIds = null;
   });
 
   it("notifies a different-account assignee with membership + read with exactly one task_comment", async () => {
@@ -183,12 +183,10 @@ describe("SPEC-2026-12-02 T1: agent comment notifications", () => {
     // Assignee must belong to the TARGET workspace, not a second one.
     await db
       .delete(schema.workspaceUserTable)
-      .where(
-        eq(schema.workspaceUserTable.workspaceId, assignee.workspace.id),
-      );
-    await db.delete(schema.workspaceTable).where(
-      eq(schema.workspaceTable.id, assignee.workspace.id),
-    );
+      .where(eq(schema.workspaceUserTable.workspaceId, assignee.workspace.id));
+    await db
+      .delete(schema.workspaceTable)
+      .where(eq(schema.workspaceTable.id, assignee.workspace.id));
     await addMembership(owner.workspace.id, assignee.user.id, "member");
     const { project } = await createProjectFixture({
       workspaceId: owner.workspace.id,
@@ -410,11 +408,7 @@ describe("SPEC-2026-12-02 T1: agent comment notifications", () => {
     const adminNoMembership = await createBareUser("admin", "Global Admin");
     // Global admin WITH a membership row.
     const adminWithMembership = await createBareUser("admin", "Global Member");
-    await addMembership(
-      owner.workspace.id,
-      adminWithMembership.id,
-      "member",
-    );
+    await addMembership(owner.workspace.id, adminWithMembership.id, "member");
     const { project } = await createProjectFixture({
       workspaceId: owner.workspace.id,
     });
@@ -438,11 +432,47 @@ describe("SPEC-2026-12-02 T1: agent comment notifications", () => {
     expect(response.status).toBe(200);
 
     expect(await notificationsFor(adminNoMembership.id)).toHaveLength(0);
-    const memberNotifications = await notificationsFor(
-      adminWithMembership.id,
-    );
+    const memberNotifications = await notificationsFor(adminWithMembership.id);
     expect(memberNotifications).toHaveLength(1);
     expect(memberNotifications[0]?.type).toBe("task_mention");
+  });
+
+  it("skips a recipient whose workspace membership was removed before comment time", async () => {
+    const owner = await createWorkspaceMember({ role: "admin" });
+    const removed = await createWorkspaceMember();
+    await addMembership(owner.workspace.id, removed.user.id, "member");
+    const { project } = await createProjectFixture({
+      workspaceId: owner.workspace.id,
+    });
+    const task = await createTask(project.id, "Removed membership", 1);
+
+    const principal = await seedPrincipal(owner.user.id);
+    await seedFreshPresence({
+      userId: owner.user.id,
+      sessionId: "notify-session-removed-member",
+      agentPrincipalId: principal.id,
+    });
+    // Recipient was a workspace member, then left/was removed before this
+    // comment. Mention IDs themselves do not preserve old access.
+    await db
+      .delete(schema.workspaceUserTable)
+      .where(
+        and(
+          eq(schema.workspaceUserTable.workspaceId, owner.workspace.id),
+          eq(schema.workspaceUserTable.userId, removed.user.id),
+        ),
+      );
+    mockAuthenticatedSession(owner.user);
+    const { app } = createApp();
+
+    const response = await postAgentComment(
+      app,
+      task.id,
+      "notify-session-removed-member",
+      `${mention(removed.user.id)} removed recipient`,
+    );
+    expect(response.status).toBe(200);
+    expect(await notificationsFor(removed.user.id)).toHaveLength(0);
   });
 
   it("skips members whose custom role lacks effective task:read", async () => {
@@ -451,11 +481,7 @@ describe("SPEC-2026-12-02 T1: agent comment notifications", () => {
     await db
       .delete(schema.workspaceUserTable)
       .where(eq(schema.workspaceUserTable.userId, restricted.user.id));
-    await addMembership(
-      owner.workspace.id,
-      restricted.user.id,
-      "no-read-role",
-    );
+    await addMembership(owner.workspace.id, restricted.user.id, "no-read-role");
     await db.insert(schema.workspaceRoleTable).values({
       workspaceId: owner.workspace.id,
       role: "no-read-role",
@@ -512,6 +538,17 @@ describe("SPEC-2026-12-02 T1: agent comment notifications", () => {
     mockAuthenticatedSession(owner.user);
     const { app } = createApp();
 
+    // Different-account assignee path -> task_comment is suppressed.
+    const assigneeResponse = await postAgentComment(
+      app,
+      task.id,
+      "notify-session-8",
+      "Assignee comment with preference off",
+    );
+    expect(assigneeResponse.status).toBe(200);
+    expect(await notificationsFor(assignee.user.id)).toHaveLength(0);
+
+    // Mention path -> task_mention uses the SAME taskCommentEnabled switch.
     const mentionResponse = await postAgentComment(
       app,
       task.id,
@@ -675,9 +712,7 @@ describe("SPEC-2026-12-02 T1: agent comment notifications", () => {
     expect(
       assigneeNotifications.every((row) => row.type === "task_comment"),
     ).toBe(true);
-    expect(
-      new Set(assigneeNotifications.map((row) => row.id)).size,
-    ).toBe(2);
+    expect(new Set(assigneeNotifications.map((row) => row.id)).size).toBe(2);
   });
 
   it("keeps notifications for independent comments independent", async () => {
@@ -778,6 +813,24 @@ describe("SPEC-2026-12-02 T1: agent comment notifications", () => {
       .where(and(eq(schema.notificationTable.userId, owner.user.id)));
     expect(ownerNotifications).toHaveLength(0);
 
+    // Also cover a truly empty title, not only a non-empty title that
+    // normalizes to empty, plus a title longer than the 120-character clamp.
+    const emptyPrincipal = await seedPrincipal(owner.user.id);
+    await seedFreshPresence({
+      userId: owner.user.id,
+      sessionId: "notify-session-16",
+      agentPrincipalId: emptyPrincipal.id,
+      title: "",
+    });
+    const longPrincipal = await seedPrincipal(owner.user.id);
+    const longTitle = "Long title ".repeat(20);
+    await seedFreshPresence({
+      userId: owner.user.id,
+      sessionId: "notify-session-17",
+      agentPrincipalId: longPrincipal.id,
+      title: longTitle,
+    });
+
     // The owner account IS the agent account here, so route the check
     // through an assignee instead: rebuild expectations via a fresh
     // assignee notification.
@@ -801,17 +854,36 @@ describe("SPEC-2026-12-02 T1: agent comment notifications", () => {
       "Assignee newline name",
     );
     expect(newlineAssignee.status).toBe(200);
+    const emptyTitleAssignee = await postAgentComment(
+      app,
+      task.id,
+      "notify-session-16",
+      "Assignee truly empty title",
+    );
+    expect(emptyTitleAssignee.status).toBe(200);
+    const longTitleAssignee = await postAgentComment(
+      app,
+      task.id,
+      "notify-session-17",
+      "Assignee clamped title",
+    );
+    expect(longTitleAssignee.status).toBe(200);
 
     const assigneeNotifications = await notificationsFor(assignee.user.id);
-    expect(assigneeNotifications).toHaveLength(2);
+    expect(assigneeNotifications).toHaveLength(4);
     const names = assigneeNotifications.map(
       (row) => (row.eventData as Record<string, unknown>).commenterName,
     );
-    expect(names).toContain(`Pi agent · ${HOST_ID}`);
+    expect(
+      names.filter((name) => name === `Pi agent · ${HOST_ID}`),
+    ).toHaveLength(2);
     expect(names).toContain(`Line one Line two with tabs · ${HOST_ID}`);
+    expect(names).toContain(`${longTitle.slice(0, 120)} · ${HOST_ID}`);
     const serialized = JSON.stringify(assigneeNotifications);
     expect(serialized).not.toContain("notify-session-12");
     expect(serialized).not.toContain("notify-session-13");
+    expect(serialized).not.toContain("notify-session-16");
+    expect(serialized).not.toContain("notify-session-17");
   });
 
   it("never fails the committed comment when notification creation throws", async () => {
@@ -854,18 +926,16 @@ describe("SPEC-2026-12-02 T1: agent comment notifications", () => {
     expect(await notificationsFor(assignee.user.id)).toHaveLength(0);
   });
 
-  it("isolates a failing recipient so other recipients still get their notification", async () => {
+  it("isolates a failing mention recipient so a later valid recipient still gets notified", async () => {
     const owner = await createWorkspaceMember({ role: "admin" });
-    const mentioned = await createWorkspaceMember();
-    await addMembership(owner.workspace.id, mentioned.user.id, "member");
+    const failingRecipient = await createWorkspaceMember();
+    const validRecipient = await createWorkspaceMember();
+    await addMembership(owner.workspace.id, failingRecipient.user.id, "member");
+    await addMembership(owner.workspace.id, validRecipient.user.id, "member");
     const { project } = await createProjectFixture({
       workspaceId: owner.workspace.id,
     });
-    const task = await createTask(
-      project.id,
-      "Per-recipient isolation",
-      1,
-    );
+    const task = await createTask(project.id, "Per-recipient isolation", 1);
 
     const principal = await seedPrincipal(owner.user.id);
     await seedFreshPresence({
@@ -876,16 +946,19 @@ describe("SPEC-2026-12-02 T1: agent comment notifications", () => {
     mockAuthenticatedSession(owner.user);
     const { app } = createApp();
 
-    // task_comment fails (assignee path) while task_mention succeeds
-    // (mention recipient): the mention bell must survive.
-    notificationInjector.failTypes = ["task_comment"];
+    // The first mention recipient fails inside createNotification. The
+    // following distinct recipient must still be processed and notified.
+    notificationInjector.failUserIds = [failingRecipient.user.id];
     const response = await postAgentComment(
       app,
       task.id,
       "notify-session-15",
-      `${mention(mentioned.user.id)} half-broken fan-out`,
+      `${mention(failingRecipient.user.id)} then ${mention(validRecipient.user.id)} independent fan-out`,
     );
     expect(response.status).toBe(200);
-    expect(await notificationsFor(mentioned.user.id)).toHaveLength(1);
+    expect(await notificationsFor(failingRecipient.user.id)).toHaveLength(0);
+    const validNotifications = await notificationsFor(validRecipient.user.id);
+    expect(validNotifications).toHaveLength(1);
+    expect(validNotifications[0]?.type).toBe("task_mention");
   });
 });

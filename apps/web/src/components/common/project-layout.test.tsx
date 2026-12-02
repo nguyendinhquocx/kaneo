@@ -4,17 +4,18 @@ import ProjectLayout from "./project-layout";
 
 const locationPathname = vi.hoisted(() => vi.fn());
 const navigateSpy = vi.hoisted(() => vi.fn());
+const scrollIntoViewSpy = vi.hoisted(() => vi.fn());
 const embeddedConfigMock = vi.hoisted(() => vi.fn());
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
     t: (key: string) =>
       (
-        {
+        ({
           mindMapPageTitle: "Mind Map",
           calendarPageTitle: "Calendar",
           pageTitle: "Goals",
-        } as Record<string, string>
+        }) as Record<string, string>
       )[key] ?? key,
   }),
 }));
@@ -95,9 +96,29 @@ vi.mock("@/hooks/use-project-websocket", () => ({
   useProjectWebSocket: () => {},
 }));
 
-afterEach(cleanup);
+let originalScrollIntoView:
+  | typeof HTMLElement.prototype.scrollIntoView
+  | undefined;
+
+afterEach(() => {
+  cleanup();
+  if (originalScrollIntoView) {
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      value: originalScrollIntoView,
+    });
+  } else {
+    Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+  }
+  scrollIntoViewSpy.mockClear();
+});
 
 beforeEach(() => {
+  originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+    configurable: true,
+    value: scrollIntoViewSpy,
+  });
   navigateSpy.mockClear();
   embeddedConfigMock.mockReturnValue({
     data: { wisemapping: { enabled: true } },
@@ -190,6 +211,55 @@ describe("ProjectLayout mind map view", () => {
 });
 
 describe("ProjectLayout goals/calendar views (SPEC-2026-12-02 T3/T4)", () => {
+  it("scrolls the active Goals/Calendar tab into view on direct route load", () => {
+    for (const view of ["goals", "calendar"] as const) {
+      scrollIntoViewSpy.mockClear();
+      locationPathname.mockReturnValue(
+        `/dashboard/workspace/ws-1/project/p-1/${view}`,
+      );
+
+      const { unmount } = render(
+        <ProjectLayout projectId="p-1" workspaceId="ws-1">
+          <div>content</div>
+        </ProjectLayout>,
+      );
+
+      const label = view === "goals" ? "Goals" : "Calendar";
+      expect(screen.getByRole("button", { name: label })).toHaveAttribute(
+        "aria-current",
+        "true",
+      );
+      expect(scrollIntoViewSpy).toHaveBeenCalledWith({
+        block: "nearest",
+        inline: "nearest",
+      });
+      unmount();
+    }
+  });
+
+  it("reveals the active tab again when a project switch keeps the same view", () => {
+    locationPathname.mockReturnValue(
+      "/dashboard/workspace/ws-1/project/p-1/goals",
+    );
+
+    const { rerender } = render(
+      <ProjectLayout projectId="p-1" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+    expect(scrollIntoViewSpy).toHaveBeenCalledTimes(1);
+
+    locationPathname.mockReturnValue(
+      "/dashboard/workspace/ws-1/project/p-2/goals",
+    );
+    rerender(
+      <ProjectLayout projectId="p-2" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+    expect(scrollIntoViewSpy).toHaveBeenCalledTimes(2);
+  });
+
   it("detects the goals route and shows the Goals tab", () => {
     locationPathname.mockReturnValue(
       "/dashboard/workspace/ws-1/project/p-1/goals",
