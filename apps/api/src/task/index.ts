@@ -21,6 +21,11 @@ import {
 import { taskSchema } from "../schemas";
 import { hasShareUploadCleanupMarker } from "../share/resolve-share-link";
 import {
+  agentHiddenNotFound,
+  getEffectivelyHiddenTaskIdsInProject,
+  isTaskEffectivelyAgentHidden,
+} from "./agent-hidden-visibility";
+import {
   assertTaskImageKeyMatchesContext,
   createTaskImageUploadUrl,
   isImageContentType,
@@ -134,9 +139,58 @@ const task = new Hono<{
       const { projectId } = c.req.valid("param");
       const filters = c.req.valid("query") || {};
 
-      const tasks = await getTasks(projectId, filters);
+      // SPEC-2026-12-02-kaneo-agent-hidden-context-items: agent audiences
+      // (any API-key caller) never see hidden branches, their previews, or
+      // the raw flag — exclusion happens inside the query so counts and
+      // pagination cannot leak hidden rows either. Workspace humans keep
+      // full rows plus the effective marker state.
+      const hidden = await getEffectivelyHiddenTaskIdsInProject(projectId);
+      const excludeIds =
+        hidden.size > 0 && requestActorIsAgent(c) ? [...hidden] : [];
+      const tasks = await getTasks(projectId, {
+        ...filters,
+        excludeTaskIds: excludeIds,
+      });
 
-      return c.json(tasks);
+      if (requestActorIsAgent(c)) {
+        const data = tasks.data;
+        const stripTask = (task: Record<string, unknown>) => {
+          const { agentHidden: _agentHidden, ...rest } = task;
+          void _agentHidden;
+          return rest;
+        };
+        return c.json({
+          ...tasks,
+          data: {
+            ...data,
+            columns: data.columns.map((column) => ({
+              ...column,
+              tasks: column.tasks.map(stripTask),
+            })),
+            archivedTasks: data.archivedTasks.map(stripTask),
+            plannedTasks: data.plannedTasks.map(stripTask),
+          },
+        });
+      }
+
+      const annotate = (task: Record<string, unknown>) => ({
+        ...task,
+        effectiveAgentHidden:
+          Boolean(task.agentHidden) || hidden.has(String(task.id)),
+      });
+      const data = tasks.data;
+      return c.json({
+        ...tasks,
+        data: {
+          ...data,
+          columns: data.columns.map((column) => ({
+            ...column,
+            tasks: column.tasks.map(annotate),
+          })),
+          archivedTasks: data.archivedTasks.map(annotate),
+          plannedTasks: data.plannedTasks.map(annotate),
+        },
+      });
     },
   )
   .patch(
@@ -314,7 +368,22 @@ const task = new Hono<{
 
       const task = await getTask(id);
 
-      return c.json(task);
+      // SPEC-2026-12-02-kaneo-agent-hidden-context-items: an effectively
+      // hidden task is a generic 404 for agent audiences; humans get the
+      // marker state instead.
+      if (requestActorIsAgent(c)) {
+        if (task.agentHidden || (await isTaskEffectivelyAgentHidden(id))) {
+          throw agentHiddenNotFound();
+        }
+        const { agentHidden: _agentHidden, ...rest } = task;
+        void _agentHidden;
+        return c.json(rest);
+      }
+      return c.json({
+        ...task,
+        effectiveAgentHidden:
+          task.agentHidden || (await isTaskEffectivelyAgentHidden(id)),
+      });
     },
   )
   .put(

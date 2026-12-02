@@ -4,6 +4,10 @@ import * as v from "valibot";
 import db from "../database";
 import { subscribeToEvent } from "../events";
 import {
+  agentHiddenNotFound,
+  isTaskEffectivelyAgentHidden,
+} from "../task/agent-hidden-visibility";
+import {
   assertCommentMutationGuard,
   phaseCardTaskGuard,
   requestActorIsAgent,
@@ -42,10 +46,19 @@ const activity = new Hono<{
     workspaceAccess.fromTaskId(),
     async (c) => {
       const { taskId } = c.req.valid("param");
-      const activities = await getActivities(taskId, {
-        userId: c.get("userId"),
-        apiKey: c.get("apiKey"),
-      });
+      const actorIsAgent = requestActorIsAgent(c);
+      const taskHidden = await isTaskEffectivelyAgentHidden(taskId);
+      // SPEC-2026-12-02-kaneo-agent-hidden-context-items: direct agent read
+      // of a hidden card is a generic 404, not an empty feed.
+      if (actorIsAgent && taskHidden) throw agentHiddenNotFound();
+      const activities = await getActivities(
+        taskId,
+        {
+          userId: c.get("userId"),
+          apiKey: c.get("apiKey"),
+        },
+        { actorIsAgent, parentTaskEffectivelyHidden: taskHidden },
+      );
       return c.json(activities);
     },
   )

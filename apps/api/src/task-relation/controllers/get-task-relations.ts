@@ -48,6 +48,7 @@ async function getTaskRelations(taskId: string, workspaceId: string) {
       userId: string | null;
       workMarkerCounts: TaskMarkerCounts;
       assigneeName: string | null;
+      agentHidden?: boolean;
     }
   >();
 
@@ -64,6 +65,9 @@ async function getTaskRelations(taskId: string, workspaceId: string) {
         position: taskTable.position,
         userId: taskTable.userId,
         workMarkerCounts: taskTable.workMarkerCounts,
+        // SPEC-2026-12-02-kaneo-agent-hidden-context-items: workspace-human
+        // routes project visibility; agent routes drop hidden endpoints.
+        agentHidden: taskTable.agentHidden,
         assigneeName: userTable.name,
       })
       .from(taskTable)

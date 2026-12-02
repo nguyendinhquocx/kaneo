@@ -2,6 +2,10 @@ import { and, eq, inArray } from "drizzle-orm";
 import type { Context, Next } from "hono";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
+import {
+  getEffectivelyHiddenTaskIds,
+  isTaskEffectivelyAgentHidden,
+} from "../task/agent-hidden-visibility";
 import { validateWorkspaceAccess } from "./validate-workspace-access";
 
 type WorkspaceIdSource =
@@ -53,6 +57,12 @@ export function workspaceAccessMiddleware(
     }
 
     let workspaceId: string | null = null;
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: when the workspace
+    // resolves through a task-anchored resource, remember the task id so
+    // agent (API-key) callers can be handed a generic 404 for effectively
+    // hidden targets. Human browser sessions are never filtered here.
+    let anchorTaskId: string | null = null;
+    let anchorTaskIds: string[] | null = null;
 
     for (const source of config.sources) {
       if (source.type === "query") {
@@ -70,7 +80,9 @@ export function workspaceAccessMiddleware(
         const id =
           c.req.param(source.idKey) || c.req.query(source.idKey) || idFromBody;
         if (typeof id === "string" && id) {
-          workspaceId = await lookupWorkspaceId(source.resource, id);
+          const anchor = await lookupWorkspaceAnchor(source.resource, id);
+          workspaceId = anchor.workspaceId;
+          anchorTaskId = anchor.taskId;
         }
       } else if (source.type === "lookupTasks") {
         const body = await readJsonObjectBody(c);
@@ -80,7 +92,9 @@ export function workspaceAccessMiddleware(
           taskIds.length > 0 &&
           taskIds.every((id): id is string => typeof id === "string" && !!id)
         ) {
-          workspaceId = await lookupWorkspaceIdForTasks(taskIds);
+          const anchor = await lookupWorkspaceIdForTasks(taskIds);
+          workspaceId = anchor.workspaceId;
+          anchorTaskIds = anchor.taskIds;
         }
       }
 
@@ -98,6 +112,25 @@ export function workspaceAccessMiddleware(
     const apiKey = c.get("apiKey");
     const apiKeyId = apiKey?.id;
 
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: every API-key
+    // caller is an agent audience (`requestActorIsAgent` is authority).
+    // Reads AND writes anchored to an effectively hidden task return a
+    // generic 404 — including execution, schedule, activity, comment,
+    // time-entry and label surfaces reached through the hidden task.
+    if (apiKey) {
+      if (anchorTaskId) {
+        if (await isTaskEffectivelyAgentHidden(anchorTaskId)) {
+          throw new HTTPException(404, { message: "Not found" });
+        }
+      }
+      if (anchorTaskIds && anchorTaskIds.length > 0) {
+        const hidden = await getEffectivelyHiddenTaskIds(anchorTaskIds);
+        if (anchorTaskIds.some((id) => hidden.has(id))) {
+          throw new HTTPException(404, { message: "Not found" });
+        }
+      }
+    }
+
     await validateWorkspaceAccess(userId, workspaceId, apiKeyId);
 
     c.set("workspaceId", workspaceId);
@@ -108,7 +141,7 @@ export function workspaceAccessMiddleware(
 
 async function lookupWorkspaceIdForTasks(
   taskIds: string[],
-): Promise<string | null> {
+): Promise<{ workspaceId: string | null; taskIds: string[] }> {
   const uniqueTaskIds = [...new Set(taskIds)];
   const rows = await db
     .select({ workspaceId: schema.projectTable.workspaceId })
@@ -120,12 +153,16 @@ async function lookupWorkspaceIdForTasks(
     .where(inArray(schema.taskTable.id, uniqueTaskIds));
 
   const workspaceIds = [...new Set(rows.map((row) => row.workspaceId))];
-  return rows.length === uniqueTaskIds.length && workspaceIds.length === 1
-    ? (workspaceIds[0] ?? null)
-    : null;
+  return {
+    workspaceId:
+      rows.length === uniqueTaskIds.length && workspaceIds.length === 1
+        ? (workspaceIds[0] ?? null)
+        : null,
+    taskIds: uniqueTaskIds,
+  };
 }
 
-async function lookupWorkspaceId(
+async function lookupWorkspaceAnchor(
   resource:
     | "project"
     | "task"
@@ -141,7 +178,8 @@ async function lookupWorkspaceId(
     | "goalCheckin"
     | "documentComment",
   id: string,
-): Promise<string | null> {
+): Promise<{ workspaceId: string | null; taskId: string | null }> {
+  const notTaskAnchored = { taskId: null };
   try {
     switch (resource) {
       case "project": {
@@ -150,7 +188,7 @@ async function lookupWorkspaceId(
           .from(schema.projectTable)
           .where(eq(schema.projectTable.id, id))
           .limit(1);
-        return project?.workspaceId || null;
+        return { workspaceId: project?.workspaceId || null, ...notTaskAnchored };
       }
 
       case "task": {
@@ -165,7 +203,7 @@ async function lookupWorkspaceId(
           )
           .where(eq(schema.taskTable.id, id))
           .limit(1);
-        return task?.workspaceId || null;
+        return { workspaceId: task?.workspaceId || null, taskId: id };
       }
 
       case "schedule": {
@@ -184,16 +222,30 @@ async function lookupWorkspaceId(
           )
           .where(eq(schema.executionScheduleTable.id, id))
           .limit(1);
-        return row?.workspaceId || null;
+        const [taskIdRow] = await db
+          .select({ taskId: schema.executionScheduleTable.taskId })
+          .from(schema.executionScheduleTable)
+          .where(eq(schema.executionScheduleTable.id, id))
+          .limit(1);
+        return {
+          workspaceId: row?.workspaceId || null,
+          taskId: taskIdRow?.taskId ?? null,
+        };
       }
 
       case "label": {
         const [label] = await db
-          .select({ workspaceId: schema.labelTable.workspaceId })
+          .select({
+            workspaceId: schema.labelTable.workspaceId,
+            taskId: schema.labelTable.taskId,
+          })
           .from(schema.labelTable)
           .where(eq(schema.labelTable.id, id))
           .limit(1);
-        return label?.workspaceId || null;
+        return {
+          workspaceId: label?.workspaceId || null,
+          taskId: label?.taskId ?? null,
+        };
       }
 
       case "timeEntry": {
@@ -212,7 +264,10 @@ async function lookupWorkspaceId(
           )
           .where(eq(schema.timeEntryTable.id, id))
           .limit(1);
-        return timeEntry?.workspaceId || null;
+        return {
+          workspaceId: timeEntry?.workspaceId || null,
+          taskId: id,
+        };
       }
 
       case "activity": {
@@ -231,7 +286,15 @@ async function lookupWorkspaceId(
           )
           .where(eq(schema.activityTable.id, id))
           .limit(1);
-        return activity?.workspaceId || null;
+        const [anchor] = await db
+          .select({ taskId: schema.activityTable.taskId })
+          .from(schema.activityTable)
+          .where(eq(schema.activityTable.id, id))
+          .limit(1);
+        return {
+          workspaceId: activity?.workspaceId || null,
+          taskId: anchor?.taskId ?? null,
+        };
       }
 
       case "comment": {
@@ -255,7 +318,20 @@ async function lookupWorkspaceId(
             ),
           )
           .limit(1);
-        return comment?.workspaceId || null;
+        const [anchor] = await db
+          .select({ taskId: schema.activityTable.taskId })
+          .from(schema.activityTable)
+          .where(
+            and(
+              eq(schema.activityTable.id, id),
+              eq(schema.activityTable.type, "comment"),
+            ),
+          )
+          .limit(1);
+        return {
+          workspaceId: comment?.workspaceId || null,
+          taskId: anchor?.taskId ?? null,
+        };
       }
 
       case "column": {
@@ -270,7 +346,7 @@ async function lookupWorkspaceId(
           )
           .where(eq(schema.columnTable.id, id))
           .limit(1);
-        return column?.workspaceId || null;
+        return { workspaceId: column?.workspaceId || null, taskId: null };
       }
 
       case "workflowRule": {
@@ -285,7 +361,7 @@ async function lookupWorkspaceId(
           )
           .where(eq(schema.workflowRuleTable.id, id))
           .limit(1);
-        return workflowRule?.workspaceId || null;
+        return { workspaceId: workflowRule?.workspaceId || null, taskId: null };
       }
 
       case "document": {
@@ -298,7 +374,7 @@ async function lookupWorkspaceId(
           )
           .where(eq(schema.documentTable.id, id))
           .limit(1);
-        return document?.workspaceId || null;
+        return { workspaceId: document?.workspaceId || null, taskId: null };
       }
 
       case "documentComment": {
@@ -315,7 +391,7 @@ async function lookupWorkspaceId(
           )
           .where(eq(schema.documentCommentTable.id, id))
           .limit(1);
-        return documentComment?.workspaceId || null;
+        return { workspaceId: documentComment?.workspaceId || null, taskId: null };
       }
 
       case "goal": {
@@ -324,7 +400,7 @@ async function lookupWorkspaceId(
           .from(schema.goalTable)
           .where(eq(schema.goalTable.id, id))
           .limit(1);
-        return goal?.workspaceId || null;
+        return { workspaceId: goal?.workspaceId || null, taskId: null };
       }
 
       case "goalCheckin": {
@@ -337,15 +413,15 @@ async function lookupWorkspaceId(
           )
           .where(eq(schema.goalCheckinTable.id, id))
           .limit(1);
-        return goalCheckin?.workspaceId || null;
+        return { workspaceId: goalCheckin?.workspaceId || null, taskId: null };
       }
 
       default:
-        return null;
+        return { workspaceId: null, taskId: null };
     }
   } catch (error) {
     console.error(`Error looking up workspaceId for ${resource}:`, error);
-    return null;
+    return { workspaceId: null, taskId: null };
   }
 }
 

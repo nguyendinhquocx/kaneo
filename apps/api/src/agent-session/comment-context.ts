@@ -15,6 +15,7 @@ import {
   apiKeySatisfiesPermissions,
   hasUserWorkspacePermission,
 } from "../utils/require-workspace-permission";
+import { isTaskEffectivelyAgentHidden } from "../task/agent-hidden-visibility";
 
 export const CONTEXT_RESPONSE_MAX_BYTES = 32 * 1024;
 const DESCRIPTION_EXCERPT_BYTES = 2 * 1024;
@@ -139,12 +140,16 @@ export async function getCommentContext(
       taskId: schema.activityTable.taskId,
       externalSource: schema.activityTable.externalSource,
       eventData: schema.activityTable.eventData,
+      // SPEC-2026-12-02-kaneo-agent-hidden-context-items: the context tool
+      // never opens a window from a hidden comment.
+      agentHidden: schema.activityTable.agentHidden,
     })
     .from(schema.activityTable)
     .where(
       and(
         eq(schema.activityTable.id, input.activityId),
         eq(schema.activityTable.type, "comment"),
+        eq(schema.activityTable.agentHidden, false),
       ),
     )
     .limit(1);
@@ -170,6 +175,11 @@ export async function getCommentContext(
     .where(eq(schema.taskTable.id, actor.bindingAtCreation.taskId))
     .limit(1);
   if (!sourceTask) throw new HTTPException(404, { message: "Not found" });
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: the source card AND
+  // every ancestor must be agent-visible or the whole window 404s.
+  if (await isTaskEffectivelyAgentHidden(sourceTask.id)) {
+    throw new HTTPException(404, { message: "Not found" });
+  }
   const [project] = await db
     .select({ workspaceId: schema.projectTable.workspaceId })
     .from(schema.projectTable)
@@ -254,6 +264,9 @@ export async function getCommentContext(
       and(
         eq(schema.taskRelationTable.sourceTaskId, card.id),
         eq(schema.taskRelationTable.relationType, "subtask"),
+        // Direct children of an agent-visible card are hidden exactly when
+        // their own flag is set (the card has no hidden ancestors).
+        eq(schema.taskTable.agentHidden, false),
       ),
     )
     .orderBy(
@@ -281,6 +294,8 @@ export async function getCommentContext(
       and(
         eq(schema.activityTable.taskId, card.id),
         eq(schema.activityTable.type, "comment"),
+        // Hidden comments never enter the page window or the budget.
+        eq(schema.activityTable.agentHidden, false),
       ),
     )
     // Newest first with a stable tie-breaker so the tool surfaces the

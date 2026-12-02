@@ -22,6 +22,11 @@ import {
   taskTable,
 } from "../database/schema";
 import { enqueueNotificationEvent } from "./outbox";
+import {
+  agentHiddenNotFound,
+  isCommentEffectivelyAgentHidden,
+  isTaskEffectivelyAgentHidden,
+} from "../task/agent-hidden-visibility";
 import { reconcilePhaseProjections } from "./phase-projection";
 import {
   type CanonicalPhaseInput,
@@ -1301,6 +1306,12 @@ export function phaseCardTaskGuard(taskIdSource: "param" | "body", key = "id") {
         "use_phase_progress: agent principals must not generically mutate a FULL run task",
       );
     }
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: an effectively
+    // hidden target is a generic 404 for agent writers. Human browser
+    // sessions keep their current permissions.
+    if (actorIsAgent(c) && (await isTaskEffectivelyAgentHidden(taskId))) {
+      throw agentHiddenNotFound();
+    }
     return next();
   };
 }
@@ -1330,6 +1341,11 @@ export async function assertRelationTargetsGuard(
         409,
         "use_phase_progress: agent principals must not forge relations on a FULL run task",
       );
+    }
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: hidden endpoints
+    // are invisible to agent writers — generic 404, no relation writes.
+    if (input.actorIsAgent && (await isTaskEffectivelyAgentHidden(id, executor))) {
+      throw agentHiddenNotFound();
     }
   }
 }
@@ -1389,6 +1405,12 @@ export async function assertBulkTaskIdsGuard(
         "use_phase_progress: agent principals must not generically mutate a FULL run task",
       );
     }
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: one hidden target
+    // fails the whole bulk batch with a generic 404 — no partial results,
+    // no ID enumeration.
+    if (input.actorIsAgent && (await isTaskEffectivelyAgentHidden(id, executor))) {
+      throw agentHiddenNotFound();
+    }
   }
 }
 
@@ -1415,6 +1437,14 @@ export async function assertCommentMutationGuard(
       409,
       "use_phase_progress: agent principals must not comment on a FULL run task outside fenced operations",
     );
+  }
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: hidden comments (and
+  // comments on hidden tasks) are generic 404s for agent writers.
+  if (
+    input.actorIsAgent &&
+    (await isCommentEffectivelyAgentHidden(input.commentId, executor))
+  ) {
+    throw agentHiddenNotFound();
   }
 }
 

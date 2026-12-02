@@ -13,6 +13,10 @@ import {
 import { buildAssetResponse } from "../storage/asset-response";
 import { contentReferencesAsset } from "../storage/cleanup-assets";
 import { getPrivateObject } from "../storage/s3";
+import {
+  isCommentEffectivelyAgentHidden,
+  isTaskEffectivelyAgentHidden,
+} from "../task/agent-hidden-visibility";
 import { rewriteContentAssetRefs } from "./agent-content";
 import {
   buildTaskShareRootPayload,
@@ -280,6 +284,11 @@ async function getPublicTaskDescription(token: string) {
   if (!task || (await isProjectAgentControlled(task.projectId))) {
     throw new HTTPException(404, { message: "Not found" });
   }
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: hidden task
+  // descriptions never render through any bearer token, old or new.
+  if (await isTaskEffectivelyAgentHidden(task.id)) {
+    throw new HTTPException(404, { message: "Not found" });
+  }
   return { link, task };
 }
 
@@ -293,6 +302,7 @@ async function getPublicActivityComment(token: string) {
       createdAt: schema.activityTable.createdAt,
       externalSource: schema.activityTable.externalSource,
       eventData: schema.activityTable.eventData,
+      agentHidden: schema.activityTable.agentHidden,
     })
     .from(schema.activityTable)
     .where(
@@ -307,7 +317,11 @@ async function getPublicActivityComment(token: string) {
     // SPEC-2026-11-30: bound-origin comments are excluded from reduced
     // share fail-closed; a malformed sentinel payload is excluded the same
     // way. Share views never expose agent metadata.
-    reducedShareExcludesAgentComment(comment)
+    reducedShareExcludesAgentComment(comment) ||
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: hidden comments
+    // (direct flag or hidden parent task) are generic 404s.
+    comment.agentHidden ||
+    (await isCommentEffectivelyAgentHidden(comment.id))
   ) {
     throw new HTTPException(404, { message: "Not found" });
   }
@@ -388,6 +402,20 @@ async function canShareReadAsset(
   // fail closed.
   if (link.resourceType === "project" && link.permission === "full") {
     if (asset.projectId !== link.resourceId) return false;
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: assets anchored to
+    // a hidden task or hidden comment never resolve for any bearer audience.
+    if (
+      asset.taskId &&
+      (await isTaskEffectivelyAgentHidden(asset.taskId))
+    ) {
+      return false;
+    }
+    if (
+      asset.activityId &&
+      (await isCommentEffectivelyAgentHidden(asset.activityId))
+    ) {
+      return false;
+    }
 
     if (asset.surface === "description" && asset.taskId) {
       // Manifest-wide description policy + task-level deny policy apply to
@@ -558,6 +586,11 @@ async function getPublicTaskDescriptionFromId(taskId: string) {
   if (!task || (await isProjectAgentControlled(task.projectId))) {
     throw new HTTPException(404, { message: "Not found" });
   }
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: a hidden description
+  // task fails every bearer asset check closed.
+  if (await isTaskEffectivelyAgentHidden(task.id)) {
+    throw new HTTPException(404, { message: "Not found" });
+  }
   return { task };
 }
 
@@ -576,7 +609,12 @@ async function getPublicActivityCommentById(commentId: string) {
       ),
     )
     .limit(1);
-  if (!comment) throw new HTTPException(404, { message: "Not found" });
+  if (
+    !comment ||
+    (await isCommentEffectivelyAgentHidden(commentId))
+  ) {
+    throw new HTTPException(404, { message: "Not found" });
+  }
   return { comment };
 }
 

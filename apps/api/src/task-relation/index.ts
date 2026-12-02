@@ -12,6 +12,11 @@ import {
 import { requireWorkspacePermission } from "../utils/require-workspace-permission";
 import { validateWorkspaceAccess } from "../utils/validate-workspace-access";
 import { workspaceAccess } from "../utils/workspace-access-middleware";
+import {
+  agentHiddenNotFound,
+  getEffectivelyHiddenTaskIds,
+  isTaskEffectivelyAgentHidden,
+} from "../task/agent-hidden-visibility";
 import createTaskRelation from "./controllers/create-task-relation";
 import deleteTaskRelation from "./controllers/delete-task-relation";
 import getTaskRelations from "./controllers/get-task-relations";
@@ -25,6 +30,23 @@ function hasTaskReadScope(
     (apiKey.permissions !== null &&
       apiKey.permissions?.task?.includes("read") === true)
   );
+}
+
+// SPEC-2026-12-02-kaneo-agent-hidden-context-items: agent DTOs never carry
+// the raw hidden flag; human DTOs get the effective marker state.
+function stripVisibility<Task extends { agentHidden?: boolean }>(task: Task) {
+  const { agentHidden: _agentHidden, ...rest } = task;
+  void _agentHidden;
+  return rest;
+}
+
+function withEffectiveHidden<
+  Task extends { id: string; agentHidden?: boolean },
+>(task: Task, hidden: Set<string>) {
+  return {
+    ...task,
+    effectiveAgentHidden: Boolean(task.agentHidden) || hidden.has(task.id),
+  };
 }
 
 const taskRelationSchema = v.object({
@@ -65,8 +87,61 @@ const taskRelation = new Hono<{
     workspaceAccess.fromTaskId("taskId"),
     async (c) => {
       const { taskId } = c.req.valid("param");
+      const actorIsAgent = requestActorIsAgent(c);
+      // SPEC-2026-12-02-kaneo-agent-hidden-context-items: a hidden pivot
+      // task is a generic 404 for agent audiences; its relations must not
+      // enumerate hidden descendants either.
+      if (actorIsAgent && (await isTaskEffectivelyAgentHidden(taskId))) {
+        throw agentHiddenNotFound();
+      }
       const relations = await getTaskRelations(taskId, c.get("workspaceId"));
-      return c.json(relations);
+      if (actorIsAgent) {
+        const endpointIds = [
+          ...new Set(
+            relations.flatMap((relation) => [
+              relation.sourceTaskId,
+              relation.targetTaskId,
+            ]),
+          ),
+        ];
+        const hidden = await getEffectivelyHiddenTaskIds(endpointIds);
+        const filtered = relations
+          .filter(
+            (relation) =>
+              !hidden.has(relation.sourceTaskId) &&
+              !hidden.has(relation.targetTaskId),
+          )
+          .map((relation) => ({
+            ...relation,
+            sourceTask: relation.sourceTask
+              ? stripVisibility(relation.sourceTask)
+              : null,
+            targetTask: relation.targetTask
+              ? stripVisibility(relation.targetTask)
+              : null,
+          }));
+        return c.json(filtered);
+      }
+      const endpointIds = [
+        ...new Set(
+          relations.flatMap((relation) => [
+            relation.sourceTaskId,
+            relation.targetTaskId,
+          ]),
+        ),
+      ];
+      const hidden = await getEffectivelyHiddenTaskIds(endpointIds);
+      return c.json(
+        relations.map((relation) => ({
+          ...relation,
+          sourceTask: relation.sourceTask
+            ? withEffectiveHidden(relation.sourceTask, hidden)
+            : null,
+          targetTask: relation.targetTask
+            ? withEffectiveHidden(relation.targetTask, hidden)
+            : null,
+        })),
+      );
     },
   )
   .post(

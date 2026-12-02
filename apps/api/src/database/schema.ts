@@ -618,6 +618,11 @@ export const taskTable = pgTable(
       .$type<TaskMarkerCounts>()
       .notNull()
       .default(TASK_MARKER_COUNTS_JSONB_DEFAULT),
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: chosen at creation
+    // and immutable in v1. A direct flag hides the task from every agent
+    // audience (API-key MCP, bearer shares); descendants inherit hidden
+    // status by ancestry even when their own flag is false.
+    agentHidden: boolean("agent_hidden").notNull().default(false),
     createdAt: timestamp("created_at", { mode: "date" }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { mode: "date" })
       .defaultNow()
@@ -1288,6 +1293,10 @@ export const activityTable = pgTable(
     externalUserAvatar: text("external_user_avatar"),
     externalSource: text("external_source"),
     externalUrl: text("external_url"),
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: hidden comment flag,
+    // set only by an authenticated workspace-human writer at creation.
+    // Effectively hidden also when the parent task is effectively hidden.
+    agentHidden: boolean("agent_hidden").notNull().default(false),
   },
   (table) => [
     index("activity_task_id_idx").on(table.taskId),
@@ -1297,6 +1306,49 @@ export const activityTable = pgTable(
       table.externalSource,
       table.externalUrl,
     ),
+  ],
+);
+
+// SPEC-2026-12-02-kaneo-agent-hidden-context-items: narrow idempotency
+// receipt for exactly two owner browser-session create actions (owner
+// subtask create, owner comment create). Stores no request/response body —
+// only actor, operation, hashed client key, a request fingerprint and result
+// pointers. Same (actor, operation, key) is unique; fingerprint mismatch is
+// a 409; deleted/expired receipts keep a tombstone so replays return 410
+// instead of recreating resources.
+export const ownerMutationReceiptTable = pgTable(
+  "owner_mutation_receipt",
+  {
+    id: text("id")
+      .$defaultFn(() => createId())
+      .primaryKey(),
+    actorUserId: text("actor_user_id")
+      .notNull()
+      .references(() => userTable.id, {
+        onDelete: "cascade",
+        onUpdate: "cascade",
+      }),
+    operation: text("operation").notNull(),
+    clientActionKeyHash: text("client_action_key_hash").notNull(),
+    requestFingerprint: text("request_fingerprint"),
+    resultTaskId: text("result_task_id"),
+    resultActivityId: text("result_activity_id"),
+    // committed | deleted | expired. `deleted` is set in the same
+    // transaction that deletes the resource; `expired` is set by retention
+    // cleanup after result pointers and fingerprints are wiped.
+    state: text("state").notNull().default("committed"),
+    createdAt: timestamp("created_at", { mode: "date" }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { mode: "date" })
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull(),
+    expiresAt: timestamp("expires_at", { mode: "date" }).notNull(),
+  },
+  (table) => [
+    unique(
+      "owner_mutation_receipt_actor_operation_key_unique",
+    ).on(table.actorUserId, table.operation, table.clientActionKeyHash),
+    index("owner_mutation_receipt_expires_at_idx").on(table.expiresAt),
   ],
 );
 

@@ -7,6 +7,7 @@
 import { and, eq, gte, inArray, or, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
+import { isTaskEffectivelyAgentHidden } from "../task/agent-hidden-visibility";
 import { isTaskAgentControlled } from "../share/full-access";
 import { resolveTaskSubtreeScope } from "../share/task-share-access";
 import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
@@ -71,6 +72,11 @@ async function assertTaskUpdateAllowed(userId: string, taskId: string) {
     .where(eq(schema.taskTable.id, taskId))
     .limit(1);
   if (!task) throw new HTTPException(404, { message: "Not found" });
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: an effectively hidden
+  // task can never become a binding root (or keep scoped calls alive).
+  if (await isTaskEffectivelyAgentHidden(taskId)) {
+    throw new HTTPException(404, { message: "Not found" });
+  }
   await assertWorkspaceMembership(userId, task.projectId);
   // Ad-hoc binds are for ordinary cards: a card owned by a formal run
   // (agent-controlled) fails closed.

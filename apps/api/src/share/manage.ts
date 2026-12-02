@@ -5,6 +5,10 @@ import { HTTPException } from "hono/http-exception";
 import { describeRoute, resolver, validator } from "hono-openapi";
 import * as v from "valibot";
 import db, { schema } from "../database";
+import {
+  isCommentEffectivelyAgentHidden,
+  isTaskEffectivelyAgentHidden,
+} from "../task/agent-hidden-visibility";
 import { isProjectAgentControlled } from "../project/controllers/public-project-dto";
 import { requireWorkspacePermission } from "../utils/require-workspace-permission";
 import {
@@ -259,6 +263,24 @@ const shareManage = new Hono<{
           throw new HTTPException(403, {
             message: "This task does not support public description links",
           });
+        }
+      }
+
+      // SPEC-2026-12-02-kaneo-agent-hidden-context-items: hidden tasks and
+      // hidden comments can never get a direct bearer link — their bearer
+      // projection would 404 anyway. Project/parent links keep working and
+      // simply filter the hidden content at read time.
+      if (
+        resourceType === "task" ||
+        resourceType === "task_description"
+      ) {
+        if (await isTaskEffectivelyAgentHidden(resourceId)) {
+          throw new HTTPException(404, { message: "Resource not found" });
+        }
+      }
+      if (resourceType === "activity_comment") {
+        if (await isCommentEffectivelyAgentHidden(resourceId)) {
+          throw new HTTPException(404, { message: "Resource not found" });
         }
       }
 

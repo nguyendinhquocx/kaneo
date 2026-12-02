@@ -21,6 +21,9 @@ async function getTask(taskId: string) {
       workMarkerCounts: taskTable.workMarkerCounts,
       // Optimistic concurrency token for card-field writes.
       contentRevision: taskTable.contentRevision,
+      // SPEC-2026-12-02-kaneo-agent-hidden-context-items: workspace-human
+      // routes strip this for agent callers and attach effectiveAgentHidden.
+      agentHidden: taskTable.agentHidden,
       assigneeName: userTable.name,
       assigneeId: userTable.id,
       projectId: taskTable.projectId,

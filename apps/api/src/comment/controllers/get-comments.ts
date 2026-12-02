@@ -6,7 +6,11 @@ import {
 } from "../../agent-session/agent-actor-projection";
 import { agentSessionDisplayName } from "../../agent-session/agent-actor";
 
-async function getComments(taskId: string, viewer?: AgentActorViewer) {
+async function getComments(
+  taskId: string,
+  viewer?: AgentActorViewer,
+  visibility?: { actorIsAgent?: boolean; parentTaskEffectivelyHidden?: boolean },
+) {
   // LEFT JOIN (not inner): agent-session comments keep the authenticated
   // account on userId for audit, but their display identity is the projected
   // actor — a missing user row must not drop the comment from the list.
@@ -20,6 +24,9 @@ async function getComments(taskId: string, viewer?: AgentActorViewer) {
       updatedAt: schema.activityTable.updatedAt,
       externalSource: schema.activityTable.externalSource,
       eventData: schema.activityTable.eventData,
+      // SPEC-2026-12-02-kaneo-agent-hidden-context-items: agents receive
+      // only comments where this is false and the parent task is visible.
+      agentHidden: schema.activityTable.agentHidden,
       userName: schema.userTable.name,
       userImage: schema.userTable.image,
     })
@@ -39,7 +46,12 @@ async function getComments(taskId: string, viewer?: AgentActorViewer) {
     ? await projectAgentActorsForViewer(comments, viewer)
     : null;
 
-  return comments.map((c) => {
+  const actorIsAgent = visibility?.actorIsAgent ?? false;
+  const parentTaskHidden = visibility?.parentTaskEffectivelyHidden ?? false;
+
+  return comments
+    .filter((c) => !actorIsAgent || !c.agentHidden)
+    .map((c) => {
     const projection = projections?.get(c.id) ?? null;
     const isAgentSession =
       projection?.actorType === "agent_session" && projection.sessionId;
@@ -57,6 +69,14 @@ async function getComments(taskId: string, viewer?: AgentActorViewer) {
       content: c.content as string,
       createdAt: c.createdAt,
       updatedAt: c.updatedAt,
+      ...(actorIsAgent
+        ? {}
+        : {
+            // SPEC-2026-12-02-kaneo-agent-hidden-context-items: owner
+            // marker state; agent/share DTOs never carry the flag.
+            agentHidden: c.agentHidden,
+            effectiveAgentHidden: c.agentHidden || parentTaskHidden,
+          }),
       user: {
         // Session display identity replaces the account name for agent
         // comments; the audit userId stays on the row for policy checks.

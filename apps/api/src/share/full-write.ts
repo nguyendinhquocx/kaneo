@@ -1970,6 +1970,10 @@ export async function fullGetTaskDetail(
     ? and(
         eq(schema.activityTable.taskId, task.id),
         eq(schema.activityTable.type, "comment"),
+        // SPEC-2026-12-02-kaneo-agent-hidden-context-items: hidden comments
+        // never enter a bearer projection (parent task is already checked
+        // visible by loadProjectTask).
+        eq(schema.activityTable.agentHidden, false),
       )
     : and(
         eq(schema.activityTable.taskId, task.id),
@@ -1978,6 +1982,7 @@ export async function fullGetTaskDetail(
           isNotNull(schema.activityTable.userId),
           eq(schema.activityTable.externalSource, "share-link"),
         ),
+        eq(schema.activityTable.agentHidden, false),
       );
   const activities = await db
     .select({

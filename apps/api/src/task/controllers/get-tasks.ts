@@ -6,6 +6,7 @@ import {
   gte,
   inArray,
   lte,
+  notInArray,
   or,
   type SQL,
   sql,
@@ -39,6 +40,10 @@ type GetTasksOptions = {
     | "number";
   sortOrder?: "asc" | "desc";
   status?: string;
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: agent audiences pass
+  // the project's effectively-hidden task ids so rows, previews AND the
+  // pagination total exclude hidden branches (no count leak).
+  excludeTaskIds?: string[];
 };
 
 const priorityCaseExpr = sql<number>`CASE
@@ -104,6 +109,10 @@ async function getTasks(projectId: string, options: GetTasksOptions = {}) {
     conditions.push(gte(taskTable.dueDate, new Date(options.dueAfter)));
   }
 
+  if (options.excludeTaskIds && options.excludeTaskIds.length > 0) {
+    conditions.push(notInArray(taskTable.id, options.excludeTaskIds));
+  }
+
   const whereClause = and(...conditions);
   const usePagination = options.page != null || options.limit != null;
   const page = options.page && options.page > 0 ? options.page : 1;
@@ -138,6 +147,9 @@ async function getTasks(projectId: string, options: GetTasksOptions = {}) {
     workMarkerCounts: taskTable.workMarkerCounts,
     // Optimistic concurrency token for card-field writes.
     contentRevision: taskTable.contentRevision,
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: visibility flags are
+    // projected for workspace-human callers only; agent routes strip them.
+    agentHidden: taskTable.agentHidden,
     assigneeName: userTable.name,
     assigneeId: userTable.id,
     assigneeImage: userTable.image,
@@ -280,7 +292,14 @@ async function getTasks(projectId: string, options: GetTasksOptions = {}) {
             workMarkerCounts: taskTable.workMarkerCounts,
           })
           .from(taskTable)
-          .where(inArray(taskTable.id, [...relatedTaskIds]))
+          .where(
+            and(
+              inArray(taskTable.id, [...relatedTaskIds]),
+              ...(options.excludeTaskIds && options.excludeTaskIds.length > 0
+                ? [notInArray(taskTable.id, options.excludeTaskIds)]
+                : []),
+            ),
+          )
       : [];
 
   const relatedTaskById = new Map(

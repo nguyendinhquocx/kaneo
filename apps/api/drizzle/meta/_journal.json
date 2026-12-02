@@ -421,6 +421,13 @@
       "when": 1796036067653,
       "tag": "0059_agent_session_presence_delivery_version",
       "breakpoints": true
+    },
+    {
+      "idx": 60,
+      "version": "7",
+      "when": 1796238370522,
+      "tag": "0060_agent_hidden_context_items",
+      "breakpoints": true
     }
   ]
 }

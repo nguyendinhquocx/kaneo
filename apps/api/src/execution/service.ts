@@ -25,6 +25,7 @@ import {
 } from "../agent-session/agent-actor";
 import { fenceBindingForRunClaim } from "../agent-session/card-tools";
 import db from "../database";
+import { isTaskEffectivelyAgentHidden } from "../task/agent-hidden-visibility";
 import {
   activityTable,
   agentPrincipalTable,
@@ -1458,6 +1459,13 @@ export async function claimTaskRun(
       .from(taskTable)
       .where(eq(taskTable.id, taskId))
       .for("update");
+
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: an effectively
+    // hidden task can never be a formal execution root — generic 404 with
+    // no title/status/phase detail.
+    if (await isTaskEffectivelyAgentHidden(taskId, tx)) {
+      throw new HTTPException(404, { message: "Not found" });
+    }
 
     // SPEC-2026-11-10 T4: a formal-run claim fences the ad-hoc session
     // binding — a claimed delivery inside its lease blocks with

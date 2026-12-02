@@ -28,6 +28,10 @@ import {
 } from "../storage/s3";
 import { assertTaskContentRevision } from "../task/content-revision";
 import { claimTaskNumber } from "../task/controllers/claim-task-numbers";
+import {
+  getEffectivelyHiddenTaskIdsInProject,
+  isCommentEffectivelyAgentHidden,
+} from "../task/agent-hidden-visibility";
 import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
 import { lockProjectTaskLanes } from "../task/lock-project-task-lanes";
 import {
@@ -151,7 +155,21 @@ export async function resolveTaskShareScope(
     .where(eq(schema.taskTable.id, link.resourceId))
     .limit(1);
   if (!root) throw notFound();
-  return resolveTaskSubtreeScope(root.id, root.projectId, executor);
+  const scope = await resolveTaskSubtreeScope(root.id, root.projectId, executor);
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: bearer holders are an
+  // unverified audience. The shared projection drops effectively hidden
+  // branches on EVERY request — including tokens issued before the hidden
+  // descendant existed. A hidden link root (or hidden ancestry above it)
+  // kills the whole link with a generic 404.
+  const hidden = await getEffectivelyHiddenTaskIdsInProject(
+    scope.projectId,
+    executor,
+  );
+  if (hidden.has(scope.rootTaskId)) throw notFound();
+  if (hidden.size === 0) return scope;
+  const visibleTasks = scope.tasks.filter((task) => !hidden.has(task.id));
+  if (visibleTasks.length === scope.tasks.length) return scope;
+  return { ...scope, tasks: visibleTasks };
 }
 
 // SPEC-2026-11-10 T4: shared subtree resolver. Both the task-share bearer
@@ -374,6 +392,10 @@ async function loadCommentsPage(
   const baseConditions: SQL[] = [
     eq(schema.activityTable.taskId, taskId),
     eq(schema.activityTable.type, "comment"),
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: hidden comments are
+    // filtered in SQL BEFORE the cursor window so pages and cursors never
+    // expose hidden rows or leak their existence through counts.
+    eq(schema.activityTable.agentHidden, false),
     ...(initialCursor ? [beforeShareCommentCursor(initialCursor)] : []),
   ];
 

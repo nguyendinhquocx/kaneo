@@ -1197,6 +1197,9 @@ app.get(
         mimeType: schema.assetTable.mimeType,
         taskId: schema.assetTable.taskId,
         surface: schema.assetTable.surface,
+        // SPEC-2026-12-02-kaneo-agent-hidden-context-items: comment-bound
+        // assets inherit hidden state from their comment.
+        activityId: schema.assetTable.activityId,
       })
       .from(schema.assetTable)
       .where(eq(schema.assetTable.id, assetId))

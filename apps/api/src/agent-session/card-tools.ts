@@ -40,6 +40,12 @@ import {
 } from "../storage/s3";
 import { assertTaskContentRevision } from "../task/content-revision";
 import { claimTaskNumber } from "../task/controllers/claim-task-numbers";
+import {
+  agentHiddenNotFound,
+  getEffectivelyHiddenTaskIdsInProject,
+  isCommentEffectivelyAgentHidden,
+  isTaskEffectivelyAgentHidden,
+} from "../task/agent-hidden-visibility";
 import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
 import { lockProjectTaskLanes } from "../task/lock-project-task-lanes";
 import {
@@ -116,6 +122,16 @@ function assertInScope(scope: BindingScope, taskId: string) {
   const task = scope.tasks.find((candidate) => candidate.id === taskId);
   if (!task) throw notFound();
   return task;
+}
+
+// SPEC-2026-12-02-kaneo-agent-hidden-context-items: bound tools serve an
+// agent audience. Effectively hidden items inside the bound tree are
+// generic 404s — no title, count, relation, or asset reference may leak
+// through a binding read/write. The bound ROOT itself can never carry a
+// hidden flag (hidden flags are only set on newly created subtasks), so
+// root reads/writes stay untouched.
+async function assertAgentVisibleBoundTask(taskId: string) {
+  if (await isTaskEffectivelyAgentHidden(taskId)) throw notFound();
 }
 
 function assertSubtaskInScope(scope: BindingScope, taskId: string) {
@@ -275,9 +291,13 @@ export async function bindingCardGet(ctx: BindingContext) {
       ),
     )
     .orderBy(asc(schema.taskRelationTable.position));
+  // Agent projection: hidden branches disappear from the list and from the
+  // count before any DTO is built.
+  const hiddenIds = await getEffectivelyHiddenTaskIdsInProject(scope.projectId);
   const directSubtasks = directEdges
     .map((edge) => scope.tasks.find((task) => task.id === edge.targetTaskId))
-    .filter((task): task is NonNullable<typeof task> => Boolean(task));
+    .filter((task): task is NonNullable<typeof task> => Boolean(task))
+    .filter((task) => !hiddenIds.has(task.id));
   const subtaskCount = directSubtasks.length;
   return {
     project,
@@ -320,6 +340,7 @@ export async function bindingCardGetSubtask(
 ) {
   const { binding, scope } = await loadScopedBinding(ctx);
   const task = assertSubtaskInScope(scope, subtaskId);
+  await assertAgentVisibleBoundTask(task.id);
   return db.transaction(async (tx) => {
     const freshScope = await lockBindingScope(tx, ctx, binding, task.id);
     const freshTask = assertSubtaskInScope(freshScope, task.id);
@@ -667,6 +688,7 @@ export async function bindingCardUpdateSubtask(
       message: "use the root card update for the bound card itself",
     });
   }
+  await assertAgentVisibleBoundTask(task.id);
   await assertDescriptionAllowed(scope, body.patch.description !== undefined);
 
   const updates: Partial<typeof schema.taskTable.$inferInsert> = {};
@@ -811,6 +833,9 @@ export async function bindingCardDeleteSubtask(
       message: "the bound root card cannot be deleted through the binding",
     });
   }
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: a hidden target is a
+  // plain 404 — agents cannot touch hidden branches at all.
+  await assertAgentVisibleBoundTask(task.id);
   // Descendant-only: resolve the immediate parent inside the current bound
   // tree, then CAS that parent before deleting the selected descendant and
   // its own descendants atomically (no orphaned subtask rows).
@@ -830,6 +855,16 @@ export async function bindingCardDeleteSubtask(
       body.expectedParentContentRevision,
     );
     const descendantIds = await collectDescendantIds(tx, freshScope, task.id);
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: agent delete of a
+    // shared node whose PHYSICAL subtree contains a hidden descendant is a
+    // generic conflict — no ids, no counts, no reason, nothing deleted.
+    const hiddenIds = await getEffectivelyHiddenTaskIdsInProject(
+      freshScope.projectId,
+      tx,
+    );
+    if (descendantIds.some((id) => hiddenIds.has(id))) {
+      throw new HTTPException(409, { message: "subtree_delete_conflict" });
+    }
     const deletedRelations = await tx
       .select({
         id: schema.taskRelationTable.id,
@@ -935,6 +970,10 @@ async function listCommentsForTask(
   const conditions = [
     eq(schema.activityTable.taskId, taskId),
     eq(schema.activityTable.type, "comment"),
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: hidden comments are
+    // filtered in SQL BEFORE the cursor window so pagination and cursors
+    // never expose hidden rows.
+    eq(schema.activityTable.agentHidden, false),
   ];
   const parsedCursor = parseCommentCursor(cursor);
   if (parsedCursor) {
@@ -1030,6 +1069,7 @@ export async function bindingCardListSubtaskComments(
 ) {
   const { binding, scope } = await loadScopedBinding(ctx);
   const task = assertSubtaskInScope(scope, subtaskId);
+  await assertAgentVisibleBoundTask(task.id);
   return db.transaction(async (tx) => {
     const freshScope = await lockBindingScope(tx, ctx, binding, task.id);
     const freshTask = assertSubtaskInScope(freshScope, task.id);
@@ -1093,6 +1133,7 @@ export async function bindingCardCreateSubtaskComment(
 ) {
   const { binding, scope } = await loadScopedBinding(ctx);
   const task = assertSubtaskInScope(scope, subtaskId);
+  await assertAgentVisibleBoundTask(task.id);
   const row = await db.transaction(async (tx) => {
     const freshScope = await lockBindingScope(tx, ctx, binding, task.id);
     const scopedTask = assertSubtaskInScope(freshScope, task.id);
@@ -1527,6 +1568,7 @@ export async function bindingCardCreateUploadTicket(
   const { scope } = await loadScopedBinding(ctx);
   const owner = await resolveUploadOwner(input.ownerType, input.ownerId);
   assertInScope(scope, owner.taskId);
+  await assertAgentVisibleBoundTask(owner.taskId);
   const [manifest] = await db
     .select({ id: schema.executionManifestTable.id })
     .from(schema.executionManifestTable)
@@ -1586,6 +1628,7 @@ export async function bindingCardFinalizeUpload(
   const { binding, scope } = await loadScopedBinding(ctx);
   const owner = await resolveUploadOwner(input.ownerType, input.ownerId);
   assertInScope(scope, owner.taskId);
+  await assertAgentVisibleBoundTask(owner.taskId);
   const [manifest] = await db
     .select({ id: schema.executionManifestTable.id })
     .from(schema.executionManifestTable)
@@ -1762,12 +1805,26 @@ export async function bindingCardFinalizeUpload(
   };
 }
 
-// Asset reads re-check the asset's task is STILL in the current subtree.
+// Asset reads re-check the asset's task is STILL in the current subtree —
+// and, SPEC-2026-12-02, that neither the task nor a comment-bound owner is
+// effectively hidden. Comment-scoped uploads live under a visible task but
+// inherit hidden state from their comment.
 export async function canBindingReadAsset(
   scope: BindingScope,
-  asset: { taskId: string | null; surface: string },
+  asset: {
+    taskId: string | null;
+    surface: string;
+    activityId?: string | null;
+  },
 ) {
   if (!asset.taskId) return false;
   if (!["description", "comment"].includes(asset.surface)) return false;
-  return scope.tasks.some((candidate) => candidate.id === asset.taskId);
+  if (!scope.tasks.some((candidate) => candidate.id === asset.taskId)) {
+    return false;
+  }
+  if (await isTaskEffectivelyAgentHidden(asset.taskId)) return false;
+  if (asset.activityId) {
+    if (await isCommentEffectivelyAgentHidden(asset.activityId)) return false;
+  }
+  return true;
 }

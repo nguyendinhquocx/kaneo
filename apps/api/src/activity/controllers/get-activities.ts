@@ -10,11 +10,20 @@ import type { AgentActorViewer } from "../../agent-session/agent-actor-projectio
 async function getActivitiesFromTaskId(
   taskId: string,
   viewer?: AgentActorViewer,
+  visibility?: { actorIsAgent?: boolean; parentTaskEffectivelyHidden?: boolean },
 ) {
   const activities = await db.query.activityTable.findMany({
     where: eq(activityTable.taskId, taskId),
     orderBy: [desc(activityTable.createdAt)],
   });
+
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: agent audiences never
+  // receive hidden comment rows; humans get marker fields on comments.
+  const actorIsAgent = visibility?.actorIsAgent ?? false;
+  const parentTaskHidden = visibility?.parentTaskEffectivelyHidden ?? false;
+  const visibleActivities = activities.filter(
+    (activity) => !actorIsAgent || !activity.agentHidden,
+  );
 
   // SPEC-2026-11-30: rebuild the typed actor projection per viewer and strip
   // the reserved namespace from raw eventData — the feed never passes the
@@ -23,17 +32,28 @@ async function getActivitiesFromTaskId(
     ? await projectAgentActorsForViewer(activities, viewer)
     : null;
 
-  activities.forEach((x) => {
+  visibleActivities.forEach((x) => {
     if (x.content) {
       x.content = x.content.replace(/\n+/g, "\n");
     }
     x.eventData = stripReservedActorFromEventData(x.eventData);
   });
 
-  if (!projections) return activities;
-  return activities.map((activity) => ({
+  if (actorIsAgent) {
+    return visibleActivities.map((activity) => {
+      const { agentHidden: _agentHidden, ...rest } = activity;
+      void _agentHidden;
+      return rest;
+    });
+  }
+  return visibleActivities.map((activity) => ({
     ...activity,
-    agentActor: projections.get(activity.id) ?? null,
+    ...(activity.type === "comment"
+      ? {
+          effectiveAgentHidden: activity.agentHidden || parentTaskHidden,
+        }
+      : {}),
+    agentActor: projections?.get(activity.id) ?? null,
   }));
 }
 

@@ -1,6 +1,10 @@
 import { and, asc, eq, inArray, or, type SQL, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
+import {
+  getEffectivelyHiddenTaskIdsInProject,
+  isTaskEffectivelyAgentHidden,
+} from "../task/agent-hidden-visibility";
 
 // SPEC-2026-10-22 full-project-share-link: server-side boundary helpers for
 // `full` capability links. Every helper fails closed — if a relation to the
@@ -90,6 +94,12 @@ export async function loadProjectTask(taskId: string, projectId: string) {
     )
     .limit(1);
   if (!task) throw notFound();
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: bearer guests are an
+  // unverified audience — an effectively hidden task (direct flag or
+  // hidden ancestry) is a generic 404 for every full-link read/write.
+  if (task.agentHidden || (await isTaskEffectivelyAgentHidden(taskId))) {
+    throw notFound();
+  }
   return task;
 }
 
@@ -283,14 +293,19 @@ export async function buildFullProjectPayload(resourceId: string) {
     // normalizes the lane's ordinary tasks.
     .orderBy(asc(schema.taskTable.position), asc(schema.taskTable.id));
 
-  const [deniedIds, redactedDescriptions] = await Promise.all([
+  const [deniedIds, hiddenIds, redactedDescriptions] = await Promise.all([
     getDeniedTaskIds(allTasks.map((task) => task.id)),
+    getEffectivelyHiddenTaskIdsInProject(resourceId),
     getRedactedTaskIds(
       resourceId,
       allTasks.map((task) => task.id),
     ),
   ]);
-  const tasks = allTasks.filter((task) => !deniedIds.has(task.id));
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: hidden branches (and
+  // their previews/relations) never appear in any bearer projection.
+  const tasks = allTasks.filter(
+    (task) => !deniedIds.has(task.id) && !hiddenIds.has(task.id),
+  );
 
   const taskIds = tasks.map((task) => task.id);
   const labels =

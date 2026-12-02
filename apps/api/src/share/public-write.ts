@@ -2,6 +2,7 @@ import { and, asc, eq, inArray, max } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
 import { isProjectAgentControlled } from "../project/controllers/public-project-dto";
+import { isTaskEffectivelyAgentHidden } from "../task/agent-hidden-visibility";
 import {
   assertContentAssetReferencesAvailable,
   assertNoAssetReferencesOnNewOwner,
@@ -53,6 +54,14 @@ export async function publicMoveTask(
     )
     .limit(1);
   if (!task) throw new HTTPException(404, { message: "Not found" });
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: hidden cards are not
+  // movable through any bearer projection.
+  if (
+    task.status !== body.status &&
+    (await isTaskEffectivelyAgentHidden(task.id))
+  ) {
+    throw new HTTPException(404, { message: "Not found" });
+  }
   await assertValidTaskStatus(body.status, link.resourceId);
   if (
     VIRTUAL_STATUSES.includes(body.status as (typeof VIRTUAL_STATUSES)[number])
@@ -305,6 +314,14 @@ export async function publicUpdateTask(
     )
     .limit(1);
   if (!task) {
+    throw new HTTPException(404, { message: "Not found" });
+  }
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: bearer guests can
+  // never read or write an effectively hidden card.
+  if (
+    task.agentHidden ||
+    (await isTaskEffectivelyAgentHidden(task.id))
+  ) {
     throw new HTTPException(404, { message: "Not found" });
   }
 

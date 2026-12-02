@@ -19,6 +19,10 @@ import {
 } from "hono-openapi";
 import * as v from "valibot";
 import activity from "./activity";
+import {
+  isCommentEffectivelyAgentHidden,
+  isTaskEffectivelyAgentHidden,
+} from "./task/agent-hidden-visibility";
 import contentAsset from "./asset/content-upload";
 import { auth } from "./auth";
 import column from "./column";
@@ -291,6 +295,8 @@ export function createApp() {
           mimeType: schema.assetTable.mimeType,
           filename: schema.assetTable.filename,
           workspaceId: schema.assetTable.workspaceId,
+          taskId: schema.assetTable.taskId,
+          activityId: schema.assetTable.activityId,
           isPublic: schema.projectTable.isPublic,
         })
         .from(schema.assetTable)
@@ -308,6 +314,19 @@ export function createApp() {
       const { userId, apiKeyId } = await resolveAssetBearerOrCookie(c);
 
       if (userId) {
+        // SPEC-2026-12-02-kaneo-agent-hidden-context-items: API-key asset
+        // reads are agent audiences — assets bound to a hidden task or
+        // hidden comment are generic 404s. Cookie-session humans keep
+        // current access.
+        if (apiKeyId) {
+          if (
+            (asset.taskId && (await isTaskEffectivelyAgentHidden(asset.taskId))) ||
+            (asset.activityId &&
+              (await isCommentEffectivelyAgentHidden(asset.activityId)))
+          ) {
+            throw new HTTPException(404, { message: "Asset not found" });
+          }
+        }
         await validateWorkspaceAccess(userId, asset.workspaceId, apiKeyId);
       } else if (!asset.isPublic) {
         throw new HTTPException(401, { message: "Unauthorized" });
