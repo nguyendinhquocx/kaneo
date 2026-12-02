@@ -30,6 +30,10 @@ import {
   clampSessionTitle,
 } from "./agent-actor";
 import {
+  type AgentCommentNotificationInput,
+  notifyAgentCommentRecipients,
+} from "./agent-comment-notifications";
+import {
   type AgentSessionBinding,
   getOwnedAgentPrincipal,
 } from "./binding-service";
@@ -176,6 +180,18 @@ async function findIdempotentComment(
  * stale. Mixed snapshots across generations are impossible because every
  * party serializes on the same session advisory lock first.
  */
+type CommentInsertOutcome = {
+  row: CreatedAgentComment;
+  // SPEC-2026-12-02 T1: notifications only fire for the ONE insert that
+  // won the idempotency race; a retry that found the existing comment is
+  // silent (at-most-once best-effort).
+  inserted: boolean;
+  notificationContext: Omit<
+    AgentCommentNotificationInput,
+    "accountUserId" | "commentContent"
+  > | null;
+};
+
 export async function createAgentSessionComment(input: {
   userId: string;
   taskId: string;
@@ -214,7 +230,7 @@ export async function createAgentSessionComment(input: {
     { task: ["update"] },
   );
 
-  const created = await db.transaction(async (tx) => {
+  const created: CommentInsertOutcome = await db.transaction(async (tx) => {
     // 1. Session advisory lock — same key space as bind/unbind/announce.
     await lockSessionIdentity(tx, input.sessionId);
 
@@ -227,7 +243,9 @@ export async function createAgentSessionComment(input: {
         sessionId: input.sessionId,
         channel: input.channel,
       });
-      if (existing) return existing;
+      if (existing) {
+        return { row: existing, inserted: false, notificationContext: null };
+      }
     }
 
     // 2. Identity resolution (presence + owned principal + active binding).
@@ -424,6 +442,20 @@ export async function createAgentSessionComment(input: {
       throw new HTTPException(500, { message: "Failed to create comment" });
     }
 
+    // Bounded target-task facts for post-commit notifications. Everything
+    // comes from the locked target row/project; cross-card source/binding
+    // metadata is never used here.
+    const notificationContext: NonNullable<CommentInsertOutcome["notificationContext"]> =
+      {
+        taskId: lockedTarget.id,
+        taskTitle: lockedTarget.title,
+        assigneeId: lockedTarget.userId,
+        projectId: lockedTarget.projectId,
+        workspaceId: lockedProject.workspaceId,
+        agentHostId: principal.hostId,
+        agentSessionTitle: presence.title,
+      };
+
     // Link referenced comment-surface assets to the new activity row.
     const referencedAssetIds = [...extractAssetIds(trimmedContent)];
     if (referencedAssetIds.length > 0) {
@@ -438,13 +470,32 @@ export async function createAgentSessionComment(input: {
           ),
         );
     }
-    return row;
+    return { row, inserted: true, notificationContext };
   });
 
   await publishEvent("comment.created", {
-    ...created,
+    ...created.row,
     projectId: preTarget.projectId,
   });
 
-  return created;
+  // SPEC-2026-12-02 T1: best-effort, at-most-once notifications AFTER the
+  // commit. Only the insert that won the idempotency race notifies; a
+  // notification failure (or a crash before it) never fails or repeats the
+  // committed comment.
+  if (created.inserted && created.notificationContext) {
+    try {
+      await notifyAgentCommentRecipients({
+        accountUserId: input.userId,
+        commentContent: trimmedContent,
+        ...created.notificationContext,
+      });
+    } catch (error) {
+      console.error("agent comment notification fan-out failed", {
+        taskId: created.row.taskId,
+        error,
+      });
+    }
+  }
+
+  return created.row;
 }
