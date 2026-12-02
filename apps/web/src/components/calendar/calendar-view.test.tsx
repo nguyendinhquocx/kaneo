@@ -77,6 +77,37 @@ describe("CalendarView", () => {
     expect(openLink).toHaveAttribute("rel", "noopener noreferrer");
   });
 
+  it("reflows the embedded toolbar while keeping both actions reachable on narrow screens", () => {
+    mockConfig({
+      data: {
+        mitra: {
+          enabled: true,
+          baseUrl: "https://calendar.internal.example",
+          viewMode: "embedded",
+        },
+        wisemapping: null,
+      },
+    });
+
+    render(<CalendarView workspaceId="ws-1" />);
+
+    const openLink = screen.getByRole("link", {
+      name: "embedded:openExternallyForLogin",
+    });
+    const toolbar = openLink.parentElement as HTMLElement;
+
+    expect(toolbar.className).toContain("flex-wrap");
+    expect(toolbar.className).toContain("min-w-0");
+    expect(toolbar.className).not.toMatch(/overflow-x-(auto|scroll)/u);
+    const notice = screen.getByText("embedded:embeddedNotice");
+    expect(notice.className).toContain("basis-full");
+    expect(notice.className).toContain("sm:basis-auto");
+    expect(openLink).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "embedded:reload" }),
+    ).toBeVisible();
+  });
+
   it("hides the calendar when the workspace toggle is off", () => {
     mockConfig({
       data: {

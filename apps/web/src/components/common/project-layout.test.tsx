@@ -153,6 +153,42 @@ describe("ProjectLayout mind map view", () => {
     expect(switcher.className).not.toContain("sm:inline-flex");
   });
 
+  it("reveals the active Mind Map tab when embedded config enables it after route load", () => {
+    locationPathname.mockReturnValue(
+      "/dashboard/workspace/ws-1/project/p-1/mindmap",
+    );
+    embeddedConfigMock.mockReturnValue({ data: undefined, isSuccess: false });
+
+    const { rerender } = render(
+      <ProjectLayout projectId="p-1" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+
+    expect(screen.queryByRole("button", { name: "Mind Map" })).toBeNull();
+    expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+
+    embeddedConfigMock.mockReturnValue({
+      data: { wisemapping: { enabled: true } },
+      isSuccess: true,
+    });
+    rerender(
+      <ProjectLayout projectId="p-1" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+
+    expect(screen.getByRole("button", { name: "Mind Map" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+    expect(scrollIntoViewSpy).toHaveBeenCalledTimes(1);
+    expect(scrollIntoViewSpy).toHaveBeenCalledWith({
+      block: "nearest",
+      inline: "nearest",
+    });
+  });
+
   it("hides the Mind Map switcher when the workspace toggle is off", () => {
     locationPathname.mockReturnValue(
       "/dashboard/workspace/ws-1/project/p-1/board",

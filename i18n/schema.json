@@ -10185,6 +10185,9 @@
 				"pageTitle": {
 					"type": "string"
 				},
+				"workspaceScopeLabel": {
+					"type": "string"
+				},
 				"previousWeek": {
 					"type": "string"
 				},
@@ -10377,6 +10380,7 @@
 			},
 			"required": [
 				"pageTitle",
+				"workspaceScopeLabel",
 				"previousWeek",
 				"nextWeek",
 				"thisWeek",
@@ -10405,6 +10409,9 @@
 					"type": "string"
 				},
 				"mindMapPageTitle": {
+					"type": "string"
+				},
+				"projectNavigationLabel": {
 					"type": "string"
 				},
 				"loading": {
@@ -10522,6 +10529,7 @@
 			"required": [
 				"calendarPageTitle",
 				"mindMapPageTitle",
+				"projectNavigationLabel",
 				"loading",
 				"retry",
 				"reload",

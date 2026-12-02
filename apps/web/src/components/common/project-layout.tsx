@@ -85,16 +85,15 @@ export default function ProjectLayout({
                 ? "calendar"
                 : "board");
 
-  // Project switches can retain the current view, so projectId must also
-  // retrigger the reveal even when resolvedView itself stays unchanged.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: project changes need to reveal the same active tab again.
+  // Project switches can retain the current view, and a direct Mind Map
+  // route can load before embedded config reveals its active tab.
   useEffect(() => {
     if (!showViewSwitcher) return;
     activeViewTabRef.current?.scrollIntoView?.({
       block: "nearest",
       inline: "nearest",
     });
-  }, [resolvedView, projectId, showViewSwitcher]);
+  }, [resolvedView, projectId, showMindMap, showViewSwitcher]);
 
   const handleNavigateToBacklog = () => {
     navigate({
