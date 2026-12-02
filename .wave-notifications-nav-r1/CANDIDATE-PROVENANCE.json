@@ -43,5 +43,23 @@
     "compose_sha256": "3894fe5bc8c2fed114a17f39dd772b074f4acef7fef056434dca2ce38707d84f",
     "note": "Migration head unchanged. Roll back to the exact live 8b5d image/Compose pair only after candidate health/compatibility review; never overwrite production data."
   },
-  "deployment_status": "PENDING_GUARDED_PLAN"
+  "deployment_status": "PASS",
+  "deployment": {
+    "lane": "R10 guarded no-R2 wave",
+    "applied": true,
+    "source_sha": "0619ef40a2d4617c2ccf0a473e7eeeb685ef32f2",
+    "candidate_image": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-0619ef40-notifications-nav-r1@sha256:d3688955c88e106b1058cc139c014be2c5231da4f40877836ad780809f7f7f4d",
+    "compose_sha256": "650f378742126cc462e79141f7ba25a71988f15c76d37edda0684cd31032fe14",
+    "steps_passed": 8,
+    "migration_head_unchanged": "0059_agent_session_presence_delivery_version (id 62, hash 1e855187a0a401d2b508edbc84c5ea0ddf0d417611f7e797e900838f3f2f4544)",
+    "pre_backup_id": "kaneo-20261202T102829Z",
+    "pre_backup_receipt_sha256": "cf698821a529088446772cc62620a416d7d4a54c41ef35fc8d61a46064731a4e",
+    "post_backup_id": "kaneo-20261202T102857Z",
+    "post_backup_receipt_sha256": "0c2cd12996ece23b4994bffcc498e9cd170ac53b8e091cbff23e383fd4eb3073",
+    "health": "container healthy; local and public API health returned status ok",
+    "r2_mirror": "not run; separate approval gate",
+    "uat": "pending owner UAT, authenticated viewport matrix, and online-recipient realtime bell",
+    "rollback_image": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-8b5d099f-agent-comment-r1@sha256:9b401796e08ceaac494d916bee740e5e0d991d544ac19412b88407213e336cbd",
+    "rollback_compose_sha256": "3894fe5bc8c2fed114a17f39dd772b074f4acef7fef056434dca2ce38707d84f"
+  }
 }
