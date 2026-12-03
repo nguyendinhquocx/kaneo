@@ -12,6 +12,14 @@ export type Project = Extract<
 export type ProjectBoardTask = Task & {
   isSubtask: boolean;
   nextSubtaskPreview: Pick<Task, "id" | "title" | "workMarkerCounts"> | null;
+  // SPEC-2026-12-04 T5/T6: agent assignment indicator source. Present only
+  // when the list request asked for the projection; null = no active
+  // binding reachable through ancestors. Never carries agent identifiers.
+  agentAssignment?: {
+    title: string;
+    host: string;
+    online: boolean;
+  } | null;
 };
 
 type TasksApiResponse = InferResponseType<

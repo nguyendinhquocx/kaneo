@@ -16,6 +16,8 @@ export type ProjectDisplayPreferences = {
   showAssignees: boolean | null;
   /** null = follow the project's showPriorityByDefault value. */
   showPriority: boolean | null;
+  /** null = agent assignment indicators shown (SPEC-2026-12-04 T6). */
+  showAgentAssignments: boolean | null;
 };
 
 export type ProjectDisplayDefaults = {
@@ -29,6 +31,7 @@ const DEFAULT_PREFERENCES: ProjectDisplayPreferences = {
   showNextSubtaskPreview: null,
   showAssignees: null,
   showPriority: null,
+  showAgentAssignments: null,
 };
 
 export const PROJECT_DISPLAY_STORAGE_PREFIX = "kaneo:project-display";
@@ -81,6 +84,10 @@ function readFromStorage(key: string): ProjectDisplayPreferences {
             typeof parsed.showPriority === "boolean"
               ? parsed.showPriority
               : null,
+          showAgentAssignments:
+            typeof parsed.showAgentAssignments === "boolean"
+              ? parsed.showAgentAssignments
+              : null,
         };
       }
     } catch {
@@ -121,7 +128,10 @@ export function useProjectDisplayPreferences(
   return {
     preferences,
     setShowSubtaskCards: (value: boolean | null) =>
-      writeToStorage(key, (current) => ({ ...current, showSubtaskCards: value })),
+      writeToStorage(key, (current) => ({
+        ...current,
+        showSubtaskCards: value,
+      })),
     setShowNextSubtaskPreview: (value: boolean | null) =>
       writeToStorage(key, (current) => ({
         ...current,
@@ -131,6 +141,11 @@ export function useProjectDisplayPreferences(
       writeToStorage(key, (current) => ({ ...current, showAssignees: value })),
     setShowPriority: (value: boolean | null) =>
       writeToStorage(key, (current) => ({ ...current, showPriority: value })),
+    setShowAgentAssignments: (value: boolean | null) =>
+      writeToStorage(key, (current) => ({
+        ...current,
+        showAgentAssignments: value,
+      })),
   };
 }
 
@@ -151,6 +166,7 @@ export function resolveProjectDisplayPreferences(
       true,
     showPriority:
       preferences.showPriority ?? projectDefaults.showPriorityByDefault ?? true,
+    showAgentAssignments: preferences.showAgentAssignments ?? true,
   };
 }
 

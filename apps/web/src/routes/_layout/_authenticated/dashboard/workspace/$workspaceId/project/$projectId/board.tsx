@@ -2,13 +2,13 @@ import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { Search } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useAuth } from "@/components/providers/auth-provider/hooks/use-auth";
 import BoardToolbar from "@/components/board/board-toolbar";
 import ProjectDisplayMenu from "@/components/board/project-display-menu";
 import ProjectLayout from "@/components/common/project-layout";
 import KanbanBoard from "@/components/kanban-board";
 import ListView from "@/components/list-view";
 import PageTitle from "@/components/page-title";
+import { useAuth } from "@/components/providers/auth-provider/hooks/use-auth";
 import CreateTaskModal from "@/components/shared/modals/create-task-modal";
 import TaskDetailsSheet from "@/components/task/task-details-sheet";
 import { Input } from "@/components/ui/input";
@@ -20,11 +20,11 @@ import { useBoardSort } from "@/hooks/use-board-sort";
 import { useRegisterShortcuts } from "@/hooks/use-keyboard-shortcuts";
 import { useTaskFiltersWithLabelsSupport } from "@/hooks/use-task-filters-with-labels-support";
 import { sortTasks } from "@/lib/sort-tasks";
+import useProjectStore from "@/store/project";
 import {
   resolveProjectDisplayPreferences,
   useProjectDisplayPreferences,
 } from "@/store/project-display-preferences";
-import useProjectStore from "@/store/project";
 import { useUserPreferencesStore } from "@/store/user-preferences";
 
 type BoardSearchParams = {
@@ -96,6 +96,7 @@ function RouteComponent() {
     setShowNextSubtaskPreview,
     setShowAssignees,
     setShowPriority,
+    setShowAgentAssignments,
   } = useProjectDisplayPreferences(userId, projectId);
   const [isTaskModalOpen, setIsTaskModalOpen] = useState(false);
   const [boardSearchQuery, setBoardSearchQuery] = useState("");
@@ -151,6 +152,7 @@ function RouteComponent() {
     showNextSubtaskPreview,
     showAssignees,
     showPriority,
+    showAgentAssignments,
   } = resolveProjectDisplayPreferences(displayPreferences, {
     showSubtaskCardsByDefault: data?.showSubtaskCardsByDefault,
     showAssigneesByDefault: data?.showAssigneesByDefault,
@@ -204,7 +206,11 @@ function RouteComponent() {
     filteredProject,
     hasActiveFilters,
     clearFilters,
-  } = useTaskFiltersWithLabelsSupport(displayProject, projectId, boardSearchQuery);
+  } = useTaskFiltersWithLabelsSupport(
+    displayProject,
+    projectId,
+    boardSearchQuery,
+  );
 
   const sortedProject = useMemo(() => {
     if (!filteredProject || sort.field === "position") return filteredProject;
@@ -277,10 +283,12 @@ function RouteComponent() {
               showNextSubtaskPreview={showNextSubtaskPreview}
               showAssignees={showAssignees}
               showPriority={showPriority}
+              showAgentAssignments={showAgentAssignments}
               setShowSubtaskCards={setShowSubtaskCards}
               setShowNextSubtaskPreview={setShowNextSubtaskPreview}
               setShowAssignees={setShowAssignees}
               setShowPriority={setShowPriority}
+              setShowAgentAssignments={setShowAgentAssignments}
             />
           }
         />

@@ -9,12 +9,13 @@ vi.mock("react-i18next", () => ({
 afterEach(cleanup);
 
 describe("ProjectDisplayMenu", () => {
-  it("exposes four independent display switches", () => {
+  it("exposes five independent display switches including agent assignments", () => {
     const setters = {
       setShowSubtaskCards: vi.fn(),
       setShowNextSubtaskPreview: vi.fn(),
       setShowAssignees: vi.fn(),
       setShowPriority: vi.fn(),
+      setShowAgentAssignments: vi.fn(),
     };
     render(
       <ProjectDisplayMenu
@@ -22,6 +23,7 @@ describe("ProjectDisplayMenu", () => {
         showNextSubtaskPreview
         showAssignees={false}
         showPriority={false}
+        showAgentAssignments
         {...setters}
       />,
     );
@@ -39,5 +41,15 @@ describe("ProjectDisplayMenu", () => {
     fireEvent.click(assigneeSwitch);
     expect(setters.setShowAssignees.mock.calls[0]?.[0]).toBe(true);
     expect(setters.setShowPriority).not.toHaveBeenCalled();
+
+    // SPEC-2026-12-04 T6: "Hiện Agents được giao" toggle — independent of
+    // the other switches, default-checked (defaults visible).
+    const agentSwitch = screen.getByRole("menuitemcheckbox", {
+      name: "tasks:display.showAgentAssignments",
+    });
+    expect(agentSwitch).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(agentSwitch);
+    expect(setters.setShowAgentAssignments.mock.calls[0]?.[0]).toBe(false);
+    expect(setters.setShowSubtaskCards).not.toHaveBeenCalled();
   });
 });

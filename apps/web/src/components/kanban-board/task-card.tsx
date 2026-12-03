@@ -14,6 +14,8 @@ import { type CSSProperties, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useAuth } from "@/components/providers/auth-provider/hooks/use-auth";
 import { getShareCapability } from "@/components/share/share-capability";
+import AgentAssignmentIndicator from "@/components/task/agent-assignment-indicator";
+import WorkMarkerCountList from "@/components/task/work-marker-counts";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -38,20 +40,19 @@ import { getInitials } from "@/lib/get-initials";
 import { getPriorityIcon } from "@/lib/priority";
 import { toast } from "@/lib/toast";
 import queryClient from "@/query-client";
-import {
-  resolveProjectDisplayPreferences,
-  useProjectDisplayPreferences,
-  type ProjectDisplayDefaults,
-} from "@/store/project-display-preferences";
 import useBulkSelectionStore from "@/store/bulk-selection";
 import useProjectStore from "@/store/project";
+import {
+  type ProjectDisplayDefaults,
+  resolveProjectDisplayPreferences,
+  useProjectDisplayPreferences,
+} from "@/store/project-display-preferences";
 import { useUserPreferencesStore } from "@/store/user-preferences";
 import type { ProjectBoardTask } from "@/types/project";
 import { Button } from "../ui/button";
 import { ContextMenu, ContextMenuTrigger } from "../ui/context-menu";
 import TaskCardContextMenuContent from "./task-card-context-menu/task-card-context-menu-content";
 import TaskCardLabels from "./task-labels";
-import WorkMarkerCountList from "@/components/task/work-marker-counts";
 
 type TaskCardProps = {
   task: ProjectBoardTask;
@@ -92,6 +93,7 @@ function TaskCard({
     showNextSubtaskPreview: previewEnabled,
     showAssignees: projectShowAssignees,
     showPriority: projectShowPriority,
+    showAgentAssignments: projectShowAgentAssignments,
   } = resolveProjectDisplayPreferences(displayPreferences, {
     showSubtaskCardsByDefault:
       projectDisplayDefaults?.showSubtaskCardsByDefault ??
@@ -100,7 +102,8 @@ function TaskCard({
       projectDisplayDefaults?.showAssigneesByDefault ??
       project?.showAssigneesByDefault,
     showPriorityByDefault:
-      projectDisplayDefaults?.showPriorityByDefault ?? project?.showPriorityByDefault,
+      projectDisplayDefaults?.showPriorityByDefault ??
+      project?.showPriorityByDefault,
   });
   const {
     showAssignees: globalShowAssignees,
@@ -113,7 +116,12 @@ function TaskCard({
   const showAssignees = isShareSurface
     ? globalShowAssignees
     : projectShowAssignees;
-  const showPriority = isShareSurface ? globalShowPriority : projectShowPriority;
+  const showPriority = isShareSurface
+    ? globalShowPriority
+    : projectShowPriority;
+  // SPEC-2026-12-04 T6: share surfaces never receive agent data (the share
+  // API projects nothing), so the toggle only applies to the workspace app.
+  const showAgentAssignments = !isShareSurface && projectShowAgentAssignments;
   const [isDeleteTaskModalOpen, setIsDeleteTaskModalOpen] = useState(false);
   const { data: externalLinks } = useExternalLinks(task.id);
   const { toggleSelection, isSelected, isFocused } = useBulkSelectionStore();
@@ -332,6 +340,9 @@ function TaskCard({
             )}
 
             <div className="flex items-center gap-1.5">
+              {showAgentAssignments && task.agentAssignment && (
+                <AgentAssignmentIndicator assignment={task.agentAssignment} />
+              )}
               {showPriority && (
                 <span className="inline-flex items-center gap-1 rounded border border-border/70 bg-muted/55 px-2 py-1 text-[10px] font-medium text-muted-foreground">
                   {getPriorityIcon(task.priority ?? "")}

@@ -12,10 +12,12 @@ type ProjectDisplayMenuProps = {
   showNextSubtaskPreview: boolean;
   showAssignees: boolean;
   showPriority: boolean;
+  showAgentAssignments: boolean;
   setShowSubtaskCards: (value: boolean) => void;
   setShowNextSubtaskPreview: (value: boolean) => void;
   setShowAssignees: (value: boolean) => void;
   setShowPriority: (value: boolean) => void;
+  setShowAgentAssignments: (value: boolean) => void;
 };
 
 export default function ProjectDisplayMenu({
@@ -23,10 +25,12 @@ export default function ProjectDisplayMenu({
   showNextSubtaskPreview,
   showAssignees,
   showPriority,
+  showAgentAssignments,
   setShowSubtaskCards,
   setShowNextSubtaskPreview,
   setShowAssignees,
   setShowPriority,
+  setShowAgentAssignments,
 }: ProjectDisplayMenuProps) {
   const { t } = useTranslation();
 
@@ -76,6 +80,14 @@ export default function ProjectDisplayMenu({
           className="min-h-11 rounded-md text-sm sm:min-h-8"
         >
           {t("tasks:display.showPriority")}
+        </DropdownMenuCheckboxItem>
+        <DropdownMenuCheckboxItem
+          closeOnClick={false}
+          checked={showAgentAssignments}
+          onCheckedChange={setShowAgentAssignments}
+          className="min-h-11 rounded-md text-sm sm:min-h-8"
+        >
+          {t("tasks:display.showAgentAssignments")}
         </DropdownMenuCheckboxItem>
       </DropdownMenuContent>
     </DropdownMenu>

@@ -3,8 +3,8 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   projectDisplayStorageKey,
-  resolveProjectDisplayPreferences,
   resetProjectDisplayCacheForTests,
+  resolveProjectDisplayPreferences,
   useProjectDisplayPreferences,
 } from "./project-display-preferences";
 
@@ -69,8 +69,8 @@ describe("project display preferences storage", () => {
       JSON.stringify({ showSubtaskCards: false, showNextSubtaskPreview: null }),
     );
 
-    const hook = renderHook(({ userId }) =>
-      useProjectDisplayPreferences(userId, "project-x"),
+    const hook = renderHook(
+      ({ userId }) => useProjectDisplayPreferences(userId, "project-x"),
       { initialProps: { userId: "user-a" } },
     );
 
@@ -90,6 +90,7 @@ describe("project display preferences storage", () => {
       showNextSubtaskPreview: null,
       showAssignees: null,
       showPriority: null,
+      showAgentAssignments: null,
     };
     expect(
       resolveProjectDisplayPreferences(prefs, {
@@ -102,6 +103,8 @@ describe("project display preferences storage", () => {
       showNextSubtaskPreview: true,
       showAssignees: false,
       showPriority: false,
+      // SPEC-2026-12-04 T6: agent indicators default to visible.
+      showAgentAssignments: true,
     });
     expect(
       resolveProjectDisplayPreferences(prefs, {
@@ -114,6 +117,7 @@ describe("project display preferences storage", () => {
       showNextSubtaskPreview: true,
       showAssignees: true,
       showPriority: true,
+      showAgentAssignments: true,
     });
     expect(
       resolveProjectDisplayPreferences(
@@ -122,6 +126,7 @@ describe("project display preferences storage", () => {
           showNextSubtaskPreview: false,
           showAssignees: false,
           showPriority: true,
+          showAgentAssignments: false,
         },
         {
           showSubtaskCardsByDefault: false,
@@ -134,6 +139,7 @@ describe("project display preferences storage", () => {
       showNextSubtaskPreview: false,
       showAssignees: false,
       showPriority: true,
+      showAgentAssignments: false,
     });
   });
 });
