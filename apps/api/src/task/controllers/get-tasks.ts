@@ -140,8 +140,9 @@ async function getAgentAssignmentsForProject(
   for (const row of bindingRows) {
     viewByBoundTaskId.set(row.taskId, {
       // Offline sessions keep their last known session title while the
-      // binding stays active (gray dot, same label).
-      title: row.title ?? "",
+      // binding stays active (gray dot, same label). A binding without any
+      // announced title falls back to the host — never a raw identifier.
+      title: row.title || row.host || "",
       host: row.host ?? "",
       online: row.lastSeenAt ? row.lastSeenAt.getTime() >= onlineCutoff : false,
     });

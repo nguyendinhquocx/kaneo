@@ -310,6 +310,36 @@ describe("API integration: board agent assignment projection (SPEC-2026-12-04 T5
     ).toMatchObject({ title: "Child session" });
   });
 
+  it("falls back to the host when a bound session never announced a title", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const bound = await seedTask(project.id, "No-title binding card");
+    await seedBoundSession({
+      userId: admin.user.id,
+      runtimeId: "pi-board-9",
+      projectId: project.id,
+      taskId: bound.id,
+      sessionId: "pi-session-notitle",
+      title: "",
+      host: "pi-laptop-2",
+    });
+
+    mockAuthenticatedSession(admin.user);
+    const { app } = createApp();
+    const rows = await listTasks(
+      app,
+      project.id,
+      "?includeAgentAssignments=true",
+    );
+    expect(rows.find((row) => row.id === bound.id)?.agentAssignment).toEqual({
+      title: "pi-laptop-2",
+      host: "pi-laptop-2",
+      online: true,
+    });
+  });
+
   it("sweep keeps presence rows backing active bindings but drops unbound stale rows", async () => {
     const admin = await createWorkspaceMember({ role: "admin" });
     const { project } = await createProjectFixture({
