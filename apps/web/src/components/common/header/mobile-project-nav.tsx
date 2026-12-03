@@ -1,15 +1,22 @@
 import {
-  CalendarDays,
+  BookOpen,
   Calendar,
+  CalendarDays,
   Check,
   FileText,
   Menu,
   Network,
   Plus,
+  Sheet,
   SquareKanban,
   Target,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import {
+  getProjectViewEntries,
+  type ProjectViewEntry,
+} from "@/components/common/project-view-entries";
+import { useAuth } from "@/components/providers/auth-provider/hooks/use-auth";
 import { Button } from "@/components/ui/button";
 import {
   Popover,
@@ -19,6 +26,10 @@ import {
 import icons from "@/constants/project-icons";
 import useGetProjects from "@/hooks/queries/project/use-get-projects";
 import { cn } from "@/lib/cn";
+import {
+  type ProjectNavigationViewKey,
+  useProjectNavigationPreferences,
+} from "@/store/project-navigation-preferences";
 
 type MobileProjectNavProps = {
   workspaceId: string;
@@ -28,6 +39,8 @@ type MobileProjectNavProps = {
     | "board"
     | "gantt"
     | "docs"
+    | "sheet"
+    | "docsApp"
     | "mindmap"
     | "goals"
     | "calendar";
@@ -35,6 +48,8 @@ type MobileProjectNavProps = {
   onSelectBacklog: () => void;
   onSelectGantt: () => void;
   onSelectDocs: () => void;
+  onSelectSheet: () => void;
+  onSelectDocsApp: () => void;
   onSelectMindMap: () => void;
   onSelectGoals: () => void;
   onSelectCalendar: () => void;
@@ -51,6 +66,21 @@ const VIEW_GRID_CLASSES = "grid grid-cols-2 gap-1 pointer-coarse:gap-2";
 const VIEW_ITEM_CLASSES =
   "flex w-full min-h-[36px] items-center justify-center gap-1 whitespace-nowrap rounded-md border px-2 text-xs font-medium transition-colors pointer-coarse:min-h-[44px]";
 
+const ICON_BY_VIEW_KEY: Record<
+  ProjectNavigationViewKey,
+  typeof Menu | undefined
+> = {
+  backlog: undefined,
+  board: SquareKanban,
+  gantt: CalendarDays,
+  docs: FileText,
+  sheet: Sheet,
+  docsApp: BookOpen,
+  mindmap: Network,
+  goals: Target,
+  calendar: Calendar,
+};
+
 export default function MobileProjectNav({
   workspaceId,
   projectId,
@@ -59,6 +89,8 @@ export default function MobileProjectNav({
   onSelectBacklog,
   onSelectGantt,
   onSelectDocs,
+  onSelectSheet,
+  onSelectDocsApp,
   onSelectMindMap,
   onSelectGoals,
   onSelectCalendar,
@@ -68,47 +100,85 @@ export default function MobileProjectNav({
 }: MobileProjectNavProps) {
   const { t } = useTranslation("embedded");
   const { t: tGoals } = useTranslation("goals");
+  const { user } = useAuth();
   const { data: projects = [] } = useGetProjects({ workspaceId });
+  const { isViewHidden, setViewHidden } = useProjectNavigationPreferences(
+    user?.id ?? null,
+    workspaceId,
+  );
+
+  // SPEC-2026-12-04 T4: hidden views lose only their picker shortcut; the
+  // customize section below always lists every entry so hiding is undoable.
+  const allEntries = getProjectViewEntries(t, tGoals).filter(
+    (entry: ProjectViewEntry) => entry.key !== "mindmap" || showMindMap,
+  );
+  const shortcutEntries = allEntries.filter(
+    (entry) => !isViewHidden(entry.key),
+  );
+
+  const viewShortcuts = shortcutEntries.filter(
+    (entry) => entry.group === "views",
+  );
+  const appShortcuts = shortcutEntries.filter(
+    (entry) => entry.group === "apps",
+  );
+
+  const renderShortcut = (view: {
+    key: ProjectNavigationViewKey;
+    label: string;
+    icon?: typeof Menu;
+    onSelect: () => void;
+  }) => {
+    const Icon = view.icon;
+    return (
+      <button
+        key={view.key}
+        type="button"
+        aria-current={activeView === view.key ? "true" : undefined}
+        onClick={view.onSelect}
+        className={cn(
+          VIEW_ITEM_CLASSES,
+          activeView === view.key
+            ? "border-border bg-secondary text-foreground"
+            : "border-transparent text-muted-foreground hover:bg-accent",
+        )}
+      >
+        {Icon ? <Icon className="size-3.5" /> : null}
+        {view.label}
+      </button>
+    );
+  };
+
+  const VIEW_SELECTORS: Record<ProjectNavigationViewKey, () => void> = {
+    backlog: onSelectBacklog,
+    board: onSelectBoard,
+    gantt: onSelectGantt,
+    docs: onSelectDocs,
+    sheet: onSelectSheet,
+    docsApp: onSelectDocsApp,
+    mindmap: onSelectMindMap,
+    goals: onSelectGoals,
+    calendar: onSelectCalendar,
+  };
 
   const views: Array<{
     key: typeof activeView;
     label: string;
     icon?: typeof Menu;
     onSelect: () => void;
-  }> = [
-    { key: "backlog", label: "Backlog", onSelect: onSelectBacklog },
-    {
-      key: "board",
-      label: "Board",
-      icon: SquareKanban,
-      onSelect: onSelectBoard,
-    },
-    {
-      key: "gantt",
-      label: "Gantt",
-      icon: CalendarDays,
-      onSelect: onSelectGantt,
-    },
-    {
-      key: "mindmap",
-      label: t("mindMapPageTitle"),
-      icon: Network,
-      onSelect: onSelectMindMap,
-    },
-    { key: "docs", label: "Docs", icon: FileText, onSelect: onSelectDocs },
-    {
-      key: "goals",
-      label: tGoals("pageTitle"),
-      icon: Target,
-      onSelect: onSelectGoals,
-    },
-    {
-      key: "calendar",
-      label: t("calendarPageTitle"),
-      icon: Calendar,
-      onSelect: onSelectCalendar,
-    },
-  ];
+  }> = viewShortcuts.map((entry) => ({
+    key: entry.key,
+    label: entry.label,
+    icon: ICON_BY_VIEW_KEY[entry.key],
+    onSelect: VIEW_SELECTORS[entry.key],
+  }));
+
+  const apps = appShortcuts.map((entry) => ({
+    key: entry.key,
+    label: entry.label,
+    icon: ICON_BY_VIEW_KEY[entry.key],
+    onSelect: VIEW_SELECTORS[entry.key],
+  }));
 
   return (
     <Popover>
@@ -130,31 +200,41 @@ export default function MobileProjectNav({
             <p className="px-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
               View
             </p>
-            <div className={VIEW_GRID_CLASSES}>
-              {views
-                .filter((view) => view.key !== "mindmap" || showMindMap)
-                .map((view) => {
-                  const Icon = view.icon;
-                  return (
-                    <button
-                      key={view.key}
-                      type="button"
-                      aria-current={
-                        activeView === view.key ? "true" : undefined
-                      }
-                      onClick={view.onSelect}
-                      className={cn(
-                        VIEW_ITEM_CLASSES,
-                        activeView === view.key
-                          ? "border-border bg-secondary text-foreground"
-                          : "border-transparent text-muted-foreground hover:bg-accent",
-                      )}
-                    >
-                      {Icon ? <Icon className="size-3.5" /> : null}
-                      {view.label}
-                    </button>
-                  );
-                })}
+            <div className={VIEW_GRID_CLASSES}>{views.map(renderShortcut)}</div>
+          </div>
+
+          <div className="space-y-1">
+            <p className="px-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+              {t("appGroupApps")}
+            </p>
+            <div className={VIEW_GRID_CLASSES}>{apps.map(renderShortcut)}</div>
+          </div>
+
+          {/* SPEC-2026-12-04 T4: the customize entry point is always
+          reachable and lists every view, including hidden ones — hiding a
+          view removes only its shortcut above. */}
+          <div className="space-y-1">
+            <p className="px-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+              {t("navCustomize")}
+            </p>
+            <div className="space-y-0.5">
+              {allEntries.map((entry) => {
+                const isVisible = !isViewHidden(entry.key);
+                return (
+                  <label
+                    key={entry.key}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-foreground transition-colors hover:bg-accent pointer-coarse:min-h-[44px]"
+                  >
+                    <input
+                      type="checkbox"
+                      className="size-3.5 shrink-0 accent-primary"
+                      checked={isVisible}
+                      onChange={() => setViewHidden(entry.key, isVisible)}
+                    />
+                    {entry.label}
+                  </label>
+                );
+              })}
             </div>
           </div>
 

@@ -2170,7 +2170,8 @@
       "showSubtaskCards": "Показывать карточки подзадач",
       "showNextSubtaskPreview": "Показывать следующую подзадачу",
       "showAssignees": "Показывать исполнителей",
-      "showPriority": "Показывать приоритет"
+      "showPriority": "Показывать приоритет",
+      "showAgentAssignments": "Показать назначенных агентов"
     },
     "workMarkers": {
       "title": "Маркер",
@@ -2391,7 +2392,7 @@
       "saved": "Saved",
       "saving": "Saving…"
     },
-    "title": "Docs",
+    "title": "Vault",
     "titlePlaceholder": "Document title",
     "unarchive": "Restore",
     "untitled": "Untitled document",
@@ -2641,6 +2642,12 @@
       "saveError": "Не удалось сохранить настройку. Попробуйте ещё раз."
     },
     "calendarDisabledByWorkspace": "Календарь отключён для этого рабочего пространства. Управляющий может включить его снова в Настройки → Интеграции.",
-    "mindMapDisabledByWorkspace": "Интеллектуальная карта отключена для этого рабочего пространства. Управляющий может включить её снова в Настройки → Интеграции."
+    "mindMapDisabledByWorkspace": "Интеллектуальная карта отключена для этого рабочего пространства. Управляющий может включить её снова в Настройки → Интеграции.",
+    "appGroupApps": "Apps",
+    "navCustomize": "Настроить представления",
+    "sheetPageTitle": "Sheet",
+    "docsAppPageTitle": "Docs",
+    "sheetFrameTitle": "Quoc Sheet",
+    "docsAppFrameTitle": "Quoc Docs"
   }
 }

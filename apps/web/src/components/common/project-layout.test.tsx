@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetProjectNavigationCacheForTests } from "@/store/project-navigation-preferences";
 import ProjectLayout from "./project-layout";
 
 const locationPathname = vi.hoisted(() => vi.fn());
@@ -15,9 +16,15 @@ vi.mock("react-i18next", () => ({
           mindMapPageTitle: "Mind Map",
           calendarPageTitle: "Calendar",
           pageTitle: "Goals",
+          navCustomize: "Customize views",
+          appGroupApps: "Apps",
         }) as Record<string, string>
       )[key] ?? key,
   }),
+}));
+
+vi.mock("@/components/providers/auth-provider/hooks/use-auth", () => ({
+  useAuth: () => ({ user: { id: "u-1" } }),
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -124,6 +131,8 @@ beforeEach(() => {
     data: { wisemapping: { enabled: true } },
     isSuccess: true,
   });
+  window.localStorage.removeItem("kaneo:project-navigation:u-1:ws-1");
+  resetProjectNavigationCacheForTests();
 });
 
 describe("ProjectLayout mind map view", () => {
@@ -334,7 +343,7 @@ describe("ProjectLayout goals/calendar views (SPEC-2026-12-02 T3/T4)", () => {
     expect(calendarTab).toHaveAttribute("aria-current", "true");
   });
 
-  it("orders the switcher tabs backlog -> tasks -> gantt -> docs -> mind map -> goals -> calendar", () => {
+  it("orders the switcher tabs backlog -> tasks -> gantt -> vault -> mind map -> goals -> calendar -> sheet -> docs", () => {
     locationPathname.mockReturnValue(
       "/dashboard/workspace/ws-1/project/p-1/board",
     );
@@ -352,16 +361,18 @@ describe("ProjectLayout goals/calendar views (SPEC-2026-12-02 T3/T4)", () => {
       "Backlog",
       "Tasks",
       "Gantt",
-      "Docs",
+      "Vault",
       "Mind Map",
       "Goals",
       "Calendar",
+      "Sheet",
+      "Docs",
     ].map((name) => {
       const tab = screen.getByRole("button", { name });
       return [...switcher.children].indexOf(tab);
     });
     expect(order).toEqual([...order].sort((a, b) => a - b));
-    expect(new Set(order).size).toBe(7);
+    expect(new Set(order).size).toBe(9);
   });
 
   it("keeps Docs across a project switch (list, never a stale document id)", () => {
@@ -382,6 +393,7 @@ describe("ProjectLayout goals/calendar views (SPEC-2026-12-02 T3/T4)", () => {
       search: Record<string, unknown>;
     };
     expect(call.to).toContain("/docs");
+    expect(call.to).not.toContain("docs-app");
     expect(call.to).not.toContain("p-1");
     expect(call.search).toEqual({});
   });
@@ -416,5 +428,208 @@ describe("ProjectLayout goals/calendar views (SPEC-2026-12-02 T3/T4)", () => {
     fireEvent.click(screen.getByTestId("crumb-project"));
     const call = navigateSpy.mock.calls[0]?.[0] as { to: string };
     expect(call.to).toContain("/calendar");
+  });
+});
+
+describe("ProjectLayout sheet/docs-app views (SPEC-2026-12-04 T3)", () => {
+  it("detects the sheet route and shows the Sheet tab", () => {
+    locationPathname.mockReturnValue(
+      "/dashboard/workspace/ws-1/project/p-1/sheet",
+    );
+
+    render(
+      <ProjectLayout projectId="p-1" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+
+    expect(screen.getByTestId("mobile-nav-mock")).toHaveAttribute(
+      "data-active-view",
+      "sheet",
+    );
+    const sheetTab = screen.getByRole("button", { name: "Sheet" });
+    expect(sheetTab).toHaveAttribute("aria-current", "true");
+  });
+
+  it("detects the docs-app route and shows the Docs app tab", () => {
+    locationPathname.mockReturnValue(
+      "/dashboard/workspace/ws-1/project/p-1/docs-app",
+    );
+
+    render(
+      <ProjectLayout projectId="p-1" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+
+    expect(screen.getByTestId("mobile-nav-mock")).toHaveAttribute(
+      "data-active-view",
+      "docsApp",
+    );
+    const docsAppTab = screen.getByRole("button", { name: "Docs" });
+    expect(docsAppTab).toHaveAttribute("aria-current", "true");
+    // Exact-segment matching: /docs-app must NOT light up the Vault tab.
+    expect(screen.getByRole("button", { name: "Vault" })).not.toHaveAttribute(
+      "aria-current",
+    );
+  });
+
+  it("keeps Sheet across a project switch", () => {
+    locationPathname.mockReturnValue(
+      "/dashboard/workspace/ws-1/project/p-1/sheet",
+    );
+
+    render(
+      <ProjectLayout projectId="p-1" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+
+    fireEvent.click(screen.getByTestId("crumb-project"));
+    const call = navigateSpy.mock.calls[0]?.[0] as { to: string };
+    expect(call.to).toContain("/sheet");
+    expect(call.to).not.toContain("p-1");
+  });
+
+  it("keeps the Docs app across a project switch without leaking the segment into /docs", () => {
+    locationPathname.mockReturnValue(
+      "/dashboard/workspace/ws-1/project/p-1/docs-app",
+    );
+
+    render(
+      <ProjectLayout projectId="p-1" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+
+    fireEvent.click(screen.getByTestId("crumb-project"));
+    const call = navigateSpy.mock.calls[0]?.[0] as { to: string };
+    expect(call.to).toContain("/docs-app");
+    expect(call.to.endsWith("/docs")).toBe(false);
+  });
+
+  it("shows the internal docs list tab as Vault, not Docs", () => {
+    locationPathname.mockReturnValue(
+      "/dashboard/workspace/ws-1/project/p-1/docs",
+    );
+
+    render(
+      <ProjectLayout projectId="p-1" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+
+    expect(screen.getByRole("button", { name: "Vault" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+  });
+});
+
+describe("ProjectLayout navigation visibility prefs (SPEC-2026-12-04 T4)", () => {
+  function renderLayout(
+    pathname = "/dashboard/workspace/ws-1/project/p-1/board",
+  ) {
+    locationPathname.mockReturnValue(pathname);
+    return render(
+      <ProjectLayout projectId="p-1" workspaceId="ws-1">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+  }
+
+  function setStoredHiddenViews(hiddenViews: string[]) {
+    window.localStorage.setItem(
+      "kaneo:project-navigation:u-1:ws-1",
+      JSON.stringify({ hiddenViews }),
+    );
+    resetProjectNavigationCacheForTests();
+  }
+
+  it("shows every view shortcut by default, including Sheet and Docs", () => {
+    renderLayout();
+
+    for (const name of [
+      "Backlog",
+      "Tasks",
+      "Gantt",
+      "Vault",
+      "Mind Map",
+      "Goals",
+      "Calendar",
+      "Sheet",
+      "Docs",
+    ]) {
+      expect(screen.getByRole("button", { name })).toBeInTheDocument();
+    }
+  });
+
+  it("removes only the shortcut when a view is hidden locally", () => {
+    setStoredHiddenViews(["docs", "sheet"]);
+    renderLayout();
+
+    expect(screen.queryByRole("button", { name: "Vault" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Sheet" })).toBeNull();
+    // The rest of the strip stays.
+    expect(screen.getByRole("button", { name: "Tasks" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Docs" })).toBeInTheDocument();
+  });
+
+  it("keeps the customize entry point reachable with every shortcut hidden", () => {
+    setStoredHiddenViews([
+      "backlog",
+      "board",
+      "gantt",
+      "docs",
+      "sheet",
+      "docsApp",
+      "mindmap",
+      "goals",
+      "calendar",
+    ]);
+    renderLayout();
+
+    const customize = screen.getByRole("button", {
+      name: "Customize views",
+    });
+    expect(customize).toBeInTheDocument();
+
+    fireEvent.click(customize);
+    // Every view is listed in the menu, including hidden ones.
+    expect(
+      screen.getByRole("menuitemcheckbox", { name: "Vault" }),
+    ).toHaveAttribute("aria-checked", "false");
+    expect(
+      screen.getByRole("menuitemcheckbox", { name: "Tasks" }),
+    ).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("keeps a hidden view routable: an active hidden view does not crash the strip", () => {
+    setStoredHiddenViews(["docs"]);
+    renderLayout("/dashboard/workspace/ws-1/project/p-1/docs");
+
+    // The hidden view's shortcut is gone, but the shell still resolves the
+    // route (mobile nav receives the active view; no shortcut re-appears).
+    expect(screen.getByTestId("mobile-nav-mock")).toHaveAttribute(
+      "data-active-view",
+      "docs",
+    );
+    expect(screen.queryByRole("button", { name: "Vault" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Tasks" })).toBeInTheDocument();
+  });
+
+  it("does not leak prefs across workspaces (key is userId+workspaceId scoped)", () => {
+    setStoredHiddenViews(["sheet"]);
+    locationPathname.mockReturnValue(
+      "/dashboard/workspace/ws-1/project/p-1/board",
+    );
+
+    render(
+      <ProjectLayout projectId="p-1" workspaceId="ws-OTHER">
+        <div>content</div>
+      </ProjectLayout>,
+    );
+
+    expect(screen.getByRole("button", { name: "Sheet" })).toBeInTheDocument();
   });
 });

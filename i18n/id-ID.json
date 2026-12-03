@@ -2110,7 +2110,8 @@
       "showSubtaskCards": "Tampilkan kartu subtugas",
       "showNextSubtaskPreview": "Tampilkan subtugas berikutnya",
       "showAssignees": "Tampilkan penanggung jawab",
-      "showPriority": "Tampilkan prioritas"
+      "showPriority": "Tampilkan prioritas",
+      "showAgentAssignments": "Tampilkan agen yang ditugaskan"
     },
     "workMarkers": {
       "title": "Penanda",
@@ -2329,7 +2330,7 @@
       "saved": "Saved",
       "saving": "Saving…"
     },
-    "title": "Docs",
+    "title": "Vault",
     "titlePlaceholder": "Document title",
     "unarchive": "Restore",
     "untitled": "Untitled document",
@@ -2579,6 +2580,12 @@
       "saveError": "Pengaturan integrasi tidak dapat disimpan. Coba lagi."
     },
     "calendarDisabledByWorkspace": "Kalender dinonaktifkan untuk ruang kerja ini. Pengelola ruang kerja dapat mengaktifkannya kembali di Pengaturan → Integrasi.",
-    "mindMapDisabledByWorkspace": "Mind Map dinonaktifkan untuk ruang kerja ini. Pengelola ruang kerja dapat mengaktifkannya kembali di Pengaturan → Integrasi."
+    "mindMapDisabledByWorkspace": "Mind Map dinonaktifkan untuk ruang kerja ini. Pengelola ruang kerja dapat mengaktifkannya kembali di Pengaturan → Integrasi.",
+    "appGroupApps": "Apps",
+    "navCustomize": "Sesuaikan tampilan",
+    "sheetPageTitle": "Sheet",
+    "docsAppPageTitle": "Docs",
+    "sheetFrameTitle": "Quoc Sheet",
+    "docsAppFrameTitle": "Quoc Docs"
   }
 }

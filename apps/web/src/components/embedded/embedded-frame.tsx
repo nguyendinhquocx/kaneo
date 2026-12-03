@@ -14,6 +14,18 @@ type EmbeddedFrameProps = {
   title: string;
   /** URL for the always-available "open in its own tab" recovery action. */
   externalUrl: string;
+  /**
+   * Optional iframe permissions policy. SPEC-2026-12-04 T3: only callers
+   * whose embedded service genuinely needs clipboard access (Sheet, Docs)
+   * pass a value here; the frame never gets a sandbox attribute.
+   */
+  allow?: string;
+  /**
+   * SPEC-2026-12-04 T3: render the Open + Reload toolbar above the frame at
+   * all times (not only on error). Recovery stays one click away even when
+   * the frame silently loads a blank page.
+   */
+  showToolbar?: boolean;
   className?: string;
   testId?: string;
 };
@@ -27,6 +39,8 @@ export default function EmbeddedFrame({
   src,
   title,
   externalUrl,
+  allow,
+  showToolbar = false,
   className,
   testId,
 }: EmbeddedFrameProps) {
@@ -45,6 +59,12 @@ export default function EmbeddedFrame({
     return () => clearTimeout(timer);
   }, [isLoading, reloadKey]);
 
+  const handleReload = () => {
+    setHasError(false);
+    setIsLoading(true);
+    setReloadKey((key) => key + 1);
+  };
+
   if (hasError) {
     return (
       <div
@@ -57,11 +77,7 @@ export default function EmbeddedFrame({
             variant="outline"
             size="sm"
             className="pointer-coarse:min-h-11"
-            onClick={() => {
-              setHasError(false);
-              setIsLoading(true);
-              setReloadKey((key) => key + 1);
-            }}
+            onClick={handleReload}
           >
             <RefreshCw className="size-4" />
             {t("retry")}
@@ -83,32 +99,61 @@ export default function EmbeddedFrame({
   }
 
   return (
-    <div className={cn("relative h-full w-full", className)}>
-      {isLoading && (
-        <div
-          role="status"
-          className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-background px-4 text-center"
-        >
-          <span className="text-sm text-muted-foreground">{t("loading")}</span>
-          {showSlowHint && (
-            <span className="max-w-md text-xs text-muted-foreground">
-              {t("frameSlowHint")}
-            </span>
-          )}
+    <div className={cn("flex h-full w-full flex-col", className)}>
+      {showToolbar && (
+        <div className="flex shrink-0 items-center justify-end gap-1 border-b border-border/60 bg-background px-2 py-1">
+          <Button
+            variant="ghost"
+            size="xs"
+            className="gap-1.5 px-2 pointer-coarse:min-h-11"
+            onClick={handleReload}
+          >
+            <RefreshCw className="size-3.5" />
+            {t("reload")}
+          </Button>
+          <Button
+            variant="ghost"
+            size="xs"
+            className="gap-1.5 px-2 pointer-coarse:min-h-11"
+            render={
+              <a href={externalUrl} target="_blank" rel="noopener noreferrer" />
+            }
+          >
+            <ExternalLink className="size-3.5" />
+            {t("openExternally")}
+          </Button>
         </div>
       )}
-      <iframe
-        key={reloadKey}
-        src={src}
-        title={title}
-        data-testid={testId}
-        onLoad={() => setIsLoading(false)}
-        onError={() => {
-          setIsLoading(false);
-          setHasError(true);
-        }}
-        className="h-full w-full border-0 bg-background"
-      />
+      <div className="relative min-h-0 flex-1">
+        {isLoading && (
+          <div
+            role="status"
+            className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-background px-4 text-center"
+          >
+            <span className="text-sm text-muted-foreground">
+              {t("loading")}
+            </span>
+            {showSlowHint && (
+              <span className="max-w-md text-xs text-muted-foreground">
+                {t("frameSlowHint")}
+              </span>
+            )}
+          </div>
+        )}
+        <iframe
+          key={reloadKey}
+          src={src}
+          title={title}
+          allow={allow}
+          data-testid={testId}
+          onLoad={() => setIsLoading(false)}
+          onError={() => {
+            setIsLoading(false);
+            setHasError(true);
+          }}
+          className="h-full w-full border-0 bg-background"
+        />
+      </div>
     </div>
   );
 }

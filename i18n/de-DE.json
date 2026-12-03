@@ -2110,7 +2110,8 @@
       "showSubtaskCards": "Unteraufgaben-Karten anzeigen",
       "showNextSubtaskPreview": "Nächste Unteraufgabe anzeigen",
       "showAssignees": "Zugewiesene anzeigen",
-      "showPriority": "Priorität anzeigen"
+      "showPriority": "Priorität anzeigen",
+      "showAgentAssignments": "Zugewiesene Agents anzeigen"
     },
     "workMarkers": {
       "title": "Marker",
@@ -2329,7 +2330,7 @@
       "saved": "Saved",
       "saving": "Saving…"
     },
-    "title": "Docs",
+    "title": "Vault",
     "titlePlaceholder": "Document title",
     "unarchive": "Restore",
     "untitled": "Untitled document",
@@ -2579,6 +2580,12 @@
       "saveError": "Integrationseinstellung konnte nicht gespeichert werden. Bitte erneut versuchen."
     },
     "calendarDisabledByWorkspace": "Der Kalender ist für diesen Workspace deaktiviert. Ein Workspace-Manager kann ihn unter Einstellungen → Integrationen wieder aktivieren.",
-    "mindMapDisabledByWorkspace": "Mind Map ist für diesen Workspace deaktiviert. Ein Workspace-Manager kann sie unter Einstellungen → Integrationen wieder aktivieren."
+    "mindMapDisabledByWorkspace": "Mind Map ist für diesen Workspace deaktiviert. Ein Workspace-Manager kann sie unter Einstellungen → Integrationen wieder aktivieren.",
+    "appGroupApps": "Apps",
+    "navCustomize": "Ansichten anpassen",
+    "sheetPageTitle": "Sheet",
+    "docsAppPageTitle": "Docs",
+    "sheetFrameTitle": "Quoc Sheet",
+    "docsAppFrameTitle": "Quoc Docs"
   }
 }

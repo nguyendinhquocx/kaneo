@@ -8623,6 +8623,9 @@
 						},
 						"showPriority": {
 							"type": "string"
+						},
+						"showAgentAssignments": {
+							"type": "string"
 						}
 					},
 					"required": [
@@ -8630,7 +8633,8 @@
 						"showSubtaskCards",
 						"showNextSubtaskPreview",
 						"showAssignees",
-						"showPriority"
+						"showPriority",
+						"showAgentAssignments"
 					]
 				},
 				"workMarkers": {
@@ -10564,6 +10568,24 @@
 				},
 				"mindMapDisabledByWorkspace": {
 					"type": "string"
+				},
+				"appGroupApps": {
+					"type": "string"
+				},
+				"navCustomize": {
+					"type": "string"
+				},
+				"sheetPageTitle": {
+					"type": "string"
+				},
+				"docsAppPageTitle": {
+					"type": "string"
+				},
+				"sheetFrameTitle": {
+					"type": "string"
+				},
+				"docsAppFrameTitle": {
+					"type": "string"
 				}
 			},
 			"required": [
@@ -10595,7 +10617,13 @@
 				"frameSlowHint",
 				"settings",
 				"calendarDisabledByWorkspace",
-				"mindMapDisabledByWorkspace"
+				"mindMapDisabledByWorkspace",
+				"appGroupApps",
+				"navCustomize",
+				"sheetPageTitle",
+				"docsAppPageTitle",
+				"sheetFrameTitle",
+				"docsAppFrameTitle"
 			]
 		}
 	},

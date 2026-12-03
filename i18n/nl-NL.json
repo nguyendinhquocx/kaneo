@@ -2110,7 +2110,8 @@
       "showSubtaskCards": "Subtaakkaarten tonen",
       "showNextSubtaskPreview": "Volgende subtaak tonen",
       "showAssignees": "Toegewezen personen tonen",
-      "showPriority": "Prioriteit tonen"
+      "showPriority": "Prioriteit tonen",
+      "showAgentAssignments": "Toegewezen agents tonen"
     },
     "workMarkers": {
       "title": "Markering",
@@ -2329,7 +2330,7 @@
       "saved": "Saved",
       "saving": "Saving…"
     },
-    "title": "Docs",
+    "title": "Vault",
     "titlePlaceholder": "Document title",
     "unarchive": "Restore",
     "untitled": "Untitled document",
@@ -2579,6 +2580,12 @@
       "saveError": "De instelling kon niet worden opgeslagen. Probeer het opnieuw."
     },
     "calendarDisabledByWorkspace": "De agenda is uitgeschakeld voor deze werkruimte. Een beheerder kan deze weer inschakelen via Instellingen → Integraties.",
-    "mindMapDisabledByWorkspace": "Mind Map is uitgeschakeld voor deze werkruimte. Een beheerder kan deze weer inschakelen via Instellingen → Integraties."
+    "mindMapDisabledByWorkspace": "Mind Map is uitgeschakeld voor deze werkruimte. Een beheerder kan deze weer inschakelen via Instellingen → Integraties.",
+    "appGroupApps": "Apps",
+    "navCustomize": "Weergaven aanpassen",
+    "sheetPageTitle": "Sheet",
+    "docsAppPageTitle": "Docs",
+    "sheetFrameTitle": "Quoc Sheet",
+    "docsAppFrameTitle": "Quoc Docs"
   }
 }

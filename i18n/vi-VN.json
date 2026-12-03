@@ -2110,7 +2110,8 @@
       "showSubtaskCards": "Hiện card công việc con",
       "showNextSubtaskPreview": "Hiện công việc con tiếp theo",
       "showAssignees": "Hiện người được giao",
-      "showPriority": "Hiện mức độ ưu tiên"
+      "showPriority": "Hiện mức độ ưu tiên",
+      "showAgentAssignments": "Hiện Agents được giao"
     },
     "workMarkers": {
       "title": "Marker",
@@ -2301,7 +2302,7 @@
     }
   },
   "documents": {
-    "title": "Tài liệu",
+    "title": "Vault",
     "untitled": "Tài liệu không tên",
     "listTitle": "Tài liệu",
     "empty": "Chưa có tài liệu nào. Tạo trang Markdown đầu tiên cho dự án này.",
@@ -2583,6 +2584,12 @@
       "saveError": "Không lưu được cài đặt tích hợp. Thử lại."
     },
     "calendarDisabledByWorkspace": "Workspace đã tắt Lịch. Người quản lý workspace có thể bật lại trong Cài đặt → Tích hợp.",
-    "mindMapDisabledByWorkspace": "Workspace đã tắt Mind Map. Người quản lý workspace có thể bật lại trong Cài đặt → Tích hợp."
+    "mindMapDisabledByWorkspace": "Workspace đã tắt Mind Map. Người quản lý workspace có thể bật lại trong Cài đặt → Tích hợp.",
+    "appGroupApps": "Apps",
+    "navCustomize": "Tùy chỉnh",
+    "sheetPageTitle": "Sheet",
+    "docsAppPageTitle": "Docs",
+    "sheetFrameTitle": "Quoc Sheet",
+    "docsAppFrameTitle": "Quoc Docs"
   }
 }

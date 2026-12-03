@@ -2110,7 +2110,8 @@
       "showSubtaskCards": "하위 작업 카드 표시",
       "showNextSubtaskPreview": "다음 하위 작업 표시",
       "showAssignees": "담당자 표시",
-      "showPriority": "우선순위 표시"
+      "showPriority": "우선순위 표시",
+      "showAgentAssignments": "할당된 에이전트 표시"
     },
     "workMarkers": {
       "title": "마커",
@@ -2329,7 +2330,7 @@
       "saved": "Saved",
       "saving": "Saving…"
     },
-    "title": "Docs",
+    "title": "Vault",
     "titlePlaceholder": "Document title",
     "unarchive": "Restore",
     "untitled": "Untitled document",
@@ -2579,6 +2580,12 @@
       "saveError": "연동 설정을 저장하지 못했습니다. 다시 시도하세요."
     },
     "calendarDisabledByWorkspace": "이 워크스페이스에서 캘린더가 꺼져 있습니다. 워크스페이스 관리자는 설정 → 연동에서 다시 켤 수 있습니다.",
-    "mindMapDisabledByWorkspace": "이 워크스페이스에서 마인드맵이 꺼져 있습니다. 워크스페이스 관리자는 설정 → 연동에서 다시 켤 수 있습니다."
+    "mindMapDisabledByWorkspace": "이 워크스페이스에서 마인드맵이 꺼져 있습니다. 워크스페이스 관리자는 설정 → 연동에서 다시 켤 수 있습니다.",
+    "appGroupApps": "Apps",
+    "navCustomize": "뷰 사용자 지정",
+    "sheetPageTitle": "Sheet",
+    "docsAppPageTitle": "Docs",
+    "sheetFrameTitle": "Quoc Sheet",
+    "docsAppFrameTitle": "Quoc Docs"
   }
 }

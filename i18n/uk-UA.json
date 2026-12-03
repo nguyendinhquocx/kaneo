@@ -2114,7 +2114,8 @@
       "showSubtaskCards": "Показувати картки підзавдань",
       "showNextSubtaskPreview": "Показувати наступне підзавдання",
       "showAssignees": "Показувати виконавців",
-      "showPriority": "Показувати пріоритет"
+      "showPriority": "Показувати пріоритет",
+      "showAgentAssignments": "Показати призначених агентів"
     },
     "workMarkers": {
       "title": "Маркер",
@@ -2335,7 +2336,7 @@
       "saved": "Saved",
       "saving": "Saving…"
     },
-    "title": "Docs",
+    "title": "Vault",
     "titlePlaceholder": "Document title",
     "unarchive": "Restore",
     "untitled": "Untitled document",
@@ -2585,6 +2586,12 @@
       "saveError": "Не вдалося зберегти налаштування. Спробуйте ще раз."
     },
     "calendarDisabledByWorkspace": "Календар вимкнено для цього робочого простору. Керівник може знову ввімкнути його в Налаштуваннях → Інтеграції.",
-    "mindMapDisabledByWorkspace": "Інтелектуальну карту вимкнено для цього робочого простору. Керівник може знову ввімкнути її в Налаштуваннях → Інтеграції."
+    "mindMapDisabledByWorkspace": "Інтелектуальну карту вимкнено для цього робочого простору. Керівник може знову ввімкнути її в Налаштуваннях → Інтеграції.",
+    "appGroupApps": "Apps",
+    "navCustomize": "Налаштувати подання",
+    "sheetPageTitle": "Sheet",
+    "docsAppPageTitle": "Docs",
+    "sheetFrameTitle": "Quoc Sheet",
+    "docsAppFrameTitle": "Quoc Docs"
   }
 }
