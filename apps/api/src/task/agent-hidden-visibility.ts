@@ -117,7 +117,10 @@ export async function getEffectivelyHiddenTaskIdsInProject(
     const childIds = [
       ...new Set(childEdges.map((edge) => edge.targetTaskId)),
     ].filter((id) => !hidden.has(id));
-    if (childIds.length === 0) break;
+    if (childIds.length === 0) {
+      frontier = [];
+      break;
+    }
     const children = await executor
       .select({ id: schema.taskTable.id, projectId: schema.taskTable.projectId })
       .from(schema.taskTable)
@@ -131,6 +134,15 @@ export async function getEffectivelyHiddenTaskIdsInProject(
     frontier = children
       .filter((child) => child.projectId === projectId)
       .map((child) => child.id);
+  }
+  if (frontier.length > 0) {
+    // A hidden chain exceeded the supported tree depth. Hide every task in
+    // the project rather than leave deeper descendants visible by accident.
+    const allProjectTasks = await executor
+      .select({ id: schema.taskTable.id })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.projectId, projectId));
+    for (const task of allProjectTasks) hidden.add(task.id);
   }
   return hidden;
 }
@@ -227,8 +239,9 @@ export async function classifyHiddenChildPlacement(
   if (!parent) throw agentHiddenNotFound();
   const ancestors = await loadAncestorChain(parent.id, parent.projectId, executor);
   if (ancestors === null) {
-    // Fail closed: broken ancestry can never be a hidden-child site.
-    return "shared_only";
+    // Fail closed: ancestry that cannot be proven visible is treated as
+    // inherited-hidden, so a child cannot accidentally become agent-visible.
+    return "inherited_hidden";
   }
   if (parent.agentHidden || ancestors.some((row) => row.agentHidden)) {
     return "inherited_hidden";
@@ -276,7 +289,7 @@ async function loadAncestorChain(
   const visited = new Set<string>([taskId]);
   let current = taskId;
   for (let depth = 0; depth <= MAX_ANCESTOR_DEPTH; depth += 1) {
-    const [edge] = await executor
+    const parentEdges = await executor
       .select({ sourceTaskId: schema.taskRelationTable.sourceTaskId })
       .from(schema.taskRelationTable)
       .where(
@@ -284,10 +297,13 @@ async function loadAncestorChain(
           eq(schema.taskRelationTable.targetTaskId, current),
           eq(schema.taskRelationTable.relationType, "subtask"),
         ),
-      )
-      .limit(1);
-    if (!edge) return chain;
-    if (visited.has(edge.sourceTaskId)) return null;
+      );
+    if (parentEdges.length === 0) return chain;
+    // The data contract is a tree. Multiple parents make ancestry ambiguous;
+    // fail closed instead of selecting whichever row PostgreSQL returns.
+    if (parentEdges.length !== 1) return null;
+    const parentId = parentEdges[0]?.sourceTaskId;
+    if (!parentId || visited.has(parentId)) return null;
     const [parent] = await executor
       .select({
         id: schema.taskTable.id,
@@ -295,9 +311,13 @@ async function loadAncestorChain(
         agentHidden: schema.taskTable.agentHidden,
       })
       .from(schema.taskTable)
-      .where(eq(schema.taskTable.id, edge.sourceTaskId))
+      .where(eq(schema.taskTable.id, parentId))
       .limit(1);
-    if (!parent || parent.projectId !== projectId) return null;
+    if (!parent) return null;
+    // Effective ancestry is defined within a project. A valid cross-project
+    // relation terminates this project's chain; it is not missing/corrupt
+    // ancestry and must not hide a visible foreign-project child.
+    if (parent.projectId !== projectId) return chain;
     visited.add(parent.id);
     chain.push({ id: parent.id, agentHidden: parent.agentHidden });
     current = parent.id;

@@ -186,6 +186,15 @@ describe("SubtaskRow reorder affordances and markers", () => {
     expect(cluster.textContent).toContain("×4");
   });
 
+  it("uses only the eye-slash icon for an effectively hidden subtask", () => {
+    renderRow({ ...task, effectiveAgentHidden: true });
+    const hiddenMarker = screen.getByRole("img", {
+      name: "tasks:subtasks.hiddenMarker",
+    });
+    expect(hiddenMarker.querySelector("svg.lucide-eye-off")).toBeInTheDocument();
+    expect(hiddenMarker).toHaveTextContent("");
+  });
+
   it("keeps all marker glyphs inline with the title on narrow rows", () => {
     const allRepeated: Task = {
       ...task,

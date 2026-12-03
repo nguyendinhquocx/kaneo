@@ -58,6 +58,8 @@ export const taskSchema = v.object({
   dueDate: v.optional(v.date()),
   createdAt: v.date(),
   workMarkerCounts: taskMarkerCountsSchema,
+  agentHidden: v.optional(v.boolean()),
+  effectiveAgentHidden: v.optional(v.boolean()),
 });
 
 export const activitySchema = v.object({
@@ -83,6 +85,8 @@ export const activitySchema = v.object({
   externalUserAvatar: v.nullable(v.string()),
   externalSource: v.nullable(v.string()),
   externalUrl: v.nullable(v.string()),
+  agentHidden: v.optional(v.boolean()),
+  effectiveAgentHidden: v.optional(v.boolean()),
 });
 
 export const timeEntrySchema = v.object({
@@ -274,6 +278,8 @@ export const commentSchema = v.object({
   content: v.string(),
   createdAt: v.date(),
   updatedAt: v.date(),
+  agentHidden: v.optional(v.boolean()),
+  effectiveAgentHidden: v.optional(v.boolean()),
   user: v.optional(
     v.object({
       name: v.string(),

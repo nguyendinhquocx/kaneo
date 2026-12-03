@@ -23,6 +23,7 @@ import {
   userTable,
 } from "../../database/schema";
 import { normalizeWorkMarkerCounts } from "../work-marker-counts";
+import { getEffectivelyHiddenTaskIdsInProject } from "../agent-hidden-visibility";
 
 type GetTasksOptions = {
   assigneeId?: string;
@@ -367,8 +368,10 @@ async function getTasks(projectId: string, options: GetTasksOptions = {}) {
     return null;
   };
 
+  const hiddenTaskIds = await getEffectivelyHiddenTaskIdsInProject(projectId);
   const decorateTask = (task: (typeof paginatedTasks)[number]) => ({
     ...task,
+    effectiveAgentHidden: task.agentHidden || hiddenTaskIds.has(task.id),
     workMarkerCounts: normalizeWorkMarkerCounts(task.workMarkerCounts),
     isSubtask: childRelationByTaskId.has(task.id),
     nextSubtaskPreview: buildNextSubtaskPreview(task.id),

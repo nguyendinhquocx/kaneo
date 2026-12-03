@@ -56,10 +56,7 @@ export async function publicMoveTask(
   if (!task) throw new HTTPException(404, { message: "Not found" });
   // SPEC-2026-12-02-kaneo-agent-hidden-context-items: hidden cards are not
   // movable through any bearer projection.
-  if (
-    task.status !== body.status &&
-    (await isTaskEffectivelyAgentHidden(task.id))
-  ) {
+  if (await isTaskEffectivelyAgentHidden(task.id)) {
     throw new HTTPException(404, { message: "Not found" });
   }
   await assertValidTaskStatus(body.status, link.resourceId);

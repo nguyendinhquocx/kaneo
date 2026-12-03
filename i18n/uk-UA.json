@@ -1837,7 +1837,17 @@
       "dragStart": "Завдання {{title}} піднято. Позиція {{position}} із {{total}}.",
       "dragMove": "{{title}} переміщено на позицію {{position}} із {{total}}.",
       "dragEnd": "{{title}} розміщено на позиції {{position}} із {{total}}.",
-      "dragCancel": "Перетягування {{title}} скасовано. Позицію збережено."
+      "dragCancel": "Перетягування {{title}} скасовано. Позицію збережено.",
+      "hideFromAgent": "Приховати від агента",
+      "hiddenByParent": "Приховано батьківським завданням",
+      "hiddenOnlyUnderRoot": "Приховувати можна лише під кореневою карткою",
+      "hiddenMarker": "Приховано",
+      "rowFocus": "Підзавдання {{title}}, {{state}}",
+      "selected": "вибрано",
+      "notSelected": "не вибрано",
+      "adding": "Додавання…",
+      "retryCreate": "Повторити",
+      "uncertainCreate": "Не вдалося підтвердити збереження. Спробуйте ще раз перед редагуванням або скасуванням."
     },
     "properties": {
       "title": "Властивості",

@@ -1845,7 +1845,17 @@
       "dragStart": "Выбрана задача «{{title}}». Позиция {{position}} из {{total}}.",
       "dragMove": "Задача «{{title}}» перемещена на позицию {{position}} из {{total}}.",
       "dragEnd": "Задача «{{title}}» установлена на позицию {{position}} из {{total}}.",
-      "dragCancel": "Перетаскивание задачи «{{title}}» отменено. Позиция сохранена."
+      "dragCancel": "Перетаскивание задачи «{{title}}» отменено. Позиция сохранена.",
+      "hideFromAgent": "Скрыть от агента",
+      "hiddenByParent": "Скрыто родительской задачей",
+      "hiddenOnlyUnderRoot": "Скрывать можно только под корневой карточкой",
+      "hiddenMarker": "Скрыто",
+      "rowFocus": "Подзадача {{title}}, {{state}}",
+      "selected": "выбрана",
+      "notSelected": "не выбрана",
+      "adding": "Добавление…",
+      "retryCreate": "Повторить",
+      "uncertainCreate": "Не удалось подтвердить сохранение. Повторите попытку перед изменением или отменой."
     },
     "properties": {
       "title": "Свойства",

@@ -7,6 +7,7 @@ import { deleteOrphanedAssets } from "../../storage/cleanup-assets";
 import { stripReservedActorFromEventData } from "../../agent-session/agent-actor-projection";
 import { markQueuedCommentDeliveriesStaleWith } from "../../agent-session/delivery-service";
 import { lockBindingProjectScope } from "../../task/lock-binding-project-scope";
+import { markOwnerMutationReceiptsDeletedWith } from "../../task/owner-mutation-receipt";
 
 async function deleteComment(userId: string, id: string) {
   const [existing] = await db
@@ -66,6 +67,7 @@ async function deleteComment(userId: string, id: string) {
       .returning();
     if (!row) return null;
     await markQueuedCommentDeliveriesStaleWith(tx, row.id);
+    await markOwnerMutationReceiptsDeletedWith(tx, [], [row.id]);
     return row;
   });
 
@@ -85,11 +87,21 @@ async function deleteComment(userId: string, id: string) {
     .limit(1);
 
   if (task) {
-    await publishEvent("comment.deleted", {
-      ...deletedComment,
-      projectId: task.projectId,
-      userId,
-    });
+    if (deletedComment.agentHidden) {
+      await publishEvent("comment.hidden_deleted", {
+        id: deletedComment.id,
+        taskId: deletedComment.taskId,
+        type: deletedComment.type,
+        projectId: task.projectId,
+        userId,
+      });
+    } else {
+      await publishEvent("comment.deleted", {
+        ...deletedComment,
+        projectId: task.projectId,
+        userId,
+      });
+    }
   }
 
   deleteOrphanedAssets(deletedComment.content, null, {

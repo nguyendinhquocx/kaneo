@@ -30,6 +30,9 @@ vi.mock("@/hooks/use-workspace-permission", () => ({
 vi.mock("@/components/share/share-capability", () => ({
   getShareCapability: () => uiState.capability,
 }));
+vi.mock("@/components/share/copy-share-link-button", () => ({
+  CopyShareLinkButton: () => <button type="button">share:copy</button>,
+}));
 vi.mock("@/hooks/queries/agent-session/use-get-task-binding-status", () => ({
   useGetTaskBindingStatus: () => ({ data: uiState.binding, isLoading: false, isError: false }),
 }));
@@ -128,7 +131,11 @@ vi.mock("@/components/ui/tooltip", async () => {
 });
 
 function renderCommentCard(
-  options: Partial<typeof uiState> & { externalSource?: string | null } = {},
+  options: Partial<typeof uiState> & {
+    externalSource?: string | null;
+    agentHidden?: boolean;
+    effectiveAgentHidden?: boolean;
+  } = {},
 ) {
   uiState.canShare = options.canShare ?? false;
   uiState.canUpdate = options.canUpdate ?? false;
@@ -150,6 +157,8 @@ function renderCommentCard(
         content="Test comment"
         createdAt="2026-04-05T09:38:50.000Z"
         externalSource={options.externalSource}
+        agentHidden={options.agentHidden}
+        effectiveAgentHidden={options.effectiveAgentHidden}
         user={{
           id: "user-1",
           name: "Tin",
@@ -164,6 +173,17 @@ function renderCommentCard(
 afterEach(() => cleanup());
 
 describe("CommentCard", () => {
+  it("shows a static hidden marker and hides direct bearer share for hidden comments", () => {
+    renderCommentCard({ canShare: true, agentHidden: true, effectiveAgentHidden: true });
+    const hiddenMarker = screen.getByRole("img", {
+      name: "tasks:subtasks.hiddenMarker",
+    });
+    expect(hiddenMarker).toBeVisible();
+    expect(hiddenMarker.querySelector("svg.lucide-eye-off")).toBeInTheDocument();
+    expect(hiddenMarker).toHaveTextContent("");
+    expect(screen.queryByRole("button", { name: "share:copy" })).toBeNull();
+  });
+
   it("shows Send to Pi for task:update even without project:share", () => {
     renderCommentCard({
       currentUser: { id: "user-1" },

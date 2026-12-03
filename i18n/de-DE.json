@@ -1835,7 +1835,17 @@
       "dragStart": "{{title}} aufgenommen. Position {{position}} von {{total}}.",
       "dragMove": "{{title}}. Zu Position {{position}} von {{total}} verschoben.",
       "dragEnd": "{{title}} an Position {{position}} von {{total}} abgelegt.",
-      "dragCancel": "Ziehen von {{title}} abgebrochen. Position beibehalten."
+      "dragCancel": "Ziehen von {{title}} abgebrochen. Position beibehalten.",
+      "hideFromAgent": "Vor dem Agenten verbergen",
+      "hiddenByParent": "Vom übergeordneten Element verborgen",
+      "hiddenOnlyUnderRoot": "Nur unter der Stammkarte verbergen",
+      "hiddenMarker": "Verborgen",
+      "rowFocus": "Unteraufgabe {{title}}, {{state}}",
+      "selected": "ausgewählt",
+      "notSelected": "nicht ausgewählt",
+      "adding": "Wird hinzugefügt…",
+      "retryCreate": "Erneut versuchen",
+      "uncertainCreate": "Speichern nicht bestätigt. Erneut versuchen, um das Ergebnis vor dem Ändern oder Abbrechen abzugleichen."
     },
     "properties": {
       "title": "Eigenschaften",

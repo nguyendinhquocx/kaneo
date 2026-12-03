@@ -48,6 +48,7 @@ import { resolveDatabaseConnectionString } from "./resolve-database-url";
 import {
   accountTable,
   activityTable,
+  ownerMutationReceiptTable,
   agentPrincipalTable,
   agentSessionBindingTable,
   agentSessionDeliveryTable,
@@ -111,6 +112,7 @@ export const schema = {
   accountTable,
   assetTable,
   activityTable,
+  ownerMutationReceiptTable,
   agentPrincipalTable,
   agentSessionBindingTable,
   agentSessionDeliveryTable,

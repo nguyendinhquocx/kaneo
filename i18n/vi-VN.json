@@ -1835,7 +1835,17 @@
       "dragStart": "Đã nhấc {{title}}. Vị trí {{position}} trên {{total}}.",
       "dragMove": "{{title}}. Đã chuyển đến vị trí {{position}} trên {{total}}.",
       "dragEnd": "Đã thả {{title}} ở vị trí {{position}} trên {{total}}.",
-      "dragCancel": "Đã hủy kéo {{title}}. Giữ nguyên vị trí."
+      "dragCancel": "Đã hủy kéo {{title}}. Giữ nguyên vị trí.",
+      "hideFromAgent": "Ẩn với agent",
+      "hiddenByParent": "Ẩn theo cha",
+      "hiddenOnlyUnderRoot": "Chỉ ẩn dưới card gốc",
+      "hiddenMarker": "Ẩn",
+      "rowFocus": "Subtask {{title}}, {{state}}",
+      "selected": "đã chọn",
+      "notSelected": "chưa chọn",
+      "adding": "Đang thêm…",
+      "retryCreate": "Thử lại",
+      "uncertainCreate": "Chưa xác nhận được đã lưu hay chưa. Bấm Thử lại để đối soát trước khi sửa hoặc hủy."
     },
     "properties": {
       "title": "Thuộc tính",

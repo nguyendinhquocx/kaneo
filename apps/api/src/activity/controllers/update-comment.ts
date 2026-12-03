@@ -122,11 +122,21 @@ async function updateComment(
     .limit(1);
 
   if (task) {
-    await publishEvent("comment.updated", {
-      ...updated,
-      projectId: task.projectId,
-      userId,
-    });
+    if (updated.agentHidden) {
+      await publishEvent("comment.hidden_updated", {
+        id: updated.id,
+        taskId: updated.taskId,
+        type: updated.type,
+        projectId: task.projectId,
+        userId,
+      });
+    } else {
+      await publishEvent("comment.updated", {
+        ...updated,
+        projectId: task.projectId,
+        userId,
+      });
+    }
   }
 
   deleteOrphanedAssets(previousContent, content, {

@@ -261,6 +261,11 @@ const taskUpdateEvents = [
   "comment.created",
   "comment.deleted",
   "comment.updated",
+  // SPEC-2026-12-02: hidden-comment events carry refresh coordinates only;
+  // never dispatch their body to generic `comment.created` consumers.
+  "comment.hidden_created",
+  "comment.hidden_updated",
+  "comment.hidden_deleted",
   "task_run.updated",
 ];
 
@@ -348,6 +353,9 @@ for (const eventName of taskUpdateEvents) {
       case "comment.created":
       case "comment.deleted":
       case "comment.updated":
+      case "comment.hidden_created":
+      case "comment.hidden_deleted":
+      case "comment.hidden_updated":
         type = "COMMENT_UPDATED";
         break;
       case "task_run.updated":

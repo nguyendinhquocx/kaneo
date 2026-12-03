@@ -1835,7 +1835,17 @@
       "dragStart": "Se ha seleccionado {{title}}. Posición {{position}} de {{total}}.",
       "dragMove": "{{title}} se ha movido a la posición {{position}} de {{total}}.",
       "dragEnd": "{{title}} se ha colocado en la posición {{position}} de {{total}}.",
-      "dragCancel": "Se ha cancelado el arrastre de {{title}}. Se mantiene la posición."
+      "dragCancel": "Se ha cancelado el arrastre de {{title}}. Se mantiene la posición.",
+      "hideFromAgent": "Ocultar al agente",
+      "hiddenByParent": "Oculto por el elemento superior",
+      "hiddenOnlyUnderRoot": "Ocultar solo bajo la tarjeta raíz",
+      "hiddenMarker": "Oculto",
+      "rowFocus": "Subtarea {{title}}, {{state}}",
+      "selected": "seleccionada",
+      "notSelected": "no seleccionada",
+      "adding": "Añadiendo…",
+      "retryCreate": "Reintentar",
+      "uncertainCreate": "No se pudo confirmar si se guardó. Reintenta para verificar antes de editar o cancelar."
     },
     "properties": {
       "title": "Propiedades",

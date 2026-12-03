@@ -4,6 +4,10 @@ import { assertNoActiveBindingTreeTouchesTasks } from "../../agent-session/bindi
 import db from "../../database";
 import { taskRelationTable, taskTable } from "../../database/schema";
 import { publishEvent } from "../../events";
+import {
+  agentHiddenNotFound,
+  isTaskEffectivelyAgentHidden,
+} from "../../task/agent-hidden-visibility";
 import { assertTaskContentRevision } from "../../task/content-revision";
 import { lockBindingProjectScope } from "../../task/lock-binding-project-scope";
 
@@ -11,6 +15,7 @@ async function deleteTaskRelation(
   id: string,
   userId: string,
   expectedParentContentRevision?: number,
+  actorIsAgent = false,
 ) {
   const [rel] = await db
     .select({
@@ -26,6 +31,21 @@ async function deleteTaskRelation(
     throw new HTTPException(404, {
       message: "Task relation not found",
     });
+  }
+
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: no route may detach
+  // an effectively hidden task from its branch — detaching would silently
+  // unhide inherited-hidden descendants. A dedicated unhide feature can
+  // revisit this; v1 fails closed: agents get a plain 404 (they must not
+  // learn the relation exists), humans get a generic conflict.
+  if (rel.relationType === "subtask") {
+    const relationTouchesHidden =
+      (await isTaskEffectivelyAgentHidden(rel.sourceTaskId)) ||
+      (await isTaskEffectivelyAgentHidden(rel.targetTaskId));
+    if (relationTouchesHidden) {
+      if (actorIsAgent) throw agentHiddenNotFound();
+      throw new HTTPException(409, { message: "subtree_delete_conflict" });
+    }
   }
 
   const endpointSnapshots = await db

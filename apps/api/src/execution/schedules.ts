@@ -12,6 +12,7 @@ import { createId } from "@paralleldrive/cuid2";
 import { and, desc, eq, inArray, isNull, lte, or } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db from "../database";
+import { isTaskEffectivelyAgentHidden } from "../task/agent-hidden-visibility";
 import {
   agentPrincipalTable,
   executionPhaseCardTable,
@@ -131,6 +132,13 @@ export interface CreateScheduleInput {
 }
 
 export async function createExecutionSchedule(input: CreateScheduleInput) {
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: hidden tasks cannot
+  // become formal execution targets, even when the schedule is created by
+  // an authenticated workspace owner. API-key reads/writes are additionally
+  // filtered at the workspace-access boundary.
+  if (await isTaskEffectivelyAgentHidden(input.taskId)) {
+    throw new HTTPException(404, { message: "Not found" });
+  }
   assertScheduleShape({
     notBefore: input.notBefore,
     cronExpr: undefined,

@@ -1835,7 +1835,17 @@
       "dragStart": "Επιλέχθηκε το {{title}}. Θέση {{position}} από {{total}}.",
       "dragMove": "Το {{title}} μετακινήθηκε στη θέση {{position}} από {{total}}.",
       "dragEnd": "Το {{title}} τοποθετήθηκε στη θέση {{position}} από {{total}}.",
-      "dragCancel": "Ακυρώθηκε η μετακίνηση του {{title}}. Η θέση διατηρήθηκε."
+      "dragCancel": "Ακυρώθηκε η μετακίνηση του {{title}}. Η θέση διατηρήθηκε.",
+      "hideFromAgent": "Απόκρυψη από τον agent",
+      "hiddenByParent": "Κρυφό από το γονικό στοιχείο",
+      "hiddenOnlyUnderRoot": "Απόκρυψη μόνο κάτω από την κάρτα ρίζας",
+      "hiddenMarker": "Κρυφό",
+      "rowFocus": "Υποεργασία {{title}}, {{state}}",
+      "selected": "επιλεγμένο",
+      "notSelected": "μη επιλεγμένο",
+      "adding": "Προσθήκη…",
+      "retryCreate": "Επανάληψη",
+      "uncertainCreate": "Δεν επιβεβαιώθηκε αν αποθηκεύτηκε. Δοκίμασε ξανά πριν από αλλαγή ή ακύρωση."
     },
     "properties": {
       "title": "Ιδιότητες",

@@ -1835,7 +1835,17 @@
       "dragStart": "{{title}} opgepakt. Positie {{position}} van {{total}}.",
       "dragMove": "{{title}} verplaatst naar positie {{position}} van {{total}}.",
       "dragEnd": "{{title}} neergezet op positie {{position}} van {{total}}.",
-      "dragCancel": "Slepen van {{title}} geannuleerd. Positie behouden."
+      "dragCancel": "Slepen van {{title}} geannuleerd. Positie behouden.",
+      "hideFromAgent": "Verbergen voor agent",
+      "hiddenByParent": "Verborgen door bovenliggende taak",
+      "hiddenOnlyUnderRoot": "Alleen verbergen onder de hoofdkaart",
+      "hiddenMarker": "Verborgen",
+      "rowFocus": "Subtaak {{title}}, {{state}}",
+      "selected": "geselecteerd",
+      "notSelected": "niet geselecteerd",
+      "adding": "Toevoegen…",
+      "retryCreate": "Opnieuw proberen",
+      "uncertainCreate": "Opslaan is niet bevestigd. Probeer opnieuw voordat je wijzigt of annuleert."
     },
     "properties": {
       "title": "Eigenschappen",

@@ -1835,7 +1835,17 @@
       "dragStart": "{{title}} diangkat. Posisi {{position}} dari {{total}}.",
       "dragMove": "{{title}} dipindahkan ke posisi {{position}} dari {{total}}.",
       "dragEnd": "{{title}} dijatuhkan di posisi {{position}} dari {{total}}.",
-      "dragCancel": "Penarikan {{title}} dibatalkan. Posisi tetap."
+      "dragCancel": "Penarikan {{title}} dibatalkan. Posisi tetap.",
+      "hideFromAgent": "Sembunyikan dari agen",
+      "hiddenByParent": "Disembunyikan oleh induk",
+      "hiddenOnlyUnderRoot": "Hanya sembunyikan di bawah kartu utama",
+      "hiddenMarker": "Tersembunyi",
+      "rowFocus": "Subtugas {{title}}, {{state}}",
+      "selected": "dipilih",
+      "notSelected": "tidak dipilih",
+      "adding": "Menambahkan…",
+      "retryCreate": "Coba lagi",
+      "uncertainCreate": "Status penyimpanan belum pasti. Coba lagi sebelum mengubah atau membatalkan."
     },
     "properties": {
       "title": "Properti",

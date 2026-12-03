@@ -355,6 +355,7 @@ const taskRelation = new Hono<{
         id,
         userId,
         query?.expectedParentContentRevision,
+        requestActorIsAgent(c),
       );
       return c.json(relation);
     },

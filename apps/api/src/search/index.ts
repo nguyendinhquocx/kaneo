@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { describeRoute, resolver, validator } from "hono-openapi";
 import * as v from "valibot";
 import { activitySchema, projectSchema } from "../schemas";
+import { requestActorIsAgent } from "../execution/phase-progress";
 import { workspaceAccess } from "../utils/workspace-access-middleware";
 import globalSearch from "./controllers/global-search";
 
@@ -112,6 +113,7 @@ const search = new Hono<{
       workspaceId,
       projectId,
       limit,
+      actorIsAgent: requestActorIsAgent(c),
     });
 
     return c.json(results);

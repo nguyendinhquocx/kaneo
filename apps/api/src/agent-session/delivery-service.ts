@@ -782,6 +782,14 @@ export async function acknowledgeCommentDelivery(
       .set({
         state: input.outcome,
         enqueuedAt: input.outcome === "enqueued" ? now : null,
+        // SPEC-2026-12-02-kaneo-agent-hidden-context-items: after an
+        // explicit owner delivery is acknowledged, the exact selected
+        // comment/assets are readable for at most one hour from enqueue,
+        // independent of the earlier queue TTL.
+        expiresAt:
+          input.outcome === "enqueued"
+            ? new Date(now.getTime() + QUEUE_TTL_MS)
+            : delivery.expiresAt,
         updatedAt: now,
       })
       .where(

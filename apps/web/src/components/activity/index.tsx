@@ -27,6 +27,8 @@ type ActivityItem = {
   externalUserAvatar?: string | null;
   externalSource?: string | null;
   externalUrl?: string | null;
+  agentHidden?: boolean;
+  effectiveAgentHidden?: boolean;
   agentActor?: {
     actorType: "agent_session" | "execution_run";
     sessionId?: string;
@@ -484,6 +486,8 @@ function Activity({
             createdAt={activity.createdAt}
             externalSource={activity.externalSource}
             externalUrl={activity.externalUrl}
+            agentHidden={activity.agentHidden}
+            effectiveAgentHidden={activity.effectiveAgentHidden}
             agentActor={isAgentComment ? (activity.agentActor ?? null) : null}
           />
         </TimelineContent>

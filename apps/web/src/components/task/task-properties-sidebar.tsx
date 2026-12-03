@@ -175,7 +175,7 @@ export default function TaskPropertiesSidebar({
                 />
               )}
               <TooltipProvider>
-                {canShareTask && taskId ? (
+                {task?.effectiveAgentHidden ? null : canShareTask && taskId ? (
                   <ShareDialog
                     resourceType="task"
                     resourceId={taskId}
@@ -403,7 +403,7 @@ export default function TaskPropertiesSidebar({
                   />
                 )}
                 <TooltipProvider>
-                  {canShareTask && taskId ? (
+                  {task?.effectiveAgentHidden ? null : canShareTask && taskId ? (
                     <ShareDialog
                       resourceType="task"
                       resourceId={taskId}
@@ -633,7 +633,7 @@ export default function TaskPropertiesSidebar({
                     />
                   )}
                   <TooltipProvider>
-                    {canShareTask && taskId ? (
+                    {task?.effectiveAgentHidden ? null : canShareTask && taskId ? (
                       <ShareDialog
                         resourceType="task"
                         resourceId={taskId}

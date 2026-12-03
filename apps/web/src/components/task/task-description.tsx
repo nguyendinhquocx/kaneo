@@ -1398,7 +1398,7 @@ export default function TaskDescription({ taskId }: TaskDescriptionProps) {
       onDragLeave={handleShellDragLeave}
       onDrop={handleShellDrop}
     >
-      {canManageShareLinks() ? (
+      {canManageShareLinks() && !task?.effectiveAgentHidden ? (
         <div className="flex justify-end">
           <CopyShareLinkButton
             resourceType="task_description"

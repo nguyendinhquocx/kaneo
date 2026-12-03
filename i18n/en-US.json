@@ -1846,7 +1846,17 @@
       "dragStart": "Picked up {{title}}. Position {{position}} of {{total}}.",
       "dragMove": "{{title}}. Moved to position {{position}} of {{total}}.",
       "dragEnd": "Dropped {{title}} at position {{position}} of {{total}}.",
-      "dragCancel": "Cancelled dragging {{title}}. Position kept."
+      "dragCancel": "Cancelled dragging {{title}}. Position kept.",
+      "hideFromAgent": "Hide from agent",
+      "hiddenByParent": "Hidden by parent",
+      "hiddenOnlyUnderRoot": "Only hide under the root card",
+      "hiddenMarker": "Hidden",
+      "rowFocus": "Subtask {{title}}, {{state}}",
+      "selected": "selected",
+      "notSelected": "not selected",
+      "adding": "Adding…",
+      "retryCreate": "Retry",
+      "uncertainCreate": "We couldn't confirm whether it saved. Retry to reconcile before changing or canceling."
     },
     "properties": {
       "title": "Properties",

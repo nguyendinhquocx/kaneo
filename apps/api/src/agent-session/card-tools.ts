@@ -3,6 +3,7 @@
 // actions accept no target id, child/asset/comment ids only flow through
 // their named helper, and the API rechecks subtree membership per call.
 // Every write CASes on contentRevision and returns the fresh revision.
+import { createHash } from "node:crypto";
 import {
   and,
   asc,
@@ -29,6 +30,7 @@ import {
   assertContentAssetReferencesAvailable,
   assertNoAssetReferencesOnNewOwner,
   deleteS3Keys,
+  extractAssetIds,
 } from "../storage/cleanup-assets";
 import {
   assertContentAssetKeyMatchesContext,
@@ -41,7 +43,6 @@ import {
 import { assertTaskContentRevision } from "../task/content-revision";
 import { claimTaskNumber } from "../task/controllers/claim-task-numbers";
 import {
-  agentHiddenNotFound,
   getEffectivelyHiddenTaskIdsInProject,
   isCommentEffectivelyAgentHidden,
   isTaskEffectivelyAgentHidden,
@@ -358,6 +359,10 @@ export async function bindingCardGetSubtask(
         ),
       )
       .orderBy(asc(schema.taskRelationTable.position));
+    const hiddenIds = await getEffectivelyHiddenTaskIdsInProject(
+      freshScope.projectId,
+      tx,
+    );
     const directSubtasks = directEdges
       .map((edge) =>
         freshScope.tasks.find(
@@ -366,7 +371,8 @@ export async function bindingCardGetSubtask(
       )
       .filter((candidate): candidate is NonNullable<typeof candidate> =>
         Boolean(candidate),
-      );
+      )
+      .filter((candidate) => !hiddenIds.has(candidate.id));
 
     return {
       subtask: {
@@ -1569,6 +1575,13 @@ export async function bindingCardCreateUploadTicket(
   const owner = await resolveUploadOwner(input.ownerType, input.ownerId);
   assertInScope(scope, owner.taskId);
   await assertAgentVisibleBoundTask(owner.taskId);
+  if (
+    input.ownerType === "task_comment" &&
+    owner.ownerId !== owner.taskId &&
+    (await isCommentEffectivelyAgentHidden(owner.ownerId))
+  ) {
+    throw notFound();
+  }
   const [manifest] = await db
     .select({ id: schema.executionManifestTable.id })
     .from(schema.executionManifestTable)
@@ -1629,6 +1642,13 @@ export async function bindingCardFinalizeUpload(
   const owner = await resolveUploadOwner(input.ownerType, input.ownerId);
   assertInScope(scope, owner.taskId);
   await assertAgentVisibleBoundTask(owner.taskId);
+  if (
+    input.ownerType === "task_comment" &&
+    owner.ownerId !== owner.taskId &&
+    (await isCommentEffectivelyAgentHidden(owner.ownerId))
+  ) {
+    throw notFound();
+  }
   const [manifest] = await db
     .select({ id: schema.executionManifestTable.id })
     .from(schema.executionManifestTable)
@@ -1725,6 +1745,13 @@ export async function bindingCardFinalizeUpload(
       if (
         freshOwner.taskId !== owner.taskId ||
         freshOwner.projectId !== freshScope.projectId
+      ) {
+        throw notFound();
+      }
+      if (
+        input.ownerType === "task_comment" &&
+        freshOwner.ownerId !== freshOwner.taskId &&
+        (await isCommentEffectivelyAgentHidden(freshOwner.ownerId, tx))
       ) {
         throw notFound();
       }
@@ -1827,4 +1854,101 @@ export async function canBindingReadAsset(
     if (await isCommentEffectivelyAgentHidden(asset.activityId)) return false;
   }
   return true;
+}
+
+/**
+ * Narrow exception for the one explicit owner-selected hidden comment
+ * delivery. It authorizes only an asset whose ID is actually referenced by
+ * the exact pinned comment, for the active binding generation, while that
+ * delivery is claimed under its live 60s lease or enqueued within one hour.
+ * It cannot enumerate sibling hidden content and never relaxes list reads.
+ */
+export async function canBindingReadDeliveredHiddenCommentAsset(input: {
+  scope: BindingScope;
+  bindingId: string;
+  sessionId: string;
+  generation: number;
+  assetId: string;
+  assetTaskId: string | null;
+  assetActivityId: string | null;
+}): Promise<boolean> {
+  if (
+    !input.assetTaskId ||
+    !input.assetActivityId ||
+    !input.scope.tasks.some((task) => task.id === input.assetTaskId)
+  ) {
+    return false;
+  }
+  const now = new Date();
+  const [binding] = await db
+    .select({
+      id: schema.agentSessionBindingTable.id,
+      sessionId: schema.agentSessionBindingTable.sessionId,
+      status: schema.agentSessionBindingTable.status,
+      bindingGeneration: schema.agentSessionBindingTable.bindingGeneration,
+    })
+    .from(schema.agentSessionBindingTable)
+    .where(eq(schema.agentSessionBindingTable.id, input.bindingId))
+    .limit(1);
+  if (
+    !binding ||
+    binding.status !== "active" ||
+    binding.sessionId !== input.sessionId ||
+    binding.bindingGeneration !== input.generation
+  ) {
+    return false;
+  }
+  const [comment] = await db
+    .select({
+      id: schema.activityTable.id,
+      taskId: schema.activityTable.taskId,
+      content: schema.activityTable.content,
+      updatedAt: schema.activityTable.updatedAt,
+      type: schema.activityTable.type,
+      externalSource: schema.activityTable.externalSource,
+    })
+    .from(schema.activityTable)
+    .where(eq(schema.activityTable.id, input.assetActivityId))
+    .limit(1);
+  if (
+    !comment ||
+    comment.type !== "comment" ||
+    comment.taskId !== input.assetTaskId ||
+    comment.externalSource === "share-link" ||
+    !extractAssetIds(comment.content).has(input.assetId)
+  ) {
+    return false;
+  }
+  const commentHash = createHash("sha256")
+    .update(comment.content ?? "", "utf8")
+    .digest("hex");
+  const deliveries = await db
+    .select()
+    .from(schema.agentSessionDeliveryTable)
+    .where(
+      and(
+        eq(schema.agentSessionDeliveryTable.bindingId, input.bindingId),
+        eq(schema.agentSessionDeliveryTable.bindingGeneration, input.generation),
+        eq(schema.agentSessionDeliveryTable.commentId, comment.id),
+      ),
+    );
+  return deliveries.some((delivery) => {
+    const pinned =
+      delivery.commentUpdatedAt?.getTime() === comment.updatedAt.getTime() &&
+      delivery.commentContentHash === commentHash;
+    if (!pinned) return false;
+    if (delivery.state === "claimed") {
+      return Boolean(
+        delivery.claimedLeaseExpiresAt &&
+          delivery.claimedLeaseExpiresAt.getTime() > now.getTime(),
+      );
+    }
+    if (delivery.state === "enqueued") {
+      return Boolean(
+        delivery.enqueuedAt &&
+          delivery.enqueuedAt.getTime() + 60 * 60 * 1000 > now.getTime(),
+      );
+    }
+    return false;
+  });
 }

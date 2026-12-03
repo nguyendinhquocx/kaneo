@@ -2255,7 +2255,30 @@ describe("API integration: full project share capability", () => {
           }),
         },
       );
-      await barrier.firstLocked;
+      let lockTimeout: ReturnType<typeof setTimeout> | undefined;
+      const lockOutcome = await Promise.race([
+        barrier.firstLocked.then(() => ({ kind: "locked" as const })),
+        reorder.then(
+          (response) => ({ kind: "settled" as const, status: response.status }),
+          (error: unknown) => ({
+            kind: "rejected" as const,
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        ),
+        new Promise<{ kind: "timeout" }>((resolve) => {
+          lockTimeout = setTimeout(() => resolve({ kind: "timeout" }), 4_000);
+        }),
+      ]);
+      if (lockTimeout) clearTimeout(lockTimeout);
+      if (lockOutcome.kind !== "locked") {
+        const detail =
+          lockOutcome.kind === "settled"
+            ? `HTTP ${lockOutcome.status}`
+            : lockOutcome.kind === "rejected"
+              ? lockOutcome.message
+              : "no lock signal or response within 4s";
+        throw new Error(`Reorder failed before first lane lock: ${detail}`);
+      }
 
       mockAnonymousSession();
       const { app: guestApp } = createApp();

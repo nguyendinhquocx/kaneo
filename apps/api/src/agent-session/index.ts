@@ -43,6 +43,7 @@ import {
   bindingCardUpdateSubtask,
   bindingCardUpdateWorkMarkers,
   canBindingReadAsset,
+  canBindingReadDeliveredHiddenCommentAsset,
 } from "./card-tools";
 import {
   acknowledgeCommentDelivery,
@@ -1183,11 +1184,13 @@ app.get(
   async (c) => {
     const query = c.req.valid("query");
     const assetId = c.req.param("assetId");
+    const bindingId = c.req.param("bindingId") ?? "";
+    const generation = query.generation ?? 1;
     const { scope } = await bindingTaskScope({
       userId: getUserId(c),
-      bindingId: c.req.param("bindingId") ?? "",
+      bindingId,
       sessionId: query.sessionId,
-      generation: query.generation ?? 1,
+      generation,
     });
     const [asset] = await db
       .select({
@@ -1204,7 +1207,22 @@ app.get(
       .from(schema.assetTable)
       .where(eq(schema.assetTable.id, assetId))
       .limit(1);
-    if (!asset || !(await canBindingReadAsset(scope, asset))) {
+    if (!asset) {
+      throw new HTTPException(404, { message: "Not found" });
+    }
+    const ordinaryRead = await canBindingReadAsset(scope, asset);
+    const explicitDeliveryRead = ordinaryRead
+      ? false
+      : await canBindingReadDeliveredHiddenCommentAsset({
+          scope,
+          bindingId,
+          sessionId: query.sessionId,
+          generation,
+          assetId: asset.id,
+          assetTaskId: asset.taskId,
+          assetActivityId: asset.activityId,
+        });
+    if (!ordinaryRead && !explicitDeliveryRead) {
       throw new HTTPException(404, { message: "Not found" });
     }
     try {

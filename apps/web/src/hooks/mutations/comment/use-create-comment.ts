@@ -9,7 +9,12 @@ import {
 function useCreateComment() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: { taskId: string; comment: string }) => {
+    mutationFn: (input: {
+      taskId: string;
+      comment: string;
+      agentHidden?: boolean;
+      clientActionKey?: string;
+    }) => {
       const capability = getShareCapability();
       if (capability) {
         // Guest attribution stays link-scoped; no fake userId.

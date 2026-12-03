@@ -1835,7 +1835,17 @@
       "dragStart": "{{title}} е подигната. Позиција {{position}} од {{total}}.",
       "dragMove": "{{title}} е преместена на позиција {{position}} од {{total}}.",
       "dragEnd": "{{title}} е поставена на позиција {{position}} од {{total}}.",
-      "dragCancel": "Влечењето на {{title}} е откажано. Позицијата е задржана."
+      "dragCancel": "Влечењето на {{title}} е откажано. Позицијата е задржана.",
+      "hideFromAgent": "Сокриј од агентот",
+      "hiddenByParent": "Скриено од родителската задача",
+      "hiddenOnlyUnderRoot": "Сокриј само под коренската картичка",
+      "hiddenMarker": "Скриено",
+      "rowFocus": "Подзадача {{title}}, {{state}}",
+      "selected": "избрана",
+      "notSelected": "неизбрана",
+      "adding": "Се додава…",
+      "retryCreate": "Обиди се повторно",
+      "uncertainCreate": "Не може да се потврди дали е зачувано. Обиди се повторно пред измена или откажување."
     },
     "properties": {
       "title": "Својства",

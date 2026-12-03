@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { ExternalLink, Github, Pencil, Trash2 } from "lucide-react";
+import { EyeOff, ExternalLink, Github, Pencil, Trash2 } from "lucide-react";
 import { useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 import AgentActorIdentity, {
@@ -43,6 +43,8 @@ type CommentCardProps = {
   createdAt: string;
   externalSource?: string | null;
   externalUrl?: string | null;
+  agentHidden?: boolean;
+  effectiveAgentHidden?: boolean;
   agentActor?: AgentActorView | null;
 };
 
@@ -54,6 +56,8 @@ export default function CommentCard({
   createdAt,
   externalSource,
   externalUrl,
+  agentHidden = false,
+  effectiveAgentHidden = agentHidden,
   agentActor,
 }: CommentCardProps) {
   const { t } = useTranslation();
@@ -213,6 +217,15 @@ export default function CommentCard({
           </HoverCard>
           )}
 
+          {effectiveAgentHidden ? (
+            <span
+              role="img"
+              aria-label={t("tasks:subtasks.hiddenMarker")}
+              className="inline-flex shrink-0 items-center text-muted-foreground"
+            >
+              <EyeOff className="size-3.5" aria-hidden="true" />
+            </span>
+          ) : null}
           <Tooltip>
             <TooltipTrigger asChild>
               <button
@@ -247,9 +260,10 @@ export default function CommentCard({
           )}
         </div>
 
-        {(canManageShareLinks() || (canEdit && !isEditing)) && (
+        {((canManageShareLinks() && !effectiveAgentHidden) ||
+          (canEdit && !isEditing)) && (
           <div className="absolute top-2 right-2 flex items-center gap-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
-            {canManageShareLinks() ? (
+            {canManageShareLinks() && !effectiveAgentHidden ? (
               <CopyShareLinkButton
                 resourceType="activity_comment"
                 resourceId={commentId}

@@ -64,6 +64,10 @@ type Task = {
   // every API task payload; optional here so optimistic/stale projections
   // still typecheck (missing tokens fall back to 1 and surface as 409).
   contentRevision?: number;
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: owner workspace DTOs
+  // expose direct/effective marker state; agent/share projections omit it.
+  agentHidden?: boolean;
+  effectiveAgentHidden?: boolean;
   columnId?: string | null;
   labels?: TaskLabel[];
   externalLinks?: TaskExternalLink[];

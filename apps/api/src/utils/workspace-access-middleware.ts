@@ -252,6 +252,7 @@ async function lookupWorkspaceAnchor(
         const [timeEntry] = await db
           .select({
             workspaceId: schema.projectTable.workspaceId,
+            taskId: schema.timeEntryTable.taskId,
           })
           .from(schema.timeEntryTable)
           .innerJoin(
@@ -266,7 +267,7 @@ async function lookupWorkspaceAnchor(
           .limit(1);
         return {
           workspaceId: timeEntry?.workspaceId || null,
-          taskId: id,
+          taskId: timeEntry?.taskId ?? null,
         };
       }
 

@@ -39,6 +39,7 @@ import {
 import { validateWorkspaceAccess } from "../utils/validate-workspace-access";
 import { workspaceAccess } from "../utils/workspace-access-middleware";
 import bulkUpdateTasks from "./controllers/bulk-update-tasks";
+import createOwnerSubtask from "./controllers/create-owner-subtask";
 import createTask from "./controllers/create-task";
 import deleteTask from "./controllers/delete-task";
 import exportTasks from "./controllers/export-tasks";
@@ -152,45 +153,115 @@ const task = new Hono<{
         excludeTaskIds: excludeIds,
       });
 
-      if (requestActorIsAgent(c)) {
-        const data = tasks.data;
-        const stripTask = (task: Record<string, unknown>) => {
-          const { agentHidden: _agentHidden, ...rest } = task;
-          void _agentHidden;
-          return rest;
-        };
-        return c.json({
-          ...tasks,
-          data: {
-            ...data,
-            columns: data.columns.map((column) => ({
-              ...column,
-              tasks: column.tasks.map(stripTask),
-            })),
-            archivedTasks: data.archivedTasks.map(stripTask),
-            plannedTasks: data.plannedTasks.map(stripTask),
-          },
-        });
-      }
+      if (!requestActorIsAgent(c)) return c.json(tasks);
 
-      const annotate = (task: Record<string, unknown>) => ({
-        ...task,
-        effectiveAgentHidden:
-          Boolean(task.agentHidden) || hidden.has(String(task.id)),
-      });
+      const stripTask = <
+        T extends {
+          agentHidden?: boolean;
+          effectiveAgentHidden?: boolean;
+        },
+      >(task: T) => {
+        const { agentHidden: _agentHidden, effectiveAgentHidden: _effectiveAgentHidden, ...rest } = task;
+        void _agentHidden;
+        void _effectiveAgentHidden;
+        return rest;
+      };
       const data = tasks.data;
-      return c.json({
+      const agentProjection = {
         ...tasks,
         data: {
           ...data,
           columns: data.columns.map((column) => ({
             ...column,
-            tasks: column.tasks.map(annotate),
+            tasks: column.tasks.map(stripTask),
           })),
-          archivedTasks: data.archivedTasks.map(annotate),
-          plannedTasks: data.plannedTasks.map(annotate),
+          archivedTasks: data.archivedTasks.map(stripTask),
+          plannedTasks: data.plannedTasks.map(stripTask),
         },
+      } as typeof tasks;
+      return c.json(agentProjection);
+    },
+  )
+  .post(
+    "/:id/subtasks",
+    describeRoute({
+      operationId: "createOwnerSubtask",
+      tags: ["Tasks"],
+      description:
+        "Create a subtask under a parent task atomically (task + relation in one transaction, optional agentHidden flag)",
+      responses: {
+        200: {
+          description: "Subtask created (or replayed by clientActionKey)",
+          content: {
+            "application/json": { schema: resolver(v.any()) },
+          },
+        },
+      },
+    }),
+    validator("param", v.object({ id: v.string() })),
+    validator(
+      "json",
+      v.object({
+        title: v.pipe(v.string(), v.minLength(1), v.maxLength(500)),
+        agentHidden: v.optional(v.boolean()),
+        expectedParentContentRevision: contentRevisionField,
+        clientActionKey: v.optional(
+          v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
+        ),
+      }),
+    ),
+    workspaceAccess.fromTaskId("id"),
+    phaseCardTaskGuard("param", "id"),
+    requireWorkspacePermission({ task: ["create"] }),
+    requireWorkspacePermission({ task: ["update"] }),
+    async (c, next) => {
+      const actorIsAgent = requestActorIsAgent(c);
+      if (!actorIsAgent) return next();
+      const { id } = c.req.valid("param");
+      const [parent] = await db
+        .select({ projectId: taskTable.projectId })
+        .from(taskTable)
+        .where(eq(taskTable.id, id))
+        .limit(1);
+      if (!parent) throw new HTTPException(404, { message: "Task not found" });
+      await assertProjectTaskCreationGuard(db, {
+        projectId: parent.projectId,
+        actorIsAgent: true,
       });
+      return next();
+    },
+    async (c) => {
+      const { id } = c.req.valid("param");
+      const body = c.req.valid("json");
+      const userId = c.get("userId");
+      if (!userId) {
+        throw new HTTPException(401, { message: "Unauthorized" });
+      }
+      // SPEC-2026-12-02-kaneo-agent-hidden-context-items: only an
+      // authenticated workspace-human writer may set agentHidden; API-key
+      // callers (agents) always create shared children and cannot hold a
+      // receipt key (idempotency is a web-composer contract).
+      const actorIsAgent = requestActorIsAgent(c);
+      const result = await createOwnerSubtask({
+        parentTaskId: id,
+        workspaceId: c.get("workspaceId"),
+        userId,
+        title: body.title,
+        agentHidden: actorIsAgent ? false : body.agentHidden,
+        expectedParentContentRevision: body.expectedParentContentRevision,
+        clientActionKey: actorIsAgent
+          ? undefined
+          : body.clientActionKey?.trim() || undefined,
+      });
+      if (!actorIsAgent) return c.json(result);
+      const {
+        agentHidden: _agentHidden,
+        effectiveAgentHidden: _effectiveAgentHidden,
+        ...agentTask
+      } = result.task;
+      void _agentHidden;
+      void _effectiveAgentHidden;
+      return c.json({ ...result, task: agentTask });
     },
   )
   .patch(
@@ -685,6 +756,13 @@ const task = new Hono<{
         c.get("apiKey")?.id,
       );
 
+      // SPEC-2026-12-02-kaneo-agent-hidden-context-items: agent DTOs never
+      // carry the raw hidden flag.
+      if (requestActorIsAgent(c)) {
+        const { agentHidden: _agentHidden, ...rest } = task;
+        void _agentHidden;
+        return c.json(rest);
+      }
       return c.json(task);
     },
   )

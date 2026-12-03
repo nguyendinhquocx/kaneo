@@ -3,6 +3,7 @@ import { HTTPException } from "hono/http-exception";
 import { assertNoActiveBindingTreeTouchesTasks } from "../../agent-session/binding-scope-guard";
 import db from "../../database";
 import {
+  activityTable,
   assetTable,
   executionScheduleTable,
   shareLinkTable,
@@ -16,6 +17,12 @@ import { assertBulkTaskIdsGuard } from "../../execution/phase-progress";
 import { deleteS3Keys } from "../../storage/cleanup-assets";
 import { assertUserWorkspacePermission } from "../../utils/require-workspace-permission";
 import { validateWorkspaceAccess } from "../../utils/validate-workspace-access";
+import {
+  agentHiddenNotFound,
+  getEffectivelyHiddenTaskIdsInProject,
+  isTaskEffectivelyAgentHidden,
+} from "../agent-hidden-visibility";
+import { markOwnerMutationReceiptsDeletedWith } from "../owner-mutation-receipt";
 import { lockProjectTaskLanes } from "../lock-project-task-lanes";
 import getTask from "./get-task";
 
@@ -30,6 +37,11 @@ async function deleteTask(
   actorIsAgent = false,
   apiKeyId?: string,
 ) {
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: an effectively hidden
+  // target is a plain generic 404 for agent audiences.
+  if (actorIsAgent && (await isTaskEffectivelyAgentHidden(taskId))) {
+    throw agentHiddenNotFound();
+  }
   // Keep the API response shape stable; the transaction below rechecks and
   // locks the row before deleting anything.
   const task = await getTask(taskId);
@@ -168,11 +180,30 @@ async function deleteTask(
     }
 
     const deletionIds = [...taskIds].sort();
-    await assertNoActiveBindingTreeTouchesTasks(
+
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: physical-subtree
+    // visibility policy. A fully hidden branch may be deleted by its owner
+    // (browser-session human) even inside an active binding; anything else
+    // that touches a hidden row stays blocked for agents with a bare
+    // generic conflict — no ids, counts, or reasons leak.
+    const hiddenIds = await getEffectivelyHiddenTaskIdsInProject(
+      lockedRoot.projectId,
       tx,
-      [lockedRoot.projectId],
-      deletionIds,
     );
+    const containsHidden = deletionIds.some((id) => hiddenIds.has(id));
+    const fullyHidden =
+      containsHidden && deletionIds.every((id) => hiddenIds.has(id));
+    if (actorIsAgent && containsHidden) {
+      if (fullyHidden) throw agentHiddenNotFound();
+      throw new HTTPException(409, { message: "subtree_delete_conflict" });
+    }
+    if (!fullyHidden) {
+      await assertNoActiveBindingTreeTouchesTasks(
+        tx,
+        [lockedRoot.projectId],
+        deletionIds,
+      );
+    }
     // Task-scoped capability links anchored to any deleted card die with the
     // same transaction that deletes the cards.
     await tx
@@ -234,6 +265,25 @@ async function deleteTask(
       .from(assetTable)
       .where(inArray(assetTable.taskId, deletionIds))
       .for("update");
+    const commentRows = await tx
+      .select({ id: activityTable.id })
+      .from(activityTable)
+      .where(
+        and(
+          inArray(activityTable.taskId, deletionIds),
+          eq(activityTable.type, "comment"),
+        ),
+      )
+      .for("update");
+    // SPEC-2026-12-02-kaneo-agent-hidden-context-items: tombstone the
+    // idempotency receipts of any created resource in this branch in the
+    // SAME transaction — a lost-response retry after a successful delete
+    // must answer 410, never recreate the child.
+    await markOwnerMutationReceiptsDeletedWith(
+      tx,
+      deletionIds,
+      commentRows.map((comment) => comment.id),
+    );
 
     const relatedTaskIds = [
       ...new Set([

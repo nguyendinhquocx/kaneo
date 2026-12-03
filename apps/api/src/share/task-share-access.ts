@@ -28,10 +28,7 @@ import {
 } from "../storage/s3";
 import { assertTaskContentRevision } from "../task/content-revision";
 import { claimTaskNumber } from "../task/controllers/claim-task-numbers";
-import {
-  getEffectivelyHiddenTaskIdsInProject,
-  isCommentEffectivelyAgentHidden,
-} from "../task/agent-hidden-visibility";
+import { getEffectivelyHiddenTaskIdsInProject } from "../task/agent-hidden-visibility";
 import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
 import { lockProjectTaskLanes } from "../task/lock-project-task-lanes";
 import {
@@ -336,8 +333,14 @@ async function buildTaskShareDtos(
       size: schema.assetTable.size,
       surface: schema.assetTable.surface,
       taskId: schema.assetTable.taskId,
+      activityId: schema.assetTable.activityId,
+      activityAgentHidden: schema.activityTable.agentHidden,
     })
     .from(schema.assetTable)
+    .leftJoin(
+      schema.activityTable,
+      eq(schema.assetTable.activityId, schema.activityTable.id),
+    )
     .where(
       and(
         inArray(schema.assetTable.taskId, taskIds),
@@ -365,7 +368,9 @@ async function buildTaskShareDtos(
     assetRefs: assets
       .filter(
         (asset): asset is (typeof assets)[number] & { taskId: string } =>
-          asset.taskId === task.id,
+          asset.taskId === task.id &&
+          // Hidden comment assets are never enumerated by bearer task DTOs.
+          !(asset.activityId && asset.activityAgentHidden),
       )
       .map((asset) => ({
         id: asset.id,

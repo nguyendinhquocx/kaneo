@@ -1835,7 +1835,17 @@
       "dragStart": "{{title}} est sélectionnée. Position {{position}} sur {{total}}.",
       "dragMove": "{{title}} déplacée en position {{position}} sur {{total}}.",
       "dragEnd": "{{title}} déposée en position {{position}} sur {{total}}.",
-      "dragCancel": "Déplacement de {{title}} annulé. La position est conservée."
+      "dragCancel": "Déplacement de {{title}} annulé. La position est conservée.",
+      "hideFromAgent": "Masquer à l’agent",
+      "hiddenByParent": "Masqué par le parent",
+      "hiddenOnlyUnderRoot": "Masquer uniquement sous la carte racine",
+      "hiddenMarker": "Masqué",
+      "rowFocus": "Sous-tâche {{title}}, {{state}}",
+      "selected": "sélectionnée",
+      "notSelected": "non sélectionnée",
+      "adding": "Ajout…",
+      "retryCreate": "Réessayer",
+      "uncertainCreate": "Enregistrement incertain. Réessayez pour vérifier avant de modifier ou d’annuler."
     },
     "properties": {
       "title": "Propriétés",

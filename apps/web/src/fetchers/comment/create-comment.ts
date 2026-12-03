@@ -5,17 +5,25 @@ export type CreateCommentRequest = InferRequestType<
   (typeof client)["activity"]["comment"]["$post"]
 >["json"];
 
-async function createComment({ taskId, comment }: CreateCommentRequest) {
+async function createComment({
+  taskId,
+  comment,
+  agentHidden,
+  clientActionKey,
+}: CreateCommentRequest) {
   const response = await client.activity.comment.$post({
     json: {
       taskId,
       comment,
+      agentHidden,
+      clientActionKey,
     },
   });
 
   if (!response.ok) {
-    const error = await response.text();
-    throw new Error(error);
+    const error = new Error(await response.text()) as Error & { status: number };
+    error.status = response.status;
+    throw error;
   }
 
   const data = await response.json();

@@ -80,20 +80,31 @@ const comment = new Hono<{
     validator("param", v.object({ taskId: v.string() })),
     validator(
       "json",
-      v.object({ content: v.pipe(v.string(), v.minLength(1)) }),
+      v.object({
+        content: v.pipe(v.string(), v.minLength(1)),
+        agentHidden: v.optional(v.boolean()),
+        clientActionKey: v.optional(
+          v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
+        ),
+      }),
     ),
     workspaceAccess.fromTaskId(),
     phaseCardTaskGuard("param", "taskId"),
     requireWorkspacePermission({ task: ["update"] }),
     async (c) => {
       const { taskId } = c.req.valid("param");
-      const { content } = c.req.valid("json");
+      const { content, agentHidden, clientActionKey } = c.req.valid("json");
       const userId = c.get("userId");
+      const actorIsAgent = requestActorIsAgent(c);
       const newComment = await createComment(
         taskId,
         userId,
         content,
-        requestActorIsAgent(c),
+        actorIsAgent,
+        {
+          agentHidden: actorIsAgent ? false : agentHidden,
+          clientActionKey: actorIsAgent ? undefined : clientActionKey,
+        },
       );
       return c.json(newComment);
     },

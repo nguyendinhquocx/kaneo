@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../../database";
+import { getEffectivelyHiddenTaskIdsInProject } from "../../task/agent-hidden-visibility";
 import { assertTaskContentRevision } from "../../task/content-revision";
 import { lockProjectTaskLanes } from "../../task/lock-project-task-lanes";
 import getTaskRelations from "./get-task-relations";
@@ -240,13 +241,32 @@ export async function reorderSubtasks({
       }
     }
 
-    // Bump the parent once after all sibling/lane positions are rewritten.
-    await tx
-      .update(schema.taskTable)
-      .set({
-        contentRevision: sql`${schema.taskTable.contentRevision} + 1`,
-      })
-      .where(eq(schema.taskTable.id, parentTaskId));
+    // Bump the parent CAS token only when the SHARED sibling order actually
+    // changed (SPEC-2026-12-02-kaneo-agent-hidden-context-items): hidden-
+    // only reorder is invisible to agents and must not invalidate their
+    // optimistic concurrency token. Hidden positions are still persisted
+    // for the owner view.
+    const hiddenIds = await getEffectivelyHiddenTaskIdsInProject(
+      parent.projectId,
+      tx,
+    );
+    const sharedCurrentOrder = relations
+      .map((relation) => relation.targetTaskId)
+      .filter((id) => !hiddenIds.has(id));
+    const sharedNewOrder = orderedTargetTaskIds.filter(
+      (id) => !hiddenIds.has(id),
+    );
+    const sharedOrderChanged =
+      sharedCurrentOrder.length !== sharedNewOrder.length ||
+      sharedCurrentOrder.some((id, index) => id !== sharedNewOrder[index]);
+    if (sharedOrderChanged) {
+      await tx
+        .update(schema.taskTable)
+        .set({
+          contentRevision: sql`${schema.taskTable.contentRevision} + 1`,
+        })
+        .where(eq(schema.taskTable.id, parentTaskId));
+    }
   });
 
   return getTaskRelations(parentTaskId, workspaceId);

@@ -8,6 +8,12 @@ import {
   isTaskEffectivelyAgentHidden,
 } from "../task/agent-hidden-visibility";
 import {
+  fingerprintOwnerRequest,
+  OWNER_OPERATION_COMMENT_CREATE,
+  receiptGone,
+  resolveOwnerMutationReceipt,
+} from "../task/owner-mutation-receipt";
+import {
   assertCommentMutationGuard,
   phaseCardTaskGuard,
   requestActorIsAgent,
@@ -122,19 +128,51 @@ const activity = new Hono<{
       v.object({
         taskId: v.string(),
         comment: v.string(),
+        agentHidden: v.optional(v.boolean()),
+        clientActionKey: v.optional(
+          v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
+        ),
       }),
     ),
+    async (c, next) => {
+      const userId = c.get("userId");
+      const actorIsAgent = requestActorIsAgent(c);
+      const body = c.req.valid("json");
+      if (!userId || actorIsAgent || !body.clientActionKey) return next();
+      const resolution = await resolveOwnerMutationReceipt(db, {
+        actorUserId: userId,
+        operation: OWNER_OPERATION_COMMENT_CREATE,
+        clientActionKey: body.clientActionKey,
+        fingerprint: fingerprintOwnerRequest({
+          taskId: body.taskId,
+          content: body.comment,
+          agentHidden: body.agentHidden === true,
+        }),
+      });
+      // The workspace-access middleware below queries the parent task. Check
+      // a known tombstone first so deleting the parent still returns 410 for
+      // the original key instead of a misleading 404 (even if payload changed).
+      if (resolution.kind === "deleted" || resolution.kind === "expired") {
+        throw receiptGone();
+      }
+      return next();
+    },
     workspaceAccess.fromTaskId(),
     phaseCardTaskGuard("body", "taskId"),
     requireWorkspacePermission({ task: ["update"] }),
     async (c) => {
-      const { taskId, comment } = c.req.valid("json");
+      const { taskId, comment, agentHidden, clientActionKey } = c.req.valid("json");
       const userId = c.get("userId");
+      const actorIsAgent = requestActorIsAgent(c);
       const newComment = await createComment(
         taskId,
         userId,
         comment,
-        requestActorIsAgent(c),
+        actorIsAgent,
+        {
+          agentHidden: actorIsAgent ? false : agentHidden,
+          clientActionKey: actorIsAgent ? undefined : clientActionKey,
+        },
       );
 
       return c.json(newComment);

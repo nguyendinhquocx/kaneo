@@ -6,7 +6,7 @@ import {
 } from "@dnd-kit/sortable";
 import { useNavigate } from "@tanstack/react-router";
 import { AnimatePresence } from "framer-motion";
-import { ChevronDown, ChevronRight, Plus } from "lucide-react";
+import { ChevronDown, ChevronRight, Eye, EyeOff, Plus } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { getShareCapability } from "@/components/share/share-capability";
@@ -26,14 +26,23 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { Input } from "@/components/ui/input";
 import getTaskRelations from "@/fetchers/task-relation/get-task-relations";
 import useCreateTask from "@/hooks/mutations/task/use-create-task";
+import useCreateOwnerSubtask from "@/hooks/mutations/task/use-create-owner-subtask";
 import { useDeleteTask } from "@/hooks/mutations/task/use-delete-task";
 import { useUpdateTaskStatus } from "@/hooks/mutations/task/use-update-task-status";
 import useCreateTaskRelation from "@/hooks/mutations/task-relation/use-create-task-relation";
 import { useReorderSubtasks } from "@/hooks/mutations/task-relation/use-reorder-subtasks";
 import { useGetColumns } from "@/hooks/queries/column/use-get-columns";
+import { useGetTaskBindingStatus } from "@/hooks/queries/agent-session/use-get-task-binding-status";
+import useGetTask from "@/hooks/queries/task/use-get-task";
 import useGetTaskRelations from "@/hooks/queries/task-relation/use-get-task-relations";
 import useActiveWorkspace from "@/hooks/queries/workspace/use-active-workspace";
 import { useGetActiveWorkspaceUsers } from "@/hooks/queries/workspace-users/use-get-active-workspace-users";
@@ -76,20 +85,54 @@ export default function TaskSubtasks({
   const [isOpen, setIsOpen] = useState(true);
   const [isAdding, setIsAdding] = useState(false);
   const [newTitle, setNewTitle] = useState("");
+  const [newAgentHidden, setNewAgentHidden] = useState(false);
   const [isCreatingSubtask, setIsCreatingSubtask] = useState(false);
+  const [hasUncertainCreate, setHasUncertainCreate] = useState(false);
   const createSubtaskInFlight = useRef(false);
+  const createSubtaskActionKey = useRef<string | null>(null);
   const [deleteTaskId, setDeleteTaskId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [focusedIndex, setFocusedIndex] = useState(-1);
   const containerRef = useRef<HTMLDivElement>(null);
+  const addSubtaskTriggerRef = useRef<HTMLButtonElement>(null);
+  const shareCapability = getShareCapability();
 
-  const { data: relations = [] } = useGetTaskRelations(taskId);
+  const relationsQuery = useGetTaskRelations(taskId);
+  const { data: relations = [] } = relationsQuery;
   const { data: workspace } = useActiveWorkspace();
   const { data: workspaceUsers } = useGetActiveWorkspaceUsers(
     workspace?.id ?? "",
   );
   const createTask = useCreateTask();
   const createRelation = useCreateTaskRelation();
+  const createOwnerSubtaskMutation = useCreateOwnerSubtask();
+  const parentTaskQuery = useGetTask(taskId);
+  const { data: parentTask } = parentTaskQuery;
+  const bindingStatusQuery = useGetTaskBindingStatus(taskId);
+  const { data: bindingStatus } = bindingStatusQuery;
+  const visibilityContextResolved =
+    !shareCapability &&
+    relationsQuery.isSuccess &&
+    parentTaskQuery.isSuccess &&
+    bindingStatusQuery.isSuccess;
+  const showAgentHiddenToggle = !shareCapability && visibilityContextResolved;
+  const hasParentRelation = relations.some(
+    (relation) =>
+      relation.relationType === "subtask" &&
+      relation.targetTaskId === taskId,
+  );
+  const isBoundRoot =
+    visibilityContextResolved &&
+    bindingStatus?.bound === true &&
+    bindingStatus.rootTaskId === taskId;
+  const isTopLevelRoot =
+    visibilityContextResolved &&
+    !hasParentRelation &&
+    bindingStatus?.bound === false;
+  const isRootCard = isBoundRoot || isTopLevelRoot;
+  const parentEffectivelyHidden = parentTask?.effectiveAgentHidden === true;
+  const canChooseHiddenSubtask = isRootCard && !parentEffectivelyHidden;
+  const inheritedHiddenSubtask = parentEffectivelyHidden;
   const reorderSubtasks = useReorderSubtasks();
   const { mutateAsync: deleteTask } = useDeleteTask();
   const { mutateAsync: updateTaskStatus } = useUpdateTaskStatus();
@@ -237,6 +280,11 @@ export default function TaskSubtasks({
     // to subtask titles without another fetch.
     workMarkerCounts: normalizeWorkMarkerCounts(subtask.task.workMarkerCounts),
     projectId: subtask.task.projectId,
+    agentHidden:
+      "agentHidden" in subtask.task && Boolean(subtask.task.agentHidden),
+    effectiveAgentHidden:
+      "effectiveAgentHidden" in subtask.task &&
+      Boolean(subtask.task.effectiveAgentHidden),
   });
 
   const getTargetTasks = (currentTask: Task): Task[] => {
@@ -283,65 +331,72 @@ export default function TaskSubtasks({
     return "rounded-md";
   };
 
-  // Keyboard navigation
+  // Keep exactly one row-focus target in the list's Tab sequence. The list
+  // handler only acts while that dedicated target is active; checkbox,
+  // drag handle, title button, popover and composer keys keep their own
+  // behavior. This prevents Space on the privacy checkbox from selecting a
+  // subtask as a side effect.
+  useEffect(() => {
+    if (focusedIndex < 0) return;
+    const row = containerRef.current?.querySelector<HTMLElement>(
+      `[data-subtask-row-index="${focusedIndex}"]`,
+    );
+    row?.focus();
+  }, [focusedIndex]);
+
   useEffect(() => {
     const container = containerRef.current;
     if (!container || totalCount === 0) return;
 
-    const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target?.closest(
-          "input, textarea, [contenteditable='true'], .ProseMirror",
-        )
-      )
-        return;
-
-      if (!container.contains(document.activeElement) && focusedIndex === -1)
-        return;
-
-      // During an active keyboard drag these five keys drive the drag
-      // exclusively. Escape must not clear the pre-drag selection/focus.
+    const handleKeyDown = (event: KeyboardEvent) => {
+      // During an active keyboard drag these keys drive the drag exclusively.
       if (
         isDndActive &&
-        [" ", "Enter", "ArrowUp", "ArrowDown", "Escape"].includes(e.key)
+        [" ", "Enter", "ArrowUp", "ArrowDown", "Escape"].includes(event.key)
       ) {
         return;
       }
+      const target = document.activeElement;
+      if (
+        !(target instanceof HTMLElement) ||
+        !target.hasAttribute("data-subtask-row-focus-target")
+      ) {
+        return;
+      }
+      const currentIndex = Number(target.getAttribute("data-subtask-row-index"));
+      if (!Number.isInteger(currentIndex) || currentIndex < 0 || currentIndex >= totalCount) {
+        return;
+      }
 
-      switch (e.key) {
+      switch (event.key) {
         case "ArrowDown":
         case "j": {
-          e.preventDefault();
-          setFocusedIndex((prev) => (prev < totalCount - 1 ? prev + 1 : prev));
+          event.preventDefault();
+          setFocusedIndex(Math.min(totalCount - 1, currentIndex + 1));
           break;
         }
         case "ArrowUp":
         case "k": {
-          e.preventDefault();
-          setFocusedIndex((prev) => (prev > 0 ? prev - 1 : prev));
+          event.preventDefault();
+          setFocusedIndex(Math.max(0, currentIndex - 1));
           break;
         }
         case " ": {
-          if (focusedIndex >= 0 && focusedIndex < totalCount) {
-            e.preventDefault();
-            toggleSelection(subtasks[focusedIndex].task.id);
-          }
+          event.preventDefault();
+          toggleSelection(subtasks[currentIndex].task.id);
           break;
         }
         case "Enter": {
-          if (focusedIndex >= 0 && focusedIndex < totalCount) {
-            e.preventDefault();
-            navigateToTask(subtasks[focusedIndex].task.id);
-          }
+          event.preventDefault();
+          navigateToTask(subtasks[currentIndex].task.id);
           break;
         }
         case "Escape": {
           if (hasSelection) {
-            e.preventDefault();
+            event.preventDefault();
             clearSelection();
-          } else if (focusedIndex >= 0) {
-            e.preventDefault();
+          } else {
+            event.preventDefault();
             setFocusedIndex(-1);
           }
           break;
@@ -352,70 +407,108 @@ export default function TaskSubtasks({
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
   }, [
-    focusedIndex,
     totalCount,
     subtasks,
     hasSelection,
     clearSelection,
+    toggleSelection,
+    isDndActive,
     navigate,
     workspaceId,
     projectId,
-    toggleSelection,
-    isDndActive,
   ]);
+
+  const getOrCreateSubtaskActionKey = () => {
+    if (createSubtaskActionKey.current) return createSubtaskActionKey.current;
+    createSubtaskActionKey.current =
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    return createSubtaskActionKey.current;
+  };
+
+  const resetSubtaskDraft = () => {
+    setNewTitle("");
+    setNewAgentHidden(inheritedHiddenSubtask);
+    setIsAdding(false);
+    setHasUncertainCreate(false);
+    createSubtaskActionKey.current = null;
+    addSubtaskTriggerRef.current?.focus();
+  };
 
   const handleAddSubtask = async () => {
     if (!newTitle.trim() || createSubtaskInFlight.current) return;
     createSubtaskInFlight.current = true;
     setIsCreatingSubtask(true);
-    let createdTask: { id: string } | null = null;
+    const capability = getShareCapability();
+    let createdTaskId: string | null = null;
 
     try {
-      const newTask = await createTask.mutateAsync({
-        title: newTitle.trim(),
-        description: "",
-        projectId,
-        status: "to-do",
-        priority: "no-priority",
-      });
-      createdTask = { id: newTask.id };
+      if (!capability) {
+        await createOwnerSubtaskMutation.mutateAsync({
+          parentTaskId: taskId,
+          title: newTitle.trim(),
+          agentHidden: inheritedHiddenSubtask || newAgentHidden,
+          expectedParentContentRevision: parentTask?.contentRevision ?? 1,
+          clientActionKey: getOrCreateSubtaskActionKey(),
+        });
+      } else {
+        // Bearer project editors retain the legacy scoped flow; hidden-item
+        // controls are not offered in share-capability sessions.
+        const newTask = await createTask.mutateAsync({
+          title: newTitle.trim(),
+          description: "",
+          projectId,
+          status: "to-do",
+          priority: "no-priority",
+        });
+        createdTaskId = newTask.id;
+        await createRelation.mutateAsync({
+          sourceTaskId: taskId,
+          targetTaskId: newTask.id,
+          relationType: "subtask",
+        });
+      }
 
-      await createRelation.mutateAsync({
-        sourceTaskId: taskId,
-        targetTaskId: newTask.id,
-        relationType: "subtask",
-      });
-
-      setNewTitle("");
-      setIsAdding(false);
+      resetSubtaskDraft();
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["task", taskId] }),
+        queryClient.invalidateQueries({ queryKey: ["task-relations"] }),
+        queryClient.invalidateQueries({ queryKey: ["tasks", projectId] }),
+      ]);
     } catch (error) {
-      // Task and relation creation are separate endpoints. If the relation
-      // failed, verify whether it committed before cleaning up the newly
-      // created task; never leave an orphan card or delete a committed child.
-      if (createdTask && !getShareCapability()) {
+      // Preserve the existing share-link recovery path: task-share create and
+      // relation are separate scoped calls, so verify before cleaning up an
+      // unlinked card. Workspace-owner writes are one transaction and never
+      // enter this compensation path.
+      if (capability && createdTaskId) {
         try {
           const currentRelations = await getTaskRelations(taskId);
           const relationCommitted = currentRelations.some(
             (relation) =>
               relation.sourceTaskId === taskId &&
-              relation.targetTaskId === createdTask?.id &&
+              relation.targetTaskId === createdTaskId &&
               relation.relationType === "subtask",
           );
           if (relationCommitted) {
-            setNewTitle("");
-            setIsAdding(false);
+            resetSubtaskDraft();
             return;
           }
-          await deleteTask(createdTask.id);
+          await deleteTask(createdTaskId);
         } catch {
-          // Preserve the child rather than risking deletion if the server
-          // cannot confirm whether the relation write committed.
+          // Keep the child rather than risk deleting an already-linked card.
         }
       }
-      // Normalize the server body before surfacing: HTTPException responses
-      // are plain text, but the 500 fallback is JSON ("message": ...). Keep
-      // the localized label as the toast title with the normalized reason as
-      // the description line.
+      const status =
+        typeof error === "object" && error !== null && "status" in error
+          ? Number((error as { status?: unknown }).status)
+          : undefined;
+      // Known 4xx means no create committed; keep the draft editable. A
+      // network/5xx result is unknown, so lock draft+key and let Add retry
+      // reconcile the same receipt before the user can cancel or edit.
+      const uncertain = status === undefined || status >= 500;
+      setHasUncertainCreate(uncertain);
+      if (uncertain) return;
       const detail = normalizeErrorDetail(
         error instanceof Error ? error.message : undefined,
       );
@@ -489,9 +582,15 @@ export default function TaskSubtasks({
             <Button
               variant="ghost"
               size="xs"
+              ref={addSubtaskTriggerRef}
               className="text-muted-foreground"
               aria-label={t("tasks:subtasks.inputPlaceholder")}
-              onClick={() => setIsAdding(true)}
+              onClick={() => {
+                setNewAgentHidden(inheritedHiddenSubtask);
+                setHasUncertainCreate(false);
+                createSubtaskActionKey.current = null;
+                setIsAdding(true);
+              }}
             >
               <Plus className="size-3.5" />
             </Button>
@@ -515,9 +614,14 @@ export default function TaskSubtasks({
               {/* biome-ignore lint/a11y/noStaticElementInteractions: keyboard nav managed via document listener */}
               <div
                 ref={containerRef}
-                className="flex flex-col mt-1"
-                onMouseDown={() => {
-                  if (focusedIndex === -1 && !hasSelection) {
+                className="mt-1 flex flex-col"
+                onMouseDown={(event) => {
+                  if (
+                    focusedIndex === -1 &&
+                    !hasSelection &&
+                    !(event.target instanceof HTMLElement &&
+                      event.target.closest("button, input, [data-slot='checkbox']"))
+                  ) {
                     setFocusedIndex(0);
                   }
                 }}
@@ -536,6 +640,10 @@ export default function TaskSubtasks({
                         workspaceId={workspace?.id ?? workspaceId}
                         isSelected={isSelected}
                         isFocused={focusedIndex === index}
+                        isTabStop={
+                          focusedIndex === index || (focusedIndex === -1 && index === 0)
+                        }
+                        rowIndex={index}
                         isCompleted={isCompleted(subtask.task.status)}
                         canEdit={canEdit}
                         selectionRadius={getSelectionRadius(index, isSelected)}
@@ -552,43 +660,109 @@ export default function TaskSubtasks({
           </DndContext>
 
           {isAdding && (
-            <div className="flex items-center gap-2 mt-2">
+            <div
+              className={`mt-2 grid min-w-0 items-center gap-2 ${
+                showAgentHiddenToggle
+                  ? "grid-cols-[minmax(0,1fr)_auto_auto_auto]"
+                  : "grid-cols-[minmax(0,1fr)_auto_auto]"
+              }`}
+            >
               <Input
                 size="sm"
+                className="w-full min-w-0"
                 placeholder={t("tasks:subtasks.inputPlaceholder")}
                 value={newTitle}
-                disabled={isCreatingSubtask}
-                onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                  setNewTitle(e.target.value)
-                }
-                onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
-                  if (e.key === "Enter") handleAddSubtask();
-                  if (e.key === "Escape") {
-                    if (isCreatingSubtask) return;
-                    setIsAdding(false);
-                    setNewTitle("");
+                disabled={isCreatingSubtask || hasUncertainCreate}
+                onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
+                  setNewTitle(event.target.value);
+                  createSubtaskActionKey.current = null;
+                }}
+                onKeyDown={(event: React.KeyboardEvent<HTMLInputElement>) => {
+                  if (event.key === "Enter") void handleAddSubtask();
+                  if (event.key === "Escape") {
+                    if (isCreatingSubtask || hasUncertainCreate) return;
+                    resetSubtaskDraft();
                   }
                 }}
                 autoFocus
               />
+              {showAgentHiddenToggle ? (
+                <TooltipProvider>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        aria-label={
+                          inheritedHiddenSubtask
+                            ? t("tasks:subtasks.hiddenByParent")
+                            : !canChooseHiddenSubtask
+                              ? t("tasks:subtasks.hiddenOnlyUnderRoot")
+                              : t("tasks:subtasks.hideFromAgent")
+                        }
+                        aria-pressed={inheritedHiddenSubtask || newAgentHidden}
+                        disabled={
+                          isCreatingSubtask ||
+                          hasUncertainCreate ||
+                          inheritedHiddenSubtask ||
+                          !canChooseHiddenSubtask
+                        }
+                        onClick={() => {
+                          setNewAgentHidden((value) => !value);
+                          createSubtaskActionKey.current = null;
+                        }}
+                        className={`size-11 min-h-11 min-w-11 p-0 sm:size-8 sm:min-h-8 sm:min-w-8 ${
+                          inheritedHiddenSubtask || newAgentHidden
+                            ? "text-foreground"
+                            : "text-muted-foreground"
+                        }`}
+                      >
+                        {inheritedHiddenSubtask || newAgentHidden ? (
+                          <EyeOff className="size-3.5" aria-hidden="true" />
+                        ) : (
+                          <Eye className="size-3.5" aria-hidden="true" />
+                        )}
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {inheritedHiddenSubtask
+                        ? t("tasks:subtasks.hiddenByParent")
+                        : !canChooseHiddenSubtask
+                          ? t("tasks:subtasks.hiddenOnlyUnderRoot")
+                          : t("tasks:subtasks.hideFromAgent")}
+                    </TooltipContent>
+                  </Tooltip>
+                </TooltipProvider>
+              ) : null}
               <Button
                 size="xs"
+                className="min-h-11 sm:min-h-8"
                 onClick={handleAddSubtask}
                 disabled={!newTitle.trim() || isCreatingSubtask}
               >
-                {t("tasks:subtasks.addAction")}
+                {isCreatingSubtask
+                  ? t("tasks:subtasks.adding")
+                  : hasUncertainCreate
+                    ? t("tasks:subtasks.retryCreate")
+                    : t("tasks:subtasks.addAction")}
               </Button>
               <Button
                 variant="ghost"
                 size="xs"
-                disabled={isCreatingSubtask}
-                onClick={() => {
-                  setIsAdding(false);
-                  setNewTitle("");
-                }}
+                className="min-h-11 sm:min-h-8"
+                disabled={isCreatingSubtask || hasUncertainCreate}
+                onClick={resetSubtaskDraft}
               >
                 {t("common:actions.cancel")}
               </Button>
+              {hasUncertainCreate ? (
+                <p
+                  role="status"
+                  className="col-span-full text-xs text-muted-foreground"
+                >
+                  {t("tasks:subtasks.uncertainCreate")}
+                </p>
+              ) : null}
             </div>
           )}
 

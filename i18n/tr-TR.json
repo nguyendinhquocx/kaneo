@@ -1835,7 +1835,17 @@
       "dragStart": "{{title}} alındı. {{total}} içinde {{position}}. sırada.",
       "dragMove": "{{title}}, {{total}} içinde {{position}}. sıraya taşındı.",
       "dragEnd": "{{title}}, {{total}} içinde {{position}}. sıraya bırakıldı.",
-      "dragCancel": "{{title}} sürükleme işlemi iptal edildi. Sırası korundu."
+      "dragCancel": "{{title}} sürükleme işlemi iptal edildi. Sırası korundu.",
+      "hideFromAgent": "Ajandan gizle",
+      "hiddenByParent": "Üst görev tarafından gizlendi",
+      "hiddenOnlyUnderRoot": "Yalnızca kök kartın altında gizlenebilir",
+      "hiddenMarker": "Gizli",
+      "rowFocus": "Alt görev {{title}}, {{state}}",
+      "selected": "seçili",
+      "notSelected": "seçili değil",
+      "adding": "Ekleniyor…",
+      "retryCreate": "Yeniden dene",
+      "uncertainCreate": "Kaydedilip kaydedilmediği doğrulanamadı. Düzenlemeden veya iptal etmeden önce yeniden deneyin."
     },
     "properties": {
       "title": "Özellikler",

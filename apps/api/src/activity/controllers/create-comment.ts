@@ -18,6 +18,14 @@ import {
   extractAssetIds,
 } from "../../storage/cleanup-assets";
 import { lockBindingProjectScope } from "../../task/lock-binding-project-scope";
+import { isTaskEffectivelyAgentHidden } from "../../task/agent-hidden-visibility";
+import {
+  fingerprintOwnerRequest,
+  OWNER_OPERATION_COMMENT_CREATE,
+  receiptGone,
+  recordOwnerMutationReceipt,
+  resolveOwnerMutationReceipt,
+} from "../../task/owner-mutation-receipt";
 import { parseMentionIds } from "../../utils/parse-mentions";
 
 async function createComment(
@@ -25,6 +33,7 @@ async function createComment(
   userId: string,
   content: string,
   actorIsAgent: boolean,
+  options: { agentHidden?: boolean; clientActionKey?: string } = {},
 ) {
   const [taskSnapshot] = await db
     .select({ projectId: taskTable.projectId })
@@ -33,6 +42,14 @@ async function createComment(
     .limit(1);
   if (!taskSnapshot)
     throw new HTTPException(404, { message: "Task not found" });
+
+  const requestedHidden = !actorIsAgent && options.agentHidden === true;
+  const fingerprint = fingerprintOwnerRequest({
+    taskId,
+    content,
+    agentHidden: requestedHidden,
+  });
+  const hasReceiptKey = Boolean(!actorIsAgent && options.clientActionKey);
 
   const activity = await db.transaction(async (tx) => {
     await lockBindingProjectScope(tx, [taskSnapshot.projectId]);
@@ -45,14 +62,54 @@ async function createComment(
     if (!lockedTask || lockedTask.projectId !== taskSnapshot.projectId) {
       throw new HTTPException(404, { message: "Task not found" });
     }
+
+    if (hasReceiptKey) {
+      const resolution = await resolveOwnerMutationReceipt(tx, {
+        actorUserId: userId,
+        operation: OWNER_OPERATION_COMMENT_CREATE,
+        clientActionKey: options.clientActionKey!,
+        fingerprint,
+      });
+      if (resolution.kind === "deleted" || resolution.kind === "expired") {
+        throw receiptGone();
+      }
+      if (resolution.kind === "replayed") {
+        const [replay] = await tx
+          .select()
+          .from(activityTable)
+          .where(eq(activityTable.id, resolution.receipt.resultActivityId ?? ""))
+          .limit(1);
+        if (!replay) throw receiptGone();
+        return replay;
+      }
+    }
+
+    const parentEffectivelyHidden = await isTaskEffectivelyAgentHidden(taskId, tx);
+    const persistedHidden = requestedHidden || parentEffectivelyHidden;
     await assertContentAssetReferencesAvailable(content, { taskId }, tx);
     const [row] = await tx
       .insert(activityTable)
-      .values({ taskId, type: "comment", userId, content })
+      .values({
+        taskId,
+        type: "comment",
+        userId,
+        content,
+        agentHidden: persistedHidden,
+      })
       .returning();
     if (!row) {
       throw new HTTPException(500, {
         message: "Failed to create activity",
+      });
+    }
+
+    if (hasReceiptKey) {
+      await recordOwnerMutationReceipt(tx, {
+        actorUserId: userId,
+        operation: OWNER_OPERATION_COMMENT_CREATE,
+        clientActionKey: options.clientActionKey!,
+        fingerprint,
+        resultActivityId: row.id,
       });
     }
 
@@ -79,7 +136,7 @@ async function createComment(
   const steerableText = content
     .replace(/<kaneo-attachment\b[^>]*\/\s*>/gi, "")
     .trim();
-  if (!actorIsAgent && steerableText) {
+  if (!actorIsAgent && !activity.agentHidden && steerableText) {
     let hasAdHocBinding = true;
     try {
       hasAdHocBinding = Boolean(await findActiveBindingForTask(taskId));
@@ -114,11 +171,25 @@ async function createComment(
     .where(eq(taskTable.id, taskId));
 
   if (task) {
-    await publishEvent("comment.created", {
-      ...activity,
-      comment: `**${user?.name}** commented:\n> ${content}`,
-      projectId: task.projectId,
-    });
+    if (activity.agentHidden) {
+      // Hidden content must not enter comment.created subscribers (plugins,
+      // generic webhook deliveries or future agent consumers). The dedicated
+      // hidden event carries only refresh coordinates; the WS adapter emits
+      // COMMENT_UPDATED with project/task IDs and no body.
+      await publishEvent("comment.hidden_created", {
+        id: activity.id,
+        taskId: activity.taskId,
+        type: activity.type,
+        projectId: task.projectId,
+        userId,
+      });
+    } else {
+      await publishEvent("comment.created", {
+        ...activity,
+        comment: `**${user?.name}** commented:\n> ${content}`,
+        projectId: task.projectId,
+      });
+    }
   }
 
   // Notify any workspace members @mentioned in the comment (not the author).
@@ -158,7 +229,11 @@ async function createComment(
     });
   }
 
-  return { ...activity, eventData: stripReservedActorFromEventData(activity.eventData) };
+  return {
+    ...activity,
+    effectiveAgentHidden: activity.agentHidden,
+    eventData: stripReservedActorFromEventData(activity.eventData),
+  };
 }
 
 export default createComment;

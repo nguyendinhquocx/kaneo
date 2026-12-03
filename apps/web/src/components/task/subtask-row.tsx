@@ -1,7 +1,7 @@
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { motion, useReducedMotion } from "framer-motion";
-import { Check, GripVertical, Pencil, X } from "lucide-react";
+import { Check, EyeOff, GripVertical, Pencil, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import TaskCardContextMenuContent from "@/components/kanban-board/task-card-context-menu/task-card-context-menu-content";
@@ -26,6 +26,8 @@ type SubtaskRowProps = {
   workspaceId: string;
   isSelected: boolean;
   isFocused: boolean;
+  isTabStop?: boolean;
+  rowIndex?: number;
   isCompleted: boolean;
   canEdit: boolean;
   selectionRadius: string;
@@ -44,6 +46,8 @@ export default function SubtaskRow({
   workspaceId,
   isSelected,
   isFocused,
+  isTabStop = false,
+  rowIndex = 0,
   isCompleted,
   canEdit,
   selectionRadius,
@@ -123,6 +127,16 @@ export default function SubtaskRow({
       <ContextMenu>
         <ContextMenuTrigger asChild>
           <div
+            role="group"
+            aria-label={t("tasks:subtasks.rowFocus", {
+              title: task.title,
+              state: isSelected
+                ? t("tasks:subtasks.selected")
+                : t("tasks:subtasks.notSelected"),
+            })}
+            data-subtask-row-focus-target="true"
+            data-subtask-row-index={rowIndex}
+            tabIndex={isTabStop ? 0 : -1}
             className={`group flex flex-wrap items-center gap-2 py-1 px-2 ${selectionRadius} transition-colors cursor-default sm:flex-nowrap ${isSelected ? "bg-primary/10 hover:bg-primary/15" : "hover:bg-accent/50"} ${isFocused ? "ring-1 ring-inset ring-ring/50" : ""}`}
           >
             {canEdit ? (
@@ -218,6 +232,15 @@ export default function SubtaskRow({
                         {displayTitle}
                       </span>
                     </button>
+                    {task.effectiveAgentHidden ? (
+                      <span
+                        role="img"
+                        aria-label={t("tasks:subtasks.hiddenMarker")}
+                        className="inline-flex shrink-0 items-center text-muted-foreground"
+                      >
+                        <EyeOff className="size-3.5" aria-hidden="true" />
+                      </span>
+                    ) : null}
                     <WorkMarkerCountList counts={task.workMarkerCounts} />
                     {canEdit ? (
                       <>

@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../../database";
+import { getEffectivelyHiddenTaskIdsInProject } from "../../task/agent-hidden-visibility";
 
 // SPEC-2026-10-08-kaneo-workspace-collaboration T2: the public payload is a
 // minimized DTO. It never includes workspaceId, user/assignee identity,
@@ -118,7 +119,7 @@ export async function buildPublicProjectPayload(
 
   const agentControlled = await isProjectAgentControlled(projectId);
 
-  const tasks = await db
+  const allTasks = await db
     .select({
       id: schema.taskTable.id,
       projectId: schema.taskTable.projectId,
@@ -137,6 +138,13 @@ export async function buildPublicProjectPayload(
     .where(eq(schema.taskTable.projectId, projectId))
     .orderBy(asc(schema.taskTable.position));
 
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: every bearer project
+  // view/edit token re-resolves the hidden tree on each request. Exclude
+  // hidden branches before labels, relation previews, or task counts are
+  // constructed; an old token therefore cannot enumerate a later hidden
+  // descendant.
+  const hiddenTaskIds = await getEffectivelyHiddenTaskIdsInProject(projectId);
+  const tasks = allTasks.filter((task) => !hiddenTaskIds.has(task.id));
   const taskIds = tasks.map((task) => task.id);
   const labels =
     taskIds.length > 0

@@ -7541,6 +7541,36 @@
 						},
 						"dragCancel": {
 							"type": "string"
+						},
+						"hideFromAgent": {
+							"type": "string"
+						},
+						"hiddenByParent": {
+							"type": "string"
+						},
+						"hiddenOnlyUnderRoot": {
+							"type": "string"
+						},
+						"hiddenMarker": {
+							"type": "string"
+						},
+						"rowFocus": {
+							"type": "string"
+						},
+						"selected": {
+							"type": "string"
+						},
+						"notSelected": {
+							"type": "string"
+						},
+						"adding": {
+							"type": "string"
+						},
+						"retryCreate": {
+							"type": "string"
+						},
+						"uncertainCreate": {
+							"type": "string"
 						}
 					},
 					"required": [
@@ -7561,7 +7591,17 @@
 						"dragStart",
 						"dragMove",
 						"dragEnd",
-						"dragCancel"
+						"dragCancel",
+						"hideFromAgent",
+						"hiddenByParent",
+						"hiddenOnlyUnderRoot",
+						"hiddenMarker",
+						"rowFocus",
+						"selected",
+						"notSelected",
+						"adding",
+						"retryCreate",
+						"uncertainCreate"
 					]
 				},
 				"properties": {

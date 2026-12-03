@@ -1,5 +1,6 @@
-import { and, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, ilike, inArray, notInArray, or, sql } from "drizzle-orm";
 import db from "../../database";
+import { getEffectivelyHiddenTaskIdsInProject } from "../../task/agent-hidden-visibility";
 import {
   activityTable,
   projectTable,
@@ -23,6 +24,7 @@ type SearchParams = {
   workspaceId?: string;
   projectId?: string;
   limit?: number;
+  actorIsAgent?: boolean;
 };
 
 type SearchResult = {
@@ -146,6 +148,31 @@ async function globalSearch(params: SearchParams): Promise<{
     ? eq(projectTable.workspaceId, workspaceId)
     : inArray(projectTable.workspaceId, accessibleWorkspaceIds);
 
+  // SPEC-2026-12-02-kaneo-agent-hidden-context-items: global API-key search
+  // is an agent audience too. Resolve effectively hidden branches per
+  // accessible project before queries, so hidden titles/descriptions/comments
+  // never enter the result window or its count.
+  const agentHiddenTaskIds = new Set<string>();
+  if (params.actorIsAgent) {
+    const accessibleProjects = await db
+      .select({ id: projectTable.id })
+      .from(projectTable)
+      .where(
+        and(
+          inArray(projectTable.workspaceId, accessibleWorkspaceIds),
+          projectId ? eq(projectTable.id, projectId) : undefined,
+        ),
+      );
+    for (const project of accessibleProjects) {
+      const hidden = await getEffectivelyHiddenTaskIdsInProject(project.id);
+      for (const id of hidden) agentHiddenTaskIds.add(id);
+    }
+  }
+  const visibleTaskCondition =
+    params.actorIsAgent && agentHiddenTaskIds.size > 0
+      ? notInArray(taskTable.id, [...agentHiddenTaskIds])
+      : undefined;
+
   // Check if query matches short-id pattern (e.g. "DEP-23")
   const shortIdMatch = query.match(/^([A-Za-z][\w-]*)-(\d+)$/);
 
@@ -188,6 +215,7 @@ async function globalSearch(params: SearchParams): Promise<{
             projectId ? eq(taskTable.projectId, projectId) : undefined,
             ilike(projectTable.slug, slug),
             eq(taskTable.number, taskNumber),
+            visibleTaskCondition,
           ),
         )
         .limit(1);
@@ -250,6 +278,7 @@ async function globalSearch(params: SearchParams): Promise<{
         and(
           workspaceFilter,
           projectId ? eq(taskTable.projectId, projectId) : undefined,
+          visibleTaskCondition,
           or(
             ilike(taskTable.title, searchPattern),
             ilike(taskTable.description, searchPattern),
@@ -424,6 +453,10 @@ async function globalSearch(params: SearchParams): Promise<{
         and(
           workspaceFilter,
           projectId ? eq(taskTable.projectId, projectId) : undefined,
+          params.actorIsAgent && agentHiddenTaskIds.size > 0
+            ? notInArray(activityTable.taskId, [...agentHiddenTaskIds])
+            : undefined,
+          params.actorIsAgent ? eq(activityTable.agentHidden, false) : undefined,
           or(
             ilike(searchableActivityText, searchPattern),
             ilike(taskTable.title, searchPattern),
