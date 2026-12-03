@@ -203,16 +203,10 @@ export default function MobileProjectNav({
             <div className={VIEW_GRID_CLASSES}>{views.map(renderShortcut)}</div>
           </div>
 
-          <div className="space-y-1">
-            <p className="px-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
-              {t("appGroupApps")}
-            </p>
-            <div className={VIEW_GRID_CLASSES}>{apps.map(renderShortcut)}</div>
-          </div>
-
-          {/* SPEC-2026-12-04 T4: the customize entry point is always
-          reachable and lists every view, including hidden ones — hiding a
-          view removes only its shortcut above. */}
+          {/* SPEC-2026-12-04 T4: the customize entry point sits at the end
+          of the View group, is always reachable and lists every view,
+          including hidden ones — hiding a view removes only its shortcut
+          above. */}
           <div className="space-y-1">
             <p className="px-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
               {t("navCustomize")}
@@ -236,6 +230,13 @@ export default function MobileProjectNav({
                 );
               })}
             </div>
+          </div>
+
+          <div className="space-y-1">
+            <p className="px-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+              {t("appGroupApps")}
+            </p>
+            <div className={VIEW_GRID_CLASSES}>{apps.map(renderShortcut)}</div>
           </div>
 
           <div className="space-y-1">
