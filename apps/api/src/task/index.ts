@@ -21,11 +21,6 @@ import {
 import { taskSchema } from "../schemas";
 import { hasShareUploadCleanupMarker } from "../share/resolve-share-link";
 import {
-  agentHiddenNotFound,
-  getEffectivelyHiddenTaskIdsInProject,
-  isTaskEffectivelyAgentHidden,
-} from "./agent-hidden-visibility";
-import {
   assertTaskImageKeyMatchesContext,
   createTaskImageUploadUrl,
   isImageContentType,
@@ -38,6 +33,11 @@ import {
 } from "../utils/require-workspace-permission";
 import { validateWorkspaceAccess } from "../utils/validate-workspace-access";
 import { workspaceAccess } from "../utils/workspace-access-middleware";
+import {
+  agentHiddenNotFound,
+  getEffectivelyHiddenTaskIdsInProject,
+  isTaskEffectivelyAgentHidden,
+} from "./agent-hidden-visibility";
 import bulkUpdateTasks from "./controllers/bulk-update-tasks";
 import createOwnerSubtask from "./controllers/create-owner-subtask";
 import createTask from "./controllers/create-task";
@@ -132,6 +132,9 @@ const task = new Hono<{
           sortOrder: v.optional(v.picklist(["asc", "desc"])),
           dueBefore: v.optional(v.string()),
           dueAfter: v.optional(v.string()),
+          // SPEC-2026-12-04 T5: opt-in per-card agent assignment projection
+          // (title/host/online). Honored for workspace humans only.
+          includeAgentAssignments: v.optional(v.picklist(["true", "false"])),
         }),
       ),
     ),
@@ -148,9 +151,17 @@ const task = new Hono<{
       const hidden = await getEffectivelyHiddenTaskIdsInProject(projectId);
       const excludeIds =
         hidden.size > 0 && requestActorIsAgent(c) ? [...hidden] : [];
+      // SPEC-2026-12-04 T5: the agent assignment projection is a
+      // human-audience feature. API-key/agent callers never receive the
+      // fields — the flag is simply not forwarded (no strip needed).
+      const includeAgentAssignments =
+        !requestActorIsAgent(c) && filters.includeAgentAssignments === "true";
+      const { includeAgentAssignments: _flag, ...humanFilters } = filters;
+      void _flag;
       const tasks = await getTasks(projectId, {
-        ...filters,
+        ...humanFilters,
         excludeTaskIds: excludeIds,
+        includeAgentAssignments,
       });
 
       if (!requestActorIsAgent(c)) return c.json(tasks);
@@ -159,11 +170,20 @@ const task = new Hono<{
         T extends {
           agentHidden?: boolean;
           effectiveAgentHidden?: boolean;
+          agentAssignment?: unknown;
         },
-      >(task: T) => {
-        const { agentHidden: _agentHidden, effectiveAgentHidden: _effectiveAgentHidden, ...rest } = task;
+      >(
+        task: T,
+      ) => {
+        const {
+          agentHidden: _agentHidden,
+          effectiveAgentHidden: _effectiveAgentHidden,
+          agentAssignment: _agentAssignment,
+          ...rest
+        } = task;
         void _agentHidden;
         void _effectiveAgentHidden;
+        void _agentAssignment;
         return rest;
       };
       const data = tasks.data;

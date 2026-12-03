@@ -5,7 +5,7 @@
 // data: every read TTL-filters on last_seen_at and a low-probability lazy
 // sweep deletes rows stale for days. No foreign keys — a session row dies by
 // TTL, never by task deletion.
-import { and, asc, desc, eq, gte, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, lt, notInArray, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
 import {
@@ -25,10 +25,7 @@ export const PRESENCE_SWEEP_PROBABILITY = 0.02;
 type PresenceTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type PresenceExecutor = typeof db | PresenceTransaction;
 
-async function lockSessionIdentity(
-  tx: PresenceTransaction,
-  sessionId: string,
-) {
+async function lockSessionIdentity(tx: PresenceTransaction, sessionId: string) {
   await tx.execute(
     sql`select pg_advisory_xact_lock(hashtext(${`session:${sessionId}`}))`,
   );
@@ -76,7 +73,10 @@ async function findActiveBindingWithTask(
         // Ownership isolation: session ids are a global key space. A binding
         // is only ever reported back to a caller whose own principal owns it.
         agentPrincipalId
-          ? eq(schema.agentSessionBindingTable.agentPrincipalId, agentPrincipalId)
+          ? eq(
+              schema.agentSessionBindingTable.agentPrincipalId,
+              agentPrincipalId,
+            )
           : undefined,
       ),
     )
@@ -96,12 +96,25 @@ async function findActiveBindingWithTask(
 export async function sweepStalePresence(
   executor: PresenceExecutor = db,
 ): Promise<void> {
+  // SPEC-2026-12-04 T5: a presence row backing an ACTIVE binding is never
+  // swept — the board/list indicator keeps the session title/host for as
+  // long as the binding lasts, even if heartbeats stopped days ago. Unbound
+  // rows still die by TTL.
   await executor
     .delete(schema.agentSessionPresenceTable)
     .where(
-      lt(
-        schema.agentSessionPresenceTable.lastSeenAt,
-        new Date(Date.now() - PRESENCE_SWEEP_AFTER_MS),
+      and(
+        lt(
+          schema.agentSessionPresenceTable.lastSeenAt,
+          new Date(Date.now() - PRESENCE_SWEEP_AFTER_MS),
+        ),
+        notInArray(
+          schema.agentSessionPresenceTable.sessionId,
+          db
+            .select({ sessionId: schema.agentSessionBindingTable.sessionId })
+            .from(schema.agentSessionBindingTable)
+            .where(eq(schema.agentSessionBindingTable.status, "active")),
+        ),
       ),
     );
 }
@@ -158,7 +171,9 @@ export async function announceAgentSessionPresence(input: {
     // announce by another principal create a roster row that cannot be joined
     // to (or safely adopt) the active binding.
     const [activeBinding] = await tx
-      .select({ agentPrincipalId: schema.agentSessionBindingTable.agentPrincipalId })
+      .select({
+        agentPrincipalId: schema.agentSessionBindingTable.agentPrincipalId,
+      })
       .from(schema.agentSessionBindingTable)
       .where(
         and(
@@ -167,7 +182,10 @@ export async function announceAgentSessionPresence(input: {
         ),
       )
       .limit(1);
-    if (activeBinding && activeBinding.agentPrincipalId !== input.agentPrincipalId) {
+    if (
+      activeBinding &&
+      activeBinding.agentPrincipalId !== input.agentPrincipalId
+    ) {
       throw new HTTPException(409, {
         message: "session is bound under another agent principal",
       });
@@ -380,7 +398,9 @@ export async function upsertPresenceFromHeartbeat(
   commentDeliveryVersion = 0,
 ): Promise<void> {
   const [existing] = await executor
-    .select({ agentPrincipalId: schema.agentSessionPresenceTable.agentPrincipalId })
+    .select({
+      agentPrincipalId: schema.agentSessionPresenceTable.agentPrincipalId,
+    })
     .from(schema.agentSessionPresenceTable)
     .where(eq(schema.agentSessionPresenceTable.sessionId, binding.sessionId))
     .limit(1);
