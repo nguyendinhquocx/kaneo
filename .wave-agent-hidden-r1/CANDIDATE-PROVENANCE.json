@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "spec": "SPEC-2026-12-02-kaneo-agent-hidden-context-items",
+  "wave": "agent-hidden-r1",
+  "source_sha": "b546535c06e741ec236fd652338f03e60a4e05f3",
+  "base_source_sha": "31ad505b105ae95fa6c7cb92f725d28296ad5165",
+  "candidate_image": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-b546535c-agent-hidden-r1@sha256:927e5db3482a18296400e7f9ca86889c052fec409b58598672b75cbcd9072a63",
+  "candidate_manifest_digest": "sha256:927e5db3482a18296400e7f9ca86889c052fec409b58598672b75cbcd9072a63",
+  "candidate_compose_sha256": "d2485d579dd820fb004c26c56fb6050dd1fbd7ea555295b5fb43fb3174ae4570",
+  "source_archive_sha256": "a94c7b4de42a549b5db93c5e06cf9d605267b554fb2068e3d8f572cb2702775c",
+  "platform": "linux/amd64",
+  "dockerfile": "Dockerfile.kaneo",
+  "dirty_state": "Built from committed git archive at b546535c (T1 commit a131781f + T2-T5 fixes commit b546535c; bundle/archive artifacts included but unused by the image build).",
+  "build": {
+    "builder": "ProDesk native Docker Buildx",
+    "command": "docker buildx build --platform linux/amd64 --no-cache --push --label org.opencontainers.image.revision=b546535c06e741ec236fd652338f03e60a4e05f3 --label org.opencontainers.image.source=https://github.com/nguyendinhquocx/kaneo -f Dockerfile.kaneo -t ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-b546535c-agent-hidden-r1 .",
+    "result": "PASS; GHCR manifest list digest sha256:927e5db3482a18296400e7f9ca86889c052fec409b58598672b75cbcd9072a63; pulled back on ProDesk and image revision label matches full source SHA b546535c06e741ec236fd652338f03e60a4e05f3 (amd64).",
+    "github_actions": "Not used; native ProDesk Buildx lane per prior reviewed waves.",
+    "docker_scout": "not run"
+  },
+  "verify": [
+    "Focused integration: agent-hidden-context 14 + agent-hidden-bearer-assets 6 + agent-session-delivery/subtask-activity/comment = 5 files/35 PASS; full-share.test.ts 55/55 PASS (parent re-ran independently); API unit 42 files/264 PASS; web suite 61 files/247 PASS; API/web tsc PASS; web build PASS; i18n check PASS; git diff --check clean; spec-check PASS 14 specs.",
+    "Owner explicitly approved skipping the UAT gate and deploying (single-user production).",
+    "Migration 0060_agent_hidden_context_items verified offline: additive-only (new table owner_mutation_receipt with unique(actor,operation,action_key) + FK cascade, agent_hidden boolean defaults on task/activity, expires_at index); hash cb4371b09df22d1a58d276a82bf51068245d918e36476266d2ba543cebad8d5c equals sha256 of the committed SQL file.",
+    "Production H7 survey PASS before bundle prep: current image/compose/wrapper/source identity matched pins exactly."
+  ],
+  "migration_head_before": {
+    "id": 62,
+    "count": 62,
+    "tag": "0059_agent_session_presence_delivery_version",
+    "hash": "1e855187a0a401d2b508edbc84c5ea0ddf0d417611f7e797e900838f3f2f4544"
+  },
+  "migration_head_after_expected": {
+    "id": 63,
+    "count": 63,
+    "tag": "0060_agent_hidden_context_items",
+    "hash": "cb4371b09df22d1a58d276a82bf51068245d918e36476266d2ba543cebad8d5c"
+  },
+  "deployment_lane": "R10 guarded no-R2 wave. Previous image ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-7d68e67d-subtask-hide-parent-r1@sha256:8219a13efc9f4c7f08c5d82e5bb70480b0889d8a80909835d9244d3c52bf74d2; new source b546535c06e741ec236fd652338f03e60a4e05f3; candidate Compose d2485d579dd820fb004c26c56fb6050dd1fbd7ea555295b5fb43fb3174ae4570. Plan verifies host metadata/current backup identity/freshness, candidate label, then applies: encrypted local pre/post snapshots only; no R2 mirror.",
+  "rollback": {
+    "previous_image": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-7d68e67d-subtask-hide-parent-r1@sha256:8219a13efc9f4c7f08c5d82e5bb70480b0889d8a80909835d9244d3c52bf74d2",
+    "previous_compose_sha256": "8c6ff20777788c48fa9067aa0e3c55c7515124954cc3cce89dec220ec5432333",
+    "previous_source_revision": "31ad505b105ae95fa6c7cb92f725d28296ad5165"
+  }
+}
