@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useIsMutating, useQuery } from "@tanstack/react-query";
 import { getShareCapability } from "@/components/share/share-capability";
 import {
   getShareFullProject,
@@ -6,9 +6,10 @@ import {
   type ShareFullTask,
 } from "@/fetchers/share/share-full-api";
 import getTasks from "@/fetchers/task/get-tasks";
+import { PROJECT_TASK_REORDER_MUTATION_KEY } from "@/lib/task-reorder";
+import { ZERO_WORK_MARKER_COUNTS } from "@/lib/work-markers";
 import type { ProjectWithTasks } from "@/types/project";
 import type Task from "@/types/task";
-import { ZERO_WORK_MARKER_COUNTS } from "@/lib/work-markers";
 
 function mapShareTask(task: ShareFullTask): Task {
   return {
@@ -81,6 +82,11 @@ export function useGetTasks(
   includeAgentAssignments = false,
 ) {
   const capability = getShareCapability();
+  const isProjectReorderPending =
+    useIsMutating({
+      mutationKey: [...PROJECT_TASK_REORDER_MUTATION_KEY, projectId],
+      exact: true,
+    }) > 0;
   return useQuery({
     queryKey: capability
       ? ["share-full", capability.token]
@@ -97,7 +103,13 @@ export function useGetTasks(
     refetchInterval: capability
       ? (query) => (query.state.error ? false : 10_000)
       : 30_000,
-    enabled: !!projectId || Boolean(capability),
+    // A list refetch can replace the full task projection. Pause polling,
+    // focus/reconnect fetches, and external invalidations while a reorder owns
+    // the optimistic lanes; the pending mutation marks this query stale on
+    // settle, so it refetches immediately after the write is confirmed.
+    enabled:
+      (Boolean(projectId) || Boolean(capability)) &&
+      (Boolean(capability) || !isProjectReorderPending),
     retry: capability ? false : undefined,
   });
 }

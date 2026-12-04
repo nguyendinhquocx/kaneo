@@ -2,6 +2,7 @@ import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { useNavigate } from "@tanstack/react-router";
 import { format } from "date-fns";
+import { useReducedMotion } from "framer-motion";
 import {
   Calendar,
   CalendarClock,
@@ -73,6 +74,7 @@ function TaskCard({
   const { t } = useTranslation();
   const { user } = useAuth();
   const userId = user?.id ?? null;
+  const reduceMotion = useReducedMotion() === true;
   const {
     attributes,
     listeners,
@@ -80,7 +82,14 @@ function TaskCard({
     transform,
     transition,
     isDragging,
-  } = useSortable({ id: task.id, disabled: disableDragDrop });
+  } = useSortable({
+    id: task.id,
+    disabled: disableDragDrop,
+    transition: {
+      duration: reduceMotion ? 0 : 180,
+      easing: "cubic-bezier(0.2, 0, 0, 1)",
+    },
+  });
   const { project } = useProjectStore();
   const { data: workspace } = useActiveWorkspace();
   const { mutateAsync: deleteTask } = useDeleteTask();
@@ -163,7 +172,8 @@ function TaskCard({
   const style: CSSProperties = {
     transform: CSS.Transform.toString(transform),
     transition:
-      transition || "transform 250ms cubic-bezier(0.25, 0.46, 0.45, 0.94)",
+      transition ||
+      `transform ${reduceMotion ? 0 : 180}ms cubic-bezier(0.2, 0, 0, 1)`,
     opacity: isDragging ? 0.6 : 1,
     touchAction: isDragging ? "none" : "auto",
     zIndex: isDragging ? 999 : "auto",

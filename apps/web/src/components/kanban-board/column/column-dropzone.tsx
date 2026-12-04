@@ -58,7 +58,11 @@ export function ColumnDropzone({
                 exit={
                   reduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.98 }
                 }
-                transition={{ type: "spring", duration: 0.35, bounce: 0.15 }}
+                transition={
+                  reduceMotion
+                    ? { duration: 0 }
+                    : { duration: 0.18, ease: "easeOut" }
+                }
               >
                 <TaskCard
                   task={task}

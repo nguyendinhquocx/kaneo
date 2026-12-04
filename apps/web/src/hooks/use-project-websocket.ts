@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { getApiUrl } from "@/fetchers/get-api-url";
 import { authClient } from "@/lib/auth-client";
+import { PROJECT_TASK_REORDER_MUTATION_KEY } from "@/lib/task-reorder";
 
 export function getWsUrl(projectId: string) {
   const base = getApiUrl("ws");
@@ -81,9 +82,30 @@ export function useProjectWebSocket(projectId: string) {
             message.type === "TASK_RELATION_UPDATED" ||
             message.type === "COMMENT_UPDATED"
           ) {
-            queryClient.invalidateQueries({
-              queryKey: ["tasks", message.projectId],
-            });
+            const projectReorderPending =
+              queryClient.isMutating({
+                predicate: (mutation) => {
+                  if (
+                    mutation.options.mutationKey?.[0] !==
+                    PROJECT_TASK_REORDER_MUTATION_KEY[0]
+                  ) {
+                    return false;
+                  }
+                  const variables = mutation.state.variables as
+                    | { projectId?: unknown }
+                    | undefined;
+                  return variables?.projectId === message.projectId;
+                },
+              }) > 0;
+            // Reorder mutations own the full lane projection. A websocket
+            // event arriving mid-write must not refetch the pre-commit lane
+            // over the optimistic move; the reorder's onSettled invalidation
+            // refetches all task events after the batch finishes.
+            if (!projectReorderPending) {
+              queryClient.invalidateQueries({
+                queryKey: ["tasks", message.projectId],
+              });
+            }
 
             if (message.type === "TASK_RELATION_UPDATED") {
               if (message.sourceTaskId) {

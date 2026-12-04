@@ -2,6 +2,7 @@ import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { useNavigate } from "@tanstack/react-router";
 import { format } from "date-fns";
+import { useReducedMotion } from "framer-motion";
 import {
   Calendar,
   CalendarClock,
@@ -54,6 +55,7 @@ import type { ProjectBoardTask } from "@/types/project";
 import TaskCardContextMenuContent from "../kanban-board/task-card-context-menu/task-card-context-menu-content";
 import TaskCardLabels from "../kanban-board/task-labels";
 import { ContextMenu, ContextMenuTrigger } from "../ui/context-menu";
+import { getListMotionSettings } from "./motion";
 
 type TaskRowProps = {
   task: ProjectBoardTask;
@@ -74,6 +76,8 @@ function TaskRow({
   const navigate = useNavigate();
   const { user } = useAuth();
   const userId = user?.id ?? null;
+  const reduceMotion = useReducedMotion() === true;
+  const motionSettings = getListMotionSettings(reduceMotion);
   const {
     attributes,
     listeners,
@@ -81,7 +85,11 @@ function TaskRow({
     transform,
     transition,
     isDragging,
-  } = useSortable({ id: task.id, disabled: disableDragDrop });
+  } = useSortable({
+    id: task.id,
+    disabled: disableDragDrop,
+    transition: motionSettings.sortableTransition,
+  });
 
   const { project } = useProjectStore();
   const { data: workspace } = useActiveWorkspace();
@@ -173,7 +181,7 @@ function TaskRow({
 
   const style: CSSProperties = {
     transform: CSS.Transform.toString(transform),
-    transition: transition || "transform 200ms cubic-bezier(0.23, 1, 0.32, 1)",
+    transition: transition || motionSettings.transformTransition,
     touchAction: isDragging ? "none" : "auto",
   };
 

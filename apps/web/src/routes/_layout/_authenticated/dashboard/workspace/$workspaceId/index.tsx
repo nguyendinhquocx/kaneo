@@ -1,8 +1,9 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { LayoutGrid, Plus } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import WorkspaceLayout from "@/components/common/workspace-layout";
+import { useAuth } from "@/components/providers/auth-provider/hooks/use-auth";
 import PageTitle from "@/components/page-title";
 import CreateProjectModal from "@/components/shared/modals/create-project-modal";
 import { Badge } from "@/components/ui/badge";
@@ -31,6 +32,7 @@ import useGetProjects from "@/hooks/queries/project/use-get-projects";
 import { useRegisterShortcuts } from "@/hooks/use-keyboard-shortcuts";
 import { useWorkspacePermission } from "@/hooks/use-workspace-permission";
 import { formatDateMedium } from "@/lib/format";
+import { clearAllEmbeddedViewUrls } from "@/store/embedded-view-preferences";
 
 export const Route = createFileRoute(
   "/_layout/_authenticated/dashboard/workspace/$workspaceId/",
@@ -43,11 +45,22 @@ function RouteComponent() {
   const [isCreateProjectOpen, setIsCreateProjectOpen] = useState(false);
   const { workspaceId } = Route.useParams();
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const userId = user?.id ?? null;
   const { data: projects, isLoading } = useGetProjects({
     workspaceId,
   });
   const { canCreateProjects } = useWorkspacePermission();
   const canCreate = canCreateProjects();
+
+  // SPEC-2026-12-04 Revision 1 T-r3: arriving at the workspace home is the
+  // owner's "back to the start" action, so the embedded Sheet/Docs views
+  // reset to their app roots from here on. Project-tab switches never mount
+  // this route, so they keep the persisted document URLs intact.
+  useEffect(() => {
+    if (!userId) return;
+    clearAllEmbeddedViewUrls(userId, workspaceId);
+  }, [userId, workspaceId]);
 
   const handleCreateProject = () => {
     if (!canCreate) return;

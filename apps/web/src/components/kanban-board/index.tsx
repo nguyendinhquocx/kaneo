@@ -15,15 +15,19 @@ import {
 } from "@dnd-kit/core";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
+import { useReducedMotion } from "framer-motion";
 import { useEffect, useState } from "react";
 import { getShareCapability } from "@/components/share/share-capability";
+import {
+  useProjectTaskReorderPending,
+  useReorderProjectTasks,
+} from "@/hooks/mutations/task/use-reorder-project-tasks";
 import { useMoveShareTask } from "@/hooks/mutations/task/use-update-task";
-import { useReorderProjectTasks } from "@/hooks/mutations/task/use-reorder-project-tasks";
+import { useRegisterShortcuts } from "@/hooks/use-keyboard-shortcuts";
 import {
   reorderProjectTasks,
   resolveTaskReorderIntent,
 } from "@/lib/task-reorder";
-import { useRegisterShortcuts } from "@/hooks/use-keyboard-shortcuts";
 import useBulkSelectionStore from "@/store/bulk-selection";
 import type { ProjectWithTasks } from "@/types/project";
 import BulkToolbar from "../bulk-selection/bulk-toolbar";
@@ -32,11 +36,18 @@ import TaskCard from "./task-card";
 
 type KanbanBoardProps = {
   project: ProjectWithTasks;
+  /** Unfiltered query source used to preserve hidden/filtered cards' lane ranks. */
+  sourceProject?: ProjectWithTasks;
   disableDragDrop?: boolean;
   onTaskClick?: (taskId: string) => void;
 };
 
-function KanbanBoard({ project, disableDragDrop = false, onTaskClick }: KanbanBoardProps) {
+function KanbanBoard({
+  project,
+  sourceProject,
+  disableDragDrop = false,
+  onTaskClick,
+}: KanbanBoardProps) {
   const queryClient = useQueryClient();
   const {
     setAvailableTasks,
@@ -46,13 +57,17 @@ function KanbanBoard({ project, disableDragDrop = false, onTaskClick }: KanbanBo
     clearFocus,
   } = useBulkSelectionStore();
   const [activeId, setActiveId] = useState<UniqueIdentifier | null>(null);
-  const { mutate: moveShareTask } = useMoveShareTask();
-  const { mutate: reorderTasks } = useReorderProjectTasks();
-  // R4: pending writes no longer lock the board. Every drag renders its own
-  // optimistic projection and the batch persist rolls back on failure, so
-  // dragging the next card immediately is safe and the cursor never flips
-  // back to default mid-interaction.
-  const isDragDisabled = disableDragDrop;
+  const reduceMotion = useReducedMotion() === true;
+  const { mutate: moveShareTask, isPending: isShareMovePending } =
+    useMoveShareTask();
+  const isReorderPending = useProjectTaskReorderPending(project.id);
+  const { mutate: reorderTasks } = useReorderProjectTasks(project.id);
+  // A single drop is optimistic; while its batch is in flight, briefly lock
+  // another drag so a failed older snapshot cannot erase a newer move.
+  const isDragDisabled =
+    disableDragDrop ||
+    isReorderPending ||
+    (Boolean(getShareCapability()) && isShareMovePending);
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -133,17 +148,19 @@ function KanbanBoard({ project, disableDragDrop = false, onTaskClick }: KanbanBo
     useSensor(KeyboardSensor),
   );
 
-  const dropAnimation: DropAnimation = {
-    sideEffects: defaultDropAnimationSideEffects({
-      styles: {
-        active: {
-          opacity: "0.8",
-        },
-      },
-    }),
-    duration: 300,
-    easing: "cubic-bezier(0.23, 1, 0.32, 1)",
-  };
+  const dropAnimation: DropAnimation | null = reduceMotion
+    ? null
+    : {
+        sideEffects: defaultDropAnimationSideEffects({
+          styles: {
+            active: {
+              opacity: "0.8",
+            },
+          },
+        }),
+        duration: 180,
+        easing: "cubic-bezier(0.2, 0, 0, 1)",
+      };
 
   const handleDragStart = (event: DragStartEvent) => {
     setActiveId(event.active.id);
@@ -151,24 +168,38 @@ function KanbanBoard({ project, disableDragDrop = false, onTaskClick }: KanbanBo
 
   const handleDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
-    setActiveId(null);
-    if (!over) return;
+    if (!over) {
+      setActiveId(null);
+      return;
+    }
 
     const taskId = active.id.toString();
     const overId = over.id.toString();
     const capability = getShareCapability();
+    const cachedProjectVariants = capability
+      ? []
+      : queryClient.getQueriesData<ProjectWithTasks>({
+          queryKey: ["tasks", project.id],
+        });
     const queryProject = capability
       ? project
-      : (queryClient.getQueryData<ProjectWithTasks>(["tasks", project.id]) ??
+      : (sourceProject ??
+        cachedProjectVariants.find(([, cached]) => cached)?.[1] ??
         project);
     const intent = resolveTaskReorderIntent(queryProject, taskId, overId);
-    if (!intent) return;
+    if (!intent) {
+      setActiveId(null);
+      return;
+    }
 
     const { project: optimisticProject, changedTasks } = reorderProjectTasks(
       queryProject,
       intent,
     );
-    if (changedTasks.length === 0) return;
+    if (changedTasks.length === 0) {
+      setActiveId(null);
+      return;
+    }
 
     if (capability) {
       const movedTask = optimisticProject.columns
@@ -181,15 +212,20 @@ function KanbanBoard({ project, disableDragDrop = false, onTaskClick }: KanbanBo
           position: movedTask.position ?? 0,
         });
       }
+      setActiveId(null);
       return;
     }
 
     reorderTasks({
       projectId: project.id,
       taskId,
-      optimisticProject,
+      intent,
       changedTasks,
     });
+    // The mutation applies the optimistic query projection synchronously; clear
+    // the overlay in the same handler so it settles into the new lane, not back
+    // to the old card position.
+    setActiveId(null);
   };
 
   if (!project?.columns) {
@@ -276,10 +312,7 @@ function KanbanBoard({ project, disableDragDrop = false, onTaskClick }: KanbanBo
         {activeTask ? (
           <div className="transform rotate-1 scale-[1.03] shadow-lg">
             <div className="ring-2 ring-ring/35 rounded-lg">
-              <TaskCard
-                task={activeTask}
-                projectDisplayDefaults={project}
-              />
+              <TaskCard task={activeTask} projectDisplayDefaults={project} />
             </div>
           </div>
         ) : null}

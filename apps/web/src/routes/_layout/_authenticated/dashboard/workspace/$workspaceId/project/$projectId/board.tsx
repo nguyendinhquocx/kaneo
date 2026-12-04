@@ -300,11 +300,13 @@ function RouteComponent() {
             viewMode === "board" ? (
               <KanbanBoard
                 project={sortedProject}
+                sourceProject={data ?? sortedProject}
                 disableDragDrop={sort.field !== "position"}
               />
             ) : (
               <ListView
                 project={sortedProject}
+                sourceProject={data ?? sortedProject}
                 disableDragDrop={sort.field !== "position"}
               />
             )

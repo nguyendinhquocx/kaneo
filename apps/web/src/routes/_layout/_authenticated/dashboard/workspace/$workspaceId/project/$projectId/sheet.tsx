@@ -2,6 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 import ProjectLayout from "@/components/common/project-layout";
 import EmbeddedFrame from "@/components/embedded/embedded-frame";
+import { useAuth } from "@/components/providers/auth-provider/hooks/use-auth";
 import PageTitle from "@/components/page-title";
 
 export const Route = createFileRoute(
@@ -16,9 +17,13 @@ export const Route = createFileRoute(
 // so this route grants no permission. Clipboard read/write is allowed
 // inside the frame because the spreadsheet is useless without it; no
 // project or task identifier is ever forwarded into the iframe.
+// Revision 1 T-r3: persistence keeps the open workbook across tab switches
+// and reloads; the userId only namespaces the local restore key.
 function RouteComponent() {
   const { t } = useTranslation("embedded");
   const { projectId, workspaceId } = Route.useParams();
+  const { user } = useAuth();
+  const userId = user?.id;
 
   return (
     <ProjectLayout
@@ -34,6 +39,9 @@ function RouteComponent() {
           title={t("sheetFrameTitle")}
           allow="clipboard-read; clipboard-write"
           showToolbar
+          persistence={
+            userId ? { userId, workspaceId, view: "sheet" } : undefined
+          }
         />
       </div>
     </ProjectLayout>

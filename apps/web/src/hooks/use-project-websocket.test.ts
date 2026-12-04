@@ -4,10 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   invalidateQueries: vi.fn(),
+  isMutating: vi.fn((_filters?: unknown) => 0),
 }));
 
 vi.mock("@tanstack/react-query", () => ({
-  useQueryClient: () => ({ invalidateQueries: mocks.invalidateQueries }),
+  useQueryClient: () => ({
+    invalidateQueries: mocks.invalidateQueries,
+    isMutating: mocks.isMutating,
+  }),
 }));
 
 vi.mock("@/lib/auth-client", () => ({
@@ -51,6 +55,8 @@ describe("getWsUrl", () => {
     vi.stubGlobal("WebSocket", FakeWebSocket);
     FakeWebSocket.instances = [];
     mocks.invalidateQueries.mockReset();
+    mocks.isMutating.mockReset();
+    mocks.isMutating.mockReturnValue(0);
   });
 
   afterEach(() => {
@@ -129,6 +135,66 @@ describe("getWsUrl", () => {
     expect(queryKeys).toContainEqual(["task", "task-2"]);
     expect(queryKeys).toContainEqual(["task-relations", "task-2"]);
 
+    unmount();
+  });
+
+  it("defers the project task-list refetch while a reorder batch is pending", () => {
+    mocks.isMutating.mockReturnValue(1);
+    const { unmount } = render(createElement(WebSocketHarness));
+    const ws = FakeWebSocket.instances[0];
+
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: "TASK_UPDATED",
+        projectId: "project-1",
+        taskId: "task-1",
+      }),
+    });
+
+    expect(
+      mocks.invalidateQueries.mock.calls.map(([input]) => input.queryKey),
+    ).not.toContainEqual(["tasks", "project-1"]);
+    expect(mocks.invalidateQueries).toHaveBeenCalledWith({
+      queryKey: ["task", "task-1"],
+    });
+    const filters = mocks.isMutating.mock.calls[0]?.[0] as
+      | { predicate: (mutation: unknown) => boolean }
+      | undefined;
+    const predicate = filters?.predicate;
+    if (!predicate) throw new Error("Expected reorder mutation predicate");
+    expect(
+      predicate({
+        options: { mutationKey: ["project-task-reorder"] },
+        state: { variables: { projectId: "project-1" } },
+      }),
+    ).toBe(true);
+    expect(
+      predicate({
+        options: { mutationKey: ["project-task-reorder"] },
+        state: { variables: { projectId: "project-2" } },
+      }),
+    ).toBe(false);
+    expect(
+      predicate({
+        options: { mutationKey: ["other-mutation"] },
+        state: { variables: { projectId: "project-1" } },
+      }),
+    ).toBe(false);
+
+    // The reorder mutation settles and triggers its own project refetch. A
+    // later websocket event may then invalidate normally.
+    mocks.isMutating.mockReturnValue(0);
+    mocks.invalidateQueries.mockClear();
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: "TASK_UPDATED",
+        projectId: "project-1",
+        taskId: "task-1",
+      }),
+    });
+    expect(mocks.invalidateQueries).toHaveBeenCalledWith({
+      queryKey: ["tasks", "project-1"],
+    });
     unmount();
   });
 

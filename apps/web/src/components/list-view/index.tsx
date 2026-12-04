@@ -20,22 +20,28 @@ import {
 } from "@dnd-kit/sortable";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { produce } from "immer";
 import { Archive, ChevronRight, Flag, Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { getShareCapability } from "@/components/share/share-capability";
 import { priorityColorsTaskCard } from "@/constants/priority-colors";
+import {
+  useProjectTaskReorderPending,
+  useReorderProjectTasks,
+} from "@/hooks/mutations/task/use-reorder-project-tasks";
 import {
   useMoveShareTask,
   useUpdateTask,
 } from "@/hooks/mutations/task/use-update-task";
-import { useReorderProjectTasks } from "@/hooks/mutations/task/use-reorder-project-tasks";
-import { getShareCapability } from "@/components/share/share-capability";
 import { useRegisterShortcuts } from "@/hooks/use-keyboard-shortcuts";
 import { cn } from "@/lib/cn";
 import { getColumnIcon } from "@/lib/column";
-import { reorderProjectTasks, resolveTaskReorderIntent } from "@/lib/task-reorder";
+import {
+  reorderProjectTasks,
+  resolveTaskReorderIntent,
+} from "@/lib/task-reorder";
 import { toast } from "@/lib/toast";
 import useBulkSelectionStore from "@/store/bulk-selection";
 import useProjectStore from "@/store/project";
@@ -43,16 +49,26 @@ import type { ProjectWithTasks } from "@/types/project";
 import BulkToolbar from "../bulk-selection/bulk-toolbar";
 import { ArchiveTasksModal } from "../shared/modals/archive-tasks-modal";
 import CreateTaskModal from "../shared/modals/create-task-modal";
+import { getListMotionSettings } from "./motion";
 import TaskRow from "./task-row";
 
 type ListViewProps = {
   project: ProjectWithTasks;
+  /** Unfiltered query source used to preserve hidden/filtered cards' lane ranks. */
+  sourceProject?: ProjectWithTasks;
   disableDragDrop?: boolean;
   onTaskClick?: (taskId: string) => void;
 };
 
-function ListView({ project, disableDragDrop = false, onTaskClick }: ListViewProps) {
+function ListView({
+  project,
+  sourceProject,
+  disableDragDrop = false,
+  onTaskClick,
+}: ListViewProps) {
   const { t } = useTranslation();
+  const reduceMotion = useReducedMotion() === true;
+  const motionSettings = getListMotionSettings(reduceMotion);
   const queryClient = useQueryClient();
   const { setProject } = useProjectStore();
   const {
@@ -65,10 +81,12 @@ function ListView({ project, disableDragDrop = false, onTaskClick }: ListViewPro
   const { mutate: updateTask } = useUpdateTask();
   const { mutate: moveShareTask, isPending: isShareMovePending } =
     useMoveShareTask();
-  const { mutate: reorderTasks, isPending: isReorderPending } =
-    useReorderProjectTasks();
+  const isReorderPending = useProjectTaskReorderPending(project.id);
+  const { mutate: reorderTasks } = useReorderProjectTasks(project.id);
   const isDragDisabled =
-    disableDragDrop || isReorderPending || (Boolean(getShareCapability()) && isShareMovePending);
+    disableDragDrop ||
+    isReorderPending ||
+    (Boolean(getShareCapability()) && isShareMovePending);
   const navigate = useNavigate();
   const [activeId, setActiveId] = useState<UniqueIdentifier | null>(null);
   const [overColumnId, setOverColumnId] = useState<string | null>(null);
@@ -191,25 +209,41 @@ function ListView({ project, disableDragDrop = false, onTaskClick }: ListViewPro
 
   const handleDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
-    setActiveId(null);
-    setOverColumnId(null);
-    if (!over) return;
+    if (!over) {
+      setActiveId(null);
+      setOverColumnId(null);
+      return;
+    }
 
     const taskId = active.id.toString();
     const overId = over.id.toString();
     const capability = getShareCapability();
+    const cachedProjectVariants = capability
+      ? []
+      : queryClient.getQueriesData<ProjectWithTasks>({
+          queryKey: ["tasks", project.id],
+        });
     const queryProject = capability
       ? project
-      : (queryClient.getQueryData<ProjectWithTasks>(["tasks", project.id]) ??
+      : (sourceProject ??
+        cachedProjectVariants.find(([, cached]) => cached)?.[1] ??
         project);
     const intent = resolveTaskReorderIntent(queryProject, taskId, overId);
-    if (!intent) return;
+    if (!intent) {
+      setActiveId(null);
+      setOverColumnId(null);
+      return;
+    }
 
     const { project: optimisticProject, changedTasks } = reorderProjectTasks(
       queryProject,
       intent,
     );
-    if (changedTasks.length === 0) return;
+    if (changedTasks.length === 0) {
+      setActiveId(null);
+      setOverColumnId(null);
+      return;
+    }
 
     if (capability) {
       const movedTask = optimisticProject.columns
@@ -222,15 +256,21 @@ function ListView({ project, disableDragDrop = false, onTaskClick }: ListViewPro
           position: movedTask.position ?? 0,
         });
       }
+      setActiveId(null);
+      setOverColumnId(null);
       return;
     }
 
     reorderTasks({
       projectId: project.id,
       taskId,
-      optimisticProject,
+      intent,
       changedTasks,
     });
+    // Let the optimistic projection land in the same React batch as dropping
+    // the drag overlay, so it settles into the destination lane.
+    setActiveId(null);
+    setOverColumnId(null);
   };
 
   const toggleSection = (sectionId: string) => {
@@ -361,7 +401,7 @@ function ListView({ project, disableDragDrop = false, onTaskClick }: ListViewPro
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
                     exit={{ opacity: 0 }}
-                    transition={{ duration: 0.15, ease: [0.23, 1, 0.32, 1] }}
+                    transition={motionSettings.rowTransition}
                   >
                     <TaskRow
                       task={task}
@@ -413,7 +453,7 @@ function ListView({ project, disableDragDrop = false, onTaskClick }: ListViewPro
         </div>
       </div>
 
-      <DragOverlay>
+      <DragOverlay dropAnimation={motionSettings.dropAnimation}>
         {activeTask && (
           <div className="bg-card border border-border rounded-lg shadow-lg p-2 max-w-[200px] cursor-grabbing">
             <div className="flex items-center gap-2">

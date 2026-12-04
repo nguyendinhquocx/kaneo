@@ -1,5 +1,9 @@
 import type { ProjectBoardTask, ProjectWithTasks } from "@/types/project";
 
+export const PROJECT_TASK_REORDER_MUTATION_KEY = [
+  "project-task-reorder",
+] as const;
+
 export type TaskReorderPlacement = "before" | "after" | "end";
 
 export type TaskReorderIntent = {
@@ -69,8 +73,7 @@ export function resolveTaskReorderIntent(
     taskId: activeTaskId,
     destinationStatus: destinationColumn.slug,
     targetTaskId: targetTask.id,
-    placement:
-      sourceIndex <= targetIndexAfterRemoval ? "after" : "before",
+    placement: sourceIndex <= targetIndexAfterRemoval ? "after" : "before",
   };
 }
 
@@ -139,12 +142,17 @@ export function reorderProjectTasks(
   });
 
   const previousTasksById = new Map(
-    project.columns.flatMap((column) => column.tasks).map((task) => [task.id, task]),
+    project.columns
+      .flatMap((column) => column.tasks)
+      .map((task) => [task.id, task]),
   );
   const changedTasksById = new Map<string, ProjectBoardTask>();
   for (const task of [...normalizedSource, ...normalizedDestination]) {
     const previous = previousTasksById.get(task.id);
-    if (previous && (previous.status !== task.status || previous.position !== task.position)) {
+    if (
+      previous &&
+      (previous.status !== task.status || previous.position !== task.position)
+    ) {
       changedTasksById.set(task.id, task);
     }
   }
