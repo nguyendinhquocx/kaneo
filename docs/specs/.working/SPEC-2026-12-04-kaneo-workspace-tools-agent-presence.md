@@ -471,3 +471,11 @@ Final aggregate local gates after Revision 1 beacon, Revision 2 drag fix, and ro
 - **Sheet 404 semantics (P1 security):** session now returns 404 only when metadata AND workbook are both confirmed absent. Metadata-without-workbook, workbook-without-metadata, mismatched IDs, malformed/unreadable metadata all return 500. Rust regression updated.
 - Verification after round-8 fixes: Kaneo Web 318/318 + typecheck + Biome + build; Sheet Rust 70/70 + beacon 11/11 + cargo check/fmt + JS syntax; Docs beacon 15/15 (including new identity regression), router/App/Home/seedYText/parse individually + demo build. Browser/production UAT remains unverified.
 - Spawn a fresh Terra security + behavior pair on this exact tree; both must APPROVE before Revision 1+2 commit/push/deploy.
+
+### Deployed — wave `uat-r1r2-r1` (2026-12-04, owner-approved gate)
+
+- Two fresh Terra reviews (security + behavior) APPROVED the exact tree after round-8 repairs; Sheet production ID inventory checked read-only (11 workbooks: 10 canonical 16-hex + 1 full `smoke` artifact, no legacy-ID risk).
+- **Kaneo:** wave `uat-r1r2-r1` 8/8 PASS. Image `2.14.1-candidate-b70e5bef-uat-r1r2-r1@sha256:c087a587…`, compose `fb98dbab…`, migration head unchanged (0060), encrypted pre snapshot `kaneo-20261204T121632Z` / post `kaneo-20261204T121700Z`, container healthy, public `/api/health` OK. Rollback pin: `edd45b78-workspace-tools-r1@sha256:77bf2695…` + compose `69a6b8ee…`. Receipt: `D:\pcloud\workspace\code\kaneo\.wave-uat-r1r2-r1\APPLY-RECEIPT.md`. Branch pushed `edd45b78..d6e1ef4f` → remote `kaneo/prodesk-production` (GitHub `main` intentionally not touched: diverged via upstream-sync workflow).
+- **Sheet:** commit `db641cf` pushed; image rebuilt on ProDesk `opencalc-host:latest` `6380e4ad253d` (rollback tag `rollback-pre-uat-r1r2` = `8ddb2f4bc02c`); beacon served, owner CSP live, guest clean, healthy.
+- **Docs:** commit `ad45917a` pushed (`f4bef5ba..ad45917a`); image `casual-editor:docs-quoc-app` `444dd36af374` (rollback `rollback-pre-uat-r1r2` = `4015ff73d912`); owner CSP live, guest clean, unknown host 421, server listening.
+- **Open:** owner production UAT (embedded restore flows, drag smoothness/reduced-motion, Sheet WSS / Docs Yjs / Access re-login). R2 backup mirror remains gated.
