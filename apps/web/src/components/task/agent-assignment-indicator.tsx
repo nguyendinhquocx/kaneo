@@ -23,15 +23,17 @@ export default function AgentAssignmentIndicator({
   className,
 }: AgentAssignmentIndicatorProps) {
   const { t } = useTranslation("tasks");
-  const statusLabel = assignment.online
-    ? t("agentBinding.online")
-    : t("agentBinding.offline");
-  const label = assignment.title
-    ? `${assignment.title} — ${statusLabel}`
-    : statusLabel;
+  // Revision 1 T-r2: owner wants dot + name only — no background pill and
+  // no online/offline text (the old label also leaked a raw i18n key since
+  // the real strings live under tasks:detail.agentBinding.*).
+  const label = assignment.title || assignment.host;
   const hostHint = assignment.host
-    ? t("agentBinding.host", { host: assignment.host })
+    ? t("detail.agentBinding.host", { host: assignment.host })
     : null;
+
+  if (!label) {
+    return null;
+  }
 
   return (
     <span
@@ -40,7 +42,7 @@ export default function AgentAssignmentIndicator({
       tabIndex={0}
       title={hostHint ? `${label} · ${hostHint}` : label}
       className={cn(
-        "inline-flex max-w-40 min-w-0 items-center gap-1 rounded border border-border/70 bg-muted/55 px-1.5 py-1 text-[10px] font-medium text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background",
+        "inline-flex max-w-40 min-w-0 items-center gap-1.5 text-[10px] font-medium text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background",
         className,
       )}
     >

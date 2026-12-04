@@ -97,11 +97,10 @@ describe("CalendarView", () => {
     const toolbar = openLink.parentElement as HTMLElement;
 
     expect(toolbar.className).toContain("flex-wrap");
-    expect(toolbar.className).toContain("min-w-0");
     expect(toolbar.className).not.toMatch(/overflow-x-(auto|scroll)/u);
-    const notice = screen.getByText("embedded:embeddedNotice");
-    expect(notice.className).toContain("basis-full");
-    expect(notice.className).toContain("sm:basis-auto");
+    // Revision 1 T-r1: the embeddedNotice banner is gone; the toolbar keeps
+    // only the action buttons.
+    expect(screen.queryByText("embedded:embeddedNotice")).toBeNull();
     expect(openLink).toBeVisible();
     expect(
       screen.getByRole("button", { name: "embedded:reload" }),

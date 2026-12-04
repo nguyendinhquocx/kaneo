@@ -10473,12 +10473,6 @@
 				"openExternallyForLogin": {
 					"type": "string"
 				},
-				"frameAuthHint": {
-					"type": "string"
-				},
-				"embeddedNotice": {
-					"type": "string"
-				},
 				"calendarDisabled": {
 					"type": "string"
 				},
@@ -10609,8 +10603,6 @@
 				"reload",
 				"openExternally",
 				"openExternallyForLogin",
-				"frameAuthHint",
-				"embeddedNotice",
 				"calendarDisabled",
 				"calendarOpenOnlyNotice",
 				"mindMapDisabled",

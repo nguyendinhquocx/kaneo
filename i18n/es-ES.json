@@ -2552,8 +2552,6 @@
     "reload": "Recargar",
     "openExternally": "Abrir en nueva pestaña",
     "openExternallyForLogin": "Abrir en nueva pestaña para iniciar sesión",
-    "frameAuthHint": "Si se solicita iniciar sesión, abre la aplicación en una pestaña nueva, inicia sesión y vuelve a cargar este marco.",
-    "embeddedNotice": "Servicio externo mostrado en un marco",
     "calendarDisabled": "El calendario no está configurado para este espacio de trabajo",
     "calendarOpenOnlyNotice": "El calendario se abre en su propia pestaña porque el servicio no permite incrustarlo",
     "mindMapDisabled": "El mapa mental no está configurado para este espacio de trabajo",

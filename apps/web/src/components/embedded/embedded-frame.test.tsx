@@ -12,8 +12,6 @@ vi.mock("react-i18next", () => ({
           reload: "Reload",
           openExternally: "Open in new tab",
           openExternallyForLogin: "Open in new tab to sign in",
-          frameAuthHint:
-            "If sign-in is requested, open the app in a new tab, sign in, then reload this frame.",
           frameError: "The service could not be loaded",
           frameSlowHint: "Slow hint",
         }) as Record<string, string>
@@ -72,11 +70,12 @@ describe("EmbeddedFrame (SPEC-2026-12-04 T3)", () => {
     );
 
     expect(screen.getByRole("button", { name: "Reload" })).toBeInTheDocument();
+    // Revision 1 T-r1: the sign-in hint sentence is gone; only buttons remain.
     expect(
-      screen.getByText(
+      screen.queryByText(
         "If sign-in is requested, open the app in a new tab, sign in, then reload this frame.",
       ),
-    ).toBeInTheDocument();
+    ).toBeNull();
     const openLink = screen.getByRole("link", { name: "Open in new tab" });
     expect(openLink).toHaveAttribute("href", "https://example.test/app/");
     expect(openLink).toHaveAttribute("target", "_blank");

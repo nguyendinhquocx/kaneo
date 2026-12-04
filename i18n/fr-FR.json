@@ -2552,8 +2552,6 @@
     "reload": "Recharger",
     "openExternally": "Ouvrir dans un nouvel onglet",
     "openExternallyForLogin": "Ouvrir dans un nouvel onglet pour se connecter",
-    "frameAuthHint": "Si une connexion est demandée, ouvrez l’application dans un nouvel onglet, connectez-vous, puis rechargez ce cadre.",
-    "embeddedNotice": "Service externe affiché dans un cadre",
     "calendarDisabled": "Le calendrier n'est pas configuré pour cet espace de travail",
     "calendarOpenOnlyNotice": "Le calendrier s'ouvre dans son propre onglet car le service n'autorise pas l'intégration",
     "mindMapDisabled": "La carte mentale n'est pas configurée pour cet espace de travail",

@@ -2552,8 +2552,6 @@
     "reload": "Neu laden",
     "openExternally": "In neuem Tab öffnen",
     "openExternallyForLogin": "Zum Anmelden in neuem Tab öffnen",
-    "frameAuthHint": "Wenn eine Anmeldung erscheint, öffne die App in einem neuen Tab, melde dich an und lade diesen Frame neu.",
-    "embeddedNotice": "Externer Dienst in einem Rahmen geöffnet",
     "calendarDisabled": "Der Kalender ist für diesen Workspace nicht konfiguriert",
     "calendarOpenOnlyNotice": "Der Kalender öffnet sich in einem eigenen Tab, da der Dienst kein Einbetten erlaubt",
     "mindMapDisabled": "Die Mind Map ist für diesen Workspace nicht konfiguriert",

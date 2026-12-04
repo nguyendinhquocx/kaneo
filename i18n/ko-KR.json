@@ -2552,8 +2552,6 @@
     "reload": "새로 고침",
     "openExternally": "새 탭에서 열기",
     "openExternallyForLogin": "로그인을 위해 새 탭에서 열기",
-    "frameAuthHint": "로그인이 필요하면 새 탭에서 앱을 열어 로그인한 다음 이 프레임을 새로고침하세요.",
-    "embeddedNotice": "외부 서비스가 프레임에 표시됩니다",
     "calendarDisabled": "이 워크스페이스에 캘린더가 구성되어 있지 않습니다",
     "calendarOpenOnlyNotice": "서비스가 임베딩을 허용하지 않아 캘린더가 별도 탭에서 열립니다",
     "mindMapDisabled": "이 워크스페이스에 마인드맵이 구성되어 있지 않습니다",

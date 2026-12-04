@@ -2552,8 +2552,6 @@
     "reload": "Muat ulang",
     "openExternally": "Buka di tab baru",
     "openExternallyForLogin": "Buka di tab baru untuk masuk",
-    "frameAuthHint": "Jika diminta masuk, buka aplikasi di tab baru, masuk, lalu muat ulang frame ini.",
-    "embeddedNotice": "Layanan eksternal ditampilkan dalam bingkai",
     "calendarDisabled": "Kalender belum dikonfigurasi untuk ruang kerja ini",
     "calendarOpenOnlyNotice": "Kalender terbuka di tab terpisah karena layanan tidak mengizinkan penyematan",
     "mindMapDisabled": "Mind Map belum dikonfigurasi untuk ruang kerja ini",

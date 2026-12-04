@@ -2556,8 +2556,6 @@
     "reload": "Tải lại",
     "openExternally": "Mở riêng",
     "openExternallyForLogin": "Mở riêng để đăng nhập",
-    "frameAuthHint": "Nếu khung yêu cầu đăng nhập, mở app trong tab riêng, đăng nhập rồi quay lại tải lại khung này.",
-    "embeddedNotice": "Dịch vụ ngoài đang mở trong khung",
     "calendarDisabled": "Lịch chưa được cấu hình cho workspace này",
     "calendarOpenOnlyNotice": "Lịch mở ở tab riêng vì dịch vụ không cho phép nhúng",
     "mindMapDisabled": "Mind Map chưa được cấu hình cho workspace này",

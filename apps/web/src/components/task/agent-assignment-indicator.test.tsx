@@ -6,9 +6,7 @@ vi.mock("react-i18next", () => ({
   useTranslation: () => ({
     t: (key: string, vars?: Record<string, string>) => {
       const table: Record<string, string> = {
-        "agentBinding.online": "Pi connected",
-        "agentBinding.offline": "Pi offline",
-        "agentBinding.host": `Host: ${vars?.host ?? ""}`,
+        "detail.agentBinding.host": `Host: ${vars?.host ?? ""}`,
       };
       return table[key] ?? key;
     },
@@ -17,8 +15,8 @@ vi.mock("react-i18next", () => ({
 
 afterEach(cleanup);
 
-describe("AgentAssignmentIndicator (SPEC-2026-12-04 T6)", () => {
-  it("shows the session title with an online label — never an identifier", () => {
+describe("AgentAssignmentIndicator (SPEC-2026-12-04 T6, Revision 1 T-r2)", () => {
+  it("shows only the session title next to the dot — no status text, no pill", () => {
     render(
       <AgentAssignmentIndicator
         assignment={{
@@ -29,15 +27,23 @@ describe("AgentAssignmentIndicator (SPEC-2026-12-04 T6)", () => {
       />,
     );
 
-    expect(screen.getByText("Fix build — Pi connected")).toBeInTheDocument();
-    expect(
-      screen.getByRole("img", { name: "Fix build — Pi connected" }),
-    ).toHaveAttribute("tabindex", "0");
+    expect(screen.getByText("Fix build")).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "Fix build" })).toHaveAttribute(
+      "tabindex",
+      "0",
+    );
+    // No online/offline status text and no leaked i18n keys.
+    expect(screen.queryByText(/Pi (connected|offline)/)).toBeNull();
+    expect(screen.queryByText(/agentBinding\./)).toBeNull();
+    // No background pill chrome.
+    const badge = screen.getByRole("img", { name: "Fix build" });
+    expect(badge.className).not.toContain("bg-muted");
+    expect(badge.className).not.toContain("border");
     // No session/principal id is ever rendered.
     expect(screen.queryByText(/session|principal|[0-9a-f]{8}/i)).toBeNull();
   });
 
-  it("renders a gray offline dot label while the binding stays active", () => {
+  it("renders a gray offline dot while the binding stays active", () => {
     render(
       <AgentAssignmentIndicator
         assignment={{ title: "Refactor widget", host: "", online: false }}
@@ -45,13 +51,13 @@ describe("AgentAssignmentIndicator (SPEC-2026-12-04 T6)", () => {
     );
 
     expect(
-      screen.getByRole("img", { name: "Refactor widget — Pi offline" }),
+      screen.getByRole("img", { name: "Refactor widget" }),
     ).toBeInTheDocument();
     const dot = document.querySelector(".bg-muted-foreground\\/60");
     expect(dot).not.toBeNull();
   });
 
-  it("renders a green online dot", () => {
+  it("renders a green online dot and keeps the host as tooltip only", () => {
     render(
       <AgentAssignmentIndicator
         assignment={{ title: "Ship feature", host: "pi-prodesk", online: true }}
@@ -61,16 +67,26 @@ describe("AgentAssignmentIndicator (SPEC-2026-12-04 T6)", () => {
     expect(dot).not.toBeNull();
     // Host surfaces as the native tooltip only, not as extra visible text.
     expect(
-      screen.getByTitle("Ship feature — Pi connected · Host: pi-prodesk"),
+      screen.getByTitle("Ship feature · Host: pi-prodesk"),
     ).toBeInTheDocument();
+    expect(screen.queryByText(/pi-prodesk/)).toBeNull();
   });
 
-  it("falls back to the status label when the session has no title yet", () => {
+  it("falls back to the host label when the session has no title yet", () => {
     render(
       <AgentAssignmentIndicator
         assignment={{ title: "", host: "pi-laptop", online: false }}
       />,
     );
-    expect(screen.getAllByText("Pi offline").length).toBeGreaterThan(0);
+    expect(screen.getByText("pi-laptop")).toBeInTheDocument();
+  });
+
+  it("renders nothing when neither title nor host is present", () => {
+    const { container } = render(
+      <AgentAssignmentIndicator
+        assignment={{ title: "", host: "", online: true }}
+      />,
+    );
+    expect(container).toBeEmptyDOMElement();
   });
 });

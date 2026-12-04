@@ -2556,8 +2556,6 @@
     "reload": "Reload",
     "openExternally": "Open in new tab",
     "openExternallyForLogin": "Open in new tab to sign in",
-    "frameAuthHint": "If sign-in is requested, open the app in a new tab, sign in, then reload this frame.",
-    "embeddedNotice": "External service shown in a frame",
     "calendarDisabled": "Calendar is not configured for this workspace",
     "calendarOpenOnlyNotice": "The calendar opens in its own tab because the service does not allow embedding",
     "mindMapDisabled": "Mind Map is not configured for this workspace",
