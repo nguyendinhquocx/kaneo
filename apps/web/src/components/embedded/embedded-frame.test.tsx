@@ -11,6 +11,9 @@ vi.mock("react-i18next", () => ({
           retry: "Retry",
           reload: "Reload",
           openExternally: "Open in new tab",
+          openExternallyForLogin: "Open in new tab to sign in",
+          frameAuthHint:
+            "If sign-in is requested, open the app in a new tab, sign in, then reload this frame.",
           frameError: "The service could not be loaded",
           frameSlowHint: "Slow hint",
         }) as Record<string, string>
@@ -69,6 +72,11 @@ describe("EmbeddedFrame (SPEC-2026-12-04 T3)", () => {
     );
 
     expect(screen.getByRole("button", { name: "Reload" })).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "If sign-in is requested, open the app in a new tab, sign in, then reload this frame.",
+      ),
+    ).toBeInTheDocument();
     const openLink = screen.getByRole("link", { name: "Open in new tab" });
     expect(openLink).toHaveAttribute("href", "https://example.test/app/");
     expect(openLink).toHaveAttribute("target", "_blank");

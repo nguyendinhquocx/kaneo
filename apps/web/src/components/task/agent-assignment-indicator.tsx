@@ -35,9 +35,12 @@ export default function AgentAssignmentIndicator({
 
   return (
     <span
+      role="img"
+      aria-label={label}
+      tabIndex={0}
       title={hostHint ? `${label} · ${hostHint}` : label}
       className={cn(
-        "inline-flex max-w-40 min-w-0 items-center gap-1 rounded border border-border/70 bg-muted/55 px-1.5 py-1 text-[10px] font-medium text-muted-foreground",
+        "inline-flex max-w-40 min-w-0 items-center gap-1 rounded border border-border/70 bg-muted/55 px-1.5 py-1 text-[10px] font-medium text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background",
         className,
       )}
     >
@@ -51,7 +54,6 @@ export default function AgentAssignmentIndicator({
       <span aria-hidden="true" className="truncate">
         {label}
       </span>
-      <span className="sr-only">{label}</span>
     </span>
   );
 }

@@ -12,10 +12,8 @@ import {
   Target,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import {
-  getProjectViewEntries,
-  type ProjectViewEntry,
-} from "@/components/common/project-view-entries";
+import { getProjectViewEntries } from "@/components/common/project-view-entries";
+import ProjectNavigationCustomizeMenu from "@/components/common/project-navigation-customize-menu";
 import { useAuth } from "@/components/providers/auth-provider/hooks/use-auth";
 import { Button } from "@/components/ui/button";
 import {
@@ -102,19 +100,16 @@ export default function MobileProjectNav({
   const { t: tGoals } = useTranslation("goals");
   const { user } = useAuth();
   const { data: projects = [] } = useGetProjects({ workspaceId });
-  const { isViewHidden, setViewHidden } = useProjectNavigationPreferences(
+  const { isViewHidden } = useProjectNavigationPreferences(
     user?.id ?? null,
     workspaceId,
   );
 
-  // SPEC-2026-12-04 T4: hidden views lose only their picker shortcut; the
-  // customize section below always lists every entry so hiding is undoable.
-  const allEntries = getProjectViewEntries(t, tGoals).filter(
-    (entry: ProjectViewEntry) => entry.key !== "mindmap" || showMindMap,
-  );
-  const shortcutEntries = allEntries.filter(
-    (entry) => !isViewHidden(entry.key),
-  );
+  // T4: visibility only filters shortcuts; the separate customize action
+  // remains at the end of this group and can restore hidden entries.
+  const shortcutEntries = getProjectViewEntries(t, tGoals)
+    .filter((entry) => entry.key !== "mindmap" || showMindMap)
+    .filter((entry) => !isViewHidden(entry.key));
 
   const viewShortcuts = shortcutEntries.filter(
     (entry) => entry.group === "views",
@@ -198,39 +193,19 @@ export default function MobileProjectNav({
         <div className="space-y-3">
           <div className="space-y-1">
             <p className="px-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
-              View
+              {t("navGroupViews")}
             </p>
             <div className={VIEW_GRID_CLASSES}>{views.map(renderShortcut)}</div>
           </div>
 
-          {/* SPEC-2026-12-04 T4: the customize entry point sits at the end
-          of the View group, is always reachable and lists every view,
-          including hidden ones — hiding a view removes only its shortcut
-          above. */}
-          <div className="space-y-1">
-            <p className="px-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
-              {t("navCustomize")}
-            </p>
-            <div className="space-y-0.5">
-              {allEntries.map((entry) => {
-                const isVisible = !isViewHidden(entry.key);
-                return (
-                  <label
-                    key={entry.key}
-                    className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-foreground transition-colors hover:bg-accent pointer-coarse:min-h-[44px]"
-                  >
-                    <input
-                      type="checkbox"
-                      className="size-3.5 shrink-0 accent-primary"
-                      checked={isVisible}
-                      onChange={() => setViewHidden(entry.key, isVisible)}
-                    />
-                    {entry.label}
-                  </label>
-                );
-              })}
-            </div>
-          </div>
+          {/* T4: dedicated customization action is always visible, grouped
+          with views, and opens a separate grouped Views/Apps checklist. */}
+          <ProjectNavigationCustomizeMenu
+            workspaceId={workspaceId}
+            userId={user?.id ?? null}
+            showMindMap={showMindMap}
+            variant="mobile"
+          />
 
           <div className="space-y-1">
             <p className="px-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">

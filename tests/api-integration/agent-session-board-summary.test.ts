@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { sweepStalePresence } from "../../apps/api/src/agent-session/presence-service";
@@ -36,6 +36,26 @@ async function createApiKeyForUser(userId: string, key: string) {
     updatedAt: new Date(),
     permissions: JSON.stringify({ task: ["update"] }),
   });
+}
+
+async function seedHumanWorkspaceMember(workspaceId: string, role: string) {
+  const userId = `user-${randomUUID()}`;
+  const [user] = await db
+    .insert(schema.userTable)
+    .values({
+      id: userId,
+      email: `${userId}@example.com`,
+      emailVerified: true,
+      name: "Additional workspace member",
+    })
+    .returning();
+  await db.insert(schema.workspaceUserTable).values({
+    workspaceId,
+    userId: user.id,
+    role,
+    joinedAt: new Date(),
+  });
+  return user;
 }
 
 async function seedPrincipal(userId: string, runtimeId: string) {
@@ -84,6 +104,7 @@ async function seedBoundSession(input: {
   sessionId: string;
   title: string;
   host?: string;
+  heartbeatAt?: Date | null;
 }): Promise<SeededSession> {
   const principal = await seedPrincipal(input.userId, input.runtimeId);
   await db.insert(schema.agentSessionPresenceTable).values({
@@ -99,6 +120,8 @@ async function seedBoundSession(input: {
     hostId: input.host ?? "pi-laptop",
     sessionId: input.sessionId,
     status: "active",
+    lastHeartbeatAt:
+      input.heartbeatAt === undefined ? new Date() : input.heartbeatAt,
   });
   return { sessionId: input.sessionId, principalId: principal.id };
 }
@@ -127,7 +150,7 @@ describe("API integration: board agent assignment projection (SPEC-2026-12-04 T5
     taskNumberSeq = 0;
   });
 
-  it("projects the bound session indicator and inherits it down subtasks, never leaking identifiers", async () => {
+  it("projects a session only on the directly bound task, never leaking identifiers", async () => {
     const admin = await createWorkspaceMember({ role: "admin" });
     const { project } = await createProjectFixture({
       workspaceId: admin.workspace.id,
@@ -165,9 +188,9 @@ describe("API integration: board agent assignment projection (SPEC-2026-12-04 T5
       host: "pi-laptop",
       online: true,
     });
-    // Descendants inherit the nearest bound ancestor's assignment.
-    expect(childRow?.agentAssignment).toEqual(boundRow?.agentAssignment);
-    expect(grandchildRow?.agentAssignment).toEqual(boundRow?.agentAssignment);
+    // A subtask without its own active binding remains unassigned.
+    expect(childRow?.agentAssignment).toBeNull();
+    expect(grandchildRow?.agentAssignment).toBeNull();
     expect(unboundRow?.agentAssignment).toBeNull();
 
     // No agent identifiers ever reach the DTO.
@@ -190,11 +213,9 @@ describe("API integration: board agent assignment projection (SPEC-2026-12-04 T5
       title: "Refactor widget",
     });
     await db
-      .update(schema.agentSessionPresenceTable)
-      .set({ lastSeenAt: new Date(Date.now() - 10 * 60_000) })
-      .where(
-        eq(schema.agentSessionPresenceTable.sessionId, "pi-session-stale"),
-      );
+      .update(schema.agentSessionBindingTable)
+      .set({ lastHeartbeatAt: new Date(Date.now() - 10 * 60_000) })
+      .where(eq(schema.agentSessionBindingTable.sessionId, "pi-session-stale"));
 
     mockAuthenticatedSession(admin.user);
     const { app } = createApp();
@@ -205,6 +226,36 @@ describe("API integration: board agent assignment projection (SPEC-2026-12-04 T5
     );
     expect(rows.find((row) => row.id === bound.id)?.agentAssignment).toEqual({
       title: "Refactor widget",
+      host: "pi-laptop",
+      online: false,
+    });
+  });
+
+  it("reports offline when presence is recent but the binding has no heartbeat", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const bound = await seedTask(project.id, "No-heartbeat card");
+    await seedBoundSession({
+      userId: admin.user.id,
+      runtimeId: "pi-board-no-heartbeat",
+      projectId: project.id,
+      taskId: bound.id,
+      sessionId: "pi-session-no-heartbeat",
+      title: "Never checked in",
+      heartbeatAt: null,
+    });
+
+    mockAuthenticatedSession(admin.user);
+    const { app } = createApp();
+    const rows = await listTasks(
+      app,
+      project.id,
+      "?includeAgentAssignments=true",
+    );
+    expect(rows.find((row) => row.id === bound.id)?.agentAssignment).toEqual({
+      title: "Never checked in",
       host: "pi-laptop",
       online: false,
     });
@@ -227,9 +278,18 @@ describe("API integration: board agent assignment projection (SPEC-2026-12-04 T5
 
     mockAuthenticatedSession(admin.user);
     const { app } = createApp();
-    const rows = await listTasks(app, project.id);
-    const boundRow = rows.find((row) => row.id === bound.id);
-    expect(boundRow).not.toHaveProperty("agentAssignment");
+    const rowsWithoutFlag = await listTasks(app, project.id);
+    const rowsWithExplicitFalse = await listTasks(
+      app,
+      project.id,
+      "?includeAgentAssignments=false",
+    );
+    const boundWithoutFlag = rowsWithoutFlag.find((row) => row.id === bound.id);
+    const boundWithExplicitFalse = rowsWithExplicitFalse.find(
+      (row) => row.id === bound.id,
+    );
+    expect(boundWithoutFlag).not.toHaveProperty("agentAssignment");
+    expect(boundWithExplicitFalse).not.toHaveProperty("agentAssignment");
   });
 
   it("never sends the projection to API-key agent callers, even when asked", async () => {
@@ -260,54 +320,69 @@ describe("API integration: board agent assignment projection (SPEC-2026-12-04 T5
     expect(boundRow).not.toHaveProperty("agentAssignment");
   });
 
-  it("prefers the nearest bound ancestor when a deeper binding exists", async () => {
-    const admin = await createWorkspaceMember({ role: "admin" });
+  it("shows a binding to any other human member with project access", async () => {
+    const owner = await createWorkspaceMember({ role: "admin" });
     const { project } = await createProjectFixture({
-      workspaceId: admin.workspace.id,
+      workspaceId: owner.workspace.id,
     });
-    const parent = await seedTask(project.id, "Parent bound");
-    const child = await seedTask(project.id, "Child bound");
-    const grandchild = await seedTask(project.id, "Grandchild inherits child");
-    await seedSubtaskRelation(parent.id, child.id);
-    await seedSubtaskRelation(child.id, grandchild.id);
+    const bound = await seedTask(project.id, "Cross-member card");
     await seedBoundSession({
-      userId: admin.user.id,
-      runtimeId: "pi-board-5",
+      userId: owner.user.id,
+      runtimeId: "pi-board-cross-member",
       projectId: project.id,
-      taskId: parent.id,
-      sessionId: "pi-session-parent",
-      title: "Parent session",
-    });
-    await seedBoundSession({
-      userId: admin.user.id,
-      runtimeId: "pi-board-6",
-      projectId: project.id,
-      taskId: child.id,
-      sessionId: "pi-session-child",
-      title: "Child session",
+      taskId: bound.id,
+      sessionId: "pi-session-owned-by-admin",
+      title: "Owner session",
     });
 
-    mockAuthenticatedSession(admin.user);
+    const reader = await seedHumanWorkspaceMember(owner.workspace.id, "member");
+
+    mockAuthenticatedSession(reader);
     const { app } = createApp();
     const rows = await listTasks(
       app,
       project.id,
       "?includeAgentAssignments=true",
     );
-    expect(
-      rows.find((row) => row.id === parent.id)?.agentAssignment,
-    ).toMatchObject({
-      title: "Parent session",
+    expect(rows.find((row) => row.id === bound.id)?.agentAssignment).toEqual({
+      title: "Owner session",
+      host: "pi-laptop",
+      online: true,
     });
-    expect(
-      rows.find((row) => row.id === child.id)?.agentAssignment,
-    ).toMatchObject({
-      title: "Child session",
+  });
+
+  it("omits the summary for a workspace member without task:read", async () => {
+    const owner = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: owner.workspace.id,
     });
-    // The grandchild's nearest bound ancestor is the CHILD, not the parent.
-    expect(
-      rows.find((row) => row.id === grandchild.id)?.agentAssignment,
-    ).toMatchObject({ title: "Child session" });
+    const bound = await seedTask(project.id, "Restricted-reader card");
+    await seedBoundSession({
+      userId: owner.user.id,
+      runtimeId: "pi-board-restricted-reader",
+      projectId: project.id,
+      taskId: bound.id,
+      sessionId: "pi-session-restricted-reader",
+      title: "Private agent title",
+    });
+    const role = "task-without-read";
+    await db.insert(schema.workspaceRoleTable).values({
+      workspaceId: owner.workspace.id,
+      role,
+      permission: JSON.stringify({ task: ["update"] }),
+    });
+    const reader = await seedHumanWorkspaceMember(owner.workspace.id, role);
+
+    mockAuthenticatedSession(reader);
+    const { app } = createApp();
+    const rows = await listTasks(
+      app,
+      project.id,
+      "?includeAgentAssignments=true",
+    );
+    const row = rows.find((candidate) => candidate.id === bound.id);
+    expect(row).toBeDefined();
+    expect(row).not.toHaveProperty("agentAssignment");
   });
 
   it("falls back to the host when a bound session never announced a title", async () => {
@@ -336,6 +411,44 @@ describe("API integration: board agent assignment projection (SPEC-2026-12-04 T5
     expect(rows.find((row) => row.id === bound.id)?.agentAssignment).toEqual({
       title: "pi-laptop-2",
       host: "pi-laptop-2",
+      online: true,
+    });
+  });
+
+  it("falls back to binding host when the presence row is missing", async () => {
+    const admin = await createWorkspaceMember({ role: "admin" });
+    const { project } = await createProjectFixture({
+      workspaceId: admin.workspace.id,
+    });
+    const bound = await seedTask(project.id, "Missing-presence card");
+    await seedBoundSession({
+      userId: admin.user.id,
+      runtimeId: "pi-board-missing-presence",
+      projectId: project.id,
+      taskId: bound.id,
+      sessionId: "pi-session-missing-presence",
+      title: "Will be removed",
+      host: "pi-prodesk",
+    });
+    await db
+      .delete(schema.agentSessionPresenceTable)
+      .where(
+        eq(
+          schema.agentSessionPresenceTable.sessionId,
+          "pi-session-missing-presence",
+        ),
+      );
+
+    mockAuthenticatedSession(admin.user);
+    const { app } = createApp();
+    const rows = await listTasks(
+      app,
+      project.id,
+      "?includeAgentAssignments=true",
+    );
+    expect(rows.find((row) => row.id === bound.id)?.agentAssignment).toEqual({
+      title: "pi-prodesk",
+      host: "pi-prodesk",
       online: true,
     });
   });

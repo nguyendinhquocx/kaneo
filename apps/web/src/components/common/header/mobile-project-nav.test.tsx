@@ -14,6 +14,9 @@ vi.mock("react-i18next", () => ({
           projectNavigationLabel: "Project navigation",
           appGroupApps: "Apps",
           navCustomize: "Customize views",
+          navCustomizeAction: "Customize navigation",
+          navGroupViews: "Views",
+          navRestoreDefaults: "Restore defaults",
         }) as Record<string, string>
       )[key] ?? key,
   }),
@@ -194,7 +197,7 @@ describe("MobileProjectNav view picker", () => {
     );
   });
 
-  it("keeps hidden views out of the shortcut groups but lists them under Customize", () => {
+  it("keeps hidden views out of shortcuts and restores them through the grouped customize menu", () => {
     window.localStorage.setItem(
       "kaneo:project-navigation:u-1:ws-1",
       JSON.stringify({ hiddenViews: ["calendar", "sheet"] }),
@@ -209,18 +212,21 @@ describe("MobileProjectNav view picker", () => {
     expect(screen.queryByRole("button", { name: "Sheet" })).toBeNull();
     expect(screen.getByRole("button", { name: "Vault" })).toBeInTheDocument();
 
-    // Customize section still lists every entry, unchecked when hidden.
-    const customizeHeading = screen.getByText("Customize views");
-    expect(customizeHeading).toBeInTheDocument();
+    // The dedicated action stays at the end of the View group and opens a
+    // grouped checklist rather than crowding the navigation picker inline.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Customize navigation" }),
+    );
+    expect(screen.getAllByText("Views")).toHaveLength(2);
+    expect(screen.getAllByText("Apps")).toHaveLength(2);
+    const sheetToggle = screen.getByRole("menuitemcheckbox", { name: "Sheet" });
+    expect(sheetToggle).toHaveAttribute("aria-checked", "false");
     expect(
-      screen.getByRole("checkbox", { name: "Calendar" }),
-    ).not.toBeChecked();
-    const sheetToggle = screen.getByRole("checkbox", { name: "Sheet" });
-    expect(sheetToggle).not.toBeChecked();
-    expect(screen.getByRole("checkbox", { name: "Vault" })).toBeChecked();
+      screen.getByRole("menuitemcheckbox", { name: "Vault" }),
+    ).toHaveAttribute("aria-checked", "true");
 
-    // Re-checking Sheet restores its shortcut.
-    fireEvent.click(sheetToggle);
+    // Reset restores every shortcut, including entries hidden earlier.
+    fireEvent.click(screen.getByRole("menuitem", { name: "Restore defaults" }));
     expect(screen.getByRole("button", { name: "Sheet" })).toBeInTheDocument();
   });
 

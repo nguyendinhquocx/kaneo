@@ -83,11 +83,9 @@ function buildOrderBy(
   }
 }
 
-// SPEC-2026-12-04 T5: agent assignment projection for board/list rows. The
-// view never carries session or principal identifiers — only the session
-// title, host and an online flag computed from the presence heartbeat with
-// a strict 90s threshold (deliberately tighter than the 5-minute presence
-// discovery TTL).
+// SPEC-2026-12-04 T5: direct agent assignment projection for the page's
+// tasks. This is one SQL batch (active binding + optional presence) scoped to
+// pageTaskIds; the DTO contains no session, binding or principal identifier.
 export type AgentAssignmentView = {
   title: string;
   host: string;
@@ -95,27 +93,21 @@ export type AgentAssignmentView = {
 };
 
 const AGENT_ASSIGNMENT_ONLINE_MS = 90_000;
-// Downward inheritance is bounded like the upstream binding BFS (depth 32).
-const AGENT_ASSIGNMENT_INHERIT_DEPTH = 32;
 
 async function getAgentAssignmentsForProject(
   projectId: string,
   pageTaskIds: string[],
 ): Promise<Map<string, AgentAssignmentView>> {
   const assignments = new Map<string, AgentAssignmentView>();
-  if (pageTaskIds.length === 0) {
-    return assignments;
-  }
+  if (pageTaskIds.length === 0) return assignments;
 
-  // ONE batch query: every active binding of the project joined with its
-  // presence row. Never a per-card binding-status call.
   const bindingRows = await db
     .select({
       taskId: agentSessionBindingTable.taskId,
-      sessionId: agentSessionBindingTable.sessionId,
+      bindingHost: agentSessionBindingTable.hostId,
+      lastHeartbeatAt: agentSessionBindingTable.lastHeartbeatAt,
       title: agentSessionPresenceTable.title,
-      host: agentSessionPresenceTable.host,
-      lastSeenAt: agentSessionPresenceTable.lastSeenAt,
+      presenceHost: agentSessionPresenceTable.host,
     })
     .from(agentSessionBindingTable)
     .leftJoin(
@@ -129,88 +121,26 @@ async function getAgentAssignmentsForProject(
       and(
         eq(agentSessionBindingTable.projectId, projectId),
         eq(agentSessionBindingTable.status, "active"),
+        inArray(agentSessionBindingTable.taskId, pageTaskIds),
       ),
     );
-  if (bindingRows.length === 0) {
-    return assignments;
-  }
 
   const onlineCutoff = Date.now() - AGENT_ASSIGNMENT_ONLINE_MS;
-  const viewByBoundTaskId = new Map<string, AgentAssignmentView>();
   for (const row of bindingRows) {
-    viewByBoundTaskId.set(row.taskId, {
-      // Offline sessions keep their last known session title while the
-      // binding stays active (gray dot, same label). A binding without any
-      // announced title falls back to the host — never a raw identifier.
-      title: row.title || row.host || "",
-      host: row.host ?? "",
-      online: row.lastSeenAt ? row.lastSeenAt.getTime() >= onlineCutoff : false,
+    const host = row.presenceHost || row.bindingHost;
+    assignments.set(row.taskId, {
+      // Keep the last-known title while the binding is active. If presence
+      // was never announced, use the host from the binding itself.
+      title: row.title || host,
+      host,
+      // Match the binding-status endpoint: presence discovery is not proof
+      // that this binding has checked in recently.
+      online: Boolean(
+        row.lastHeartbeatAt && row.lastHeartbeatAt.getTime() >= onlineCutoff,
+      ),
     });
   }
 
-  // One project-wide relation query for descendant inheritance: children of
-  // a bound task (any depth, same project) show the nearest bound
-  // ancestor's assignment.
-  const projectTaskIdSubquery = db
-    .select({ id: taskTable.id })
-    .from(taskTable)
-    .where(eq(taskTable.projectId, projectId));
-  const relations = await db
-    .select({
-      sourceTaskId: taskRelationTable.sourceTaskId,
-      targetTaskId: taskRelationTable.targetTaskId,
-    })
-    .from(taskRelationTable)
-    .where(
-      and(
-        eq(taskRelationTable.relationType, "subtask"),
-        inArray(taskRelationTable.sourceTaskId, projectTaskIdSubquery),
-        inArray(taskRelationTable.targetTaskId, projectTaskIdSubquery),
-      ),
-    );
-
-  const childrenByParentId = new Map<string, string[]>();
-  for (const relation of relations) {
-    const children = childrenByParentId.get(relation.sourceTaskId) ?? [];
-    children.push(relation.targetTaskId);
-    childrenByParentId.set(relation.sourceTaskId, children);
-  }
-
-  // Level-order BFS from each bound task. A bound descendant keeps its own
-  // assignment (nearest bound ancestor wins); BFS never descends past it.
-  const decorated = new Map<string, AgentAssignmentView>();
-  for (const [boundTaskId, view] of viewByBoundTaskId) {
-    let frontier = childrenByParentId.get(boundTaskId) ?? [];
-    const visited = new Set<string>([boundTaskId]);
-    for (
-      let depth = 0;
-      frontier.length > 0 && depth < AGENT_ASSIGNMENT_INHERIT_DEPTH;
-      depth += 1
-    ) {
-      const nextFrontier: string[] = [];
-      for (const taskId of frontier) {
-        if (visited.has(taskId)) continue;
-        visited.add(taskId);
-        if (!decorated.has(taskId)) {
-          decorated.set(taskId, view);
-        }
-        // A descendant with its own binding is the nearest ancestor for its
-        // own subtree — that subtree is covered by its own BFS pass.
-        if (viewByBoundTaskId.has(taskId)) continue;
-        nextFrontier.push(...(childrenByParentId.get(taskId) ?? []));
-      }
-      frontier = nextFrontier;
-    }
-  }
-
-  for (const taskId of pageTaskIds) {
-    const direct = viewByBoundTaskId.get(taskId);
-    const inherited = decorated.get(taskId);
-    const view = direct ?? inherited;
-    if (view) {
-      assignments.set(taskId, view);
-    }
-  }
   return assignments;
 }
 

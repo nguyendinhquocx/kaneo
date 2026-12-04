@@ -78,18 +78,19 @@ export function mapShareFullProjectPayload(
 export function useGetTasks(
   projectId: string,
   initialShareProject?: ProjectWithTasks,
+  includeAgentAssignments = false,
 ) {
   const capability = getShareCapability();
   return useQuery({
     queryKey: capability
       ? ["share-full", capability.token]
-      : ["tasks", projectId],
+      : ["tasks", projectId, includeAgentAssignments],
     queryFn: async () => {
       if (capability) {
         const payload = await getShareFullProject(capability.token);
         return mapShareFullProjectPayload(payload);
       }
-      return getTasks(projectId);
+      return getTasks(projectId, includeAgentAssignments);
     },
     initialData: capability ? initialShareProject : undefined,
     staleTime: capability ? 10_000 : 0,

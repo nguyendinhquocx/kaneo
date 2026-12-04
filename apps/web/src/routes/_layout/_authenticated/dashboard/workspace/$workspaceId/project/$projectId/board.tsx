@@ -87,9 +87,6 @@ function RouteComponent() {
   const navigate = useNavigate();
   const { user } = useAuth();
   const userId = user?.id ?? null;
-  const { data } = useGetTasks(projectId);
-  const { project, setProject } = useProjectStore();
-  const { viewMode, setViewMode } = useUserPreferencesStore();
   const {
     preferences: displayPreferences,
     setShowSubtaskCards,
@@ -98,6 +95,11 @@ function RouteComponent() {
     setShowPriority,
     setShowAgentAssignments,
   } = useProjectDisplayPreferences(userId, projectId);
+  const includeAgentAssignments =
+    displayPreferences.showAgentAssignments ?? true;
+  const { data } = useGetTasks(projectId, undefined, includeAgentAssignments);
+  const { project, setProject } = useProjectStore();
+  const { viewMode, setViewMode } = useUserPreferencesStore();
   const [isTaskModalOpen, setIsTaskModalOpen] = useState(false);
   const [boardSearchQuery, setBoardSearchQuery] = useState("");
   const [isBoardSearchMounted, setIsBoardSearchMounted] = useState(false);

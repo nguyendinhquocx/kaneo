@@ -10473,6 +10473,9 @@
 				"openExternallyForLogin": {
 					"type": "string"
 				},
+				"frameAuthHint": {
+					"type": "string"
+				},
 				"embeddedNotice": {
 					"type": "string"
 				},
@@ -10575,6 +10578,15 @@
 				"navCustomize": {
 					"type": "string"
 				},
+				"navCustomizeAction": {
+					"type": "string"
+				},
+				"navGroupViews": {
+					"type": "string"
+				},
+				"navRestoreDefaults": {
+					"type": "string"
+				},
 				"sheetPageTitle": {
 					"type": "string"
 				},
@@ -10597,6 +10609,7 @@
 				"reload",
 				"openExternally",
 				"openExternallyForLogin",
+				"frameAuthHint",
 				"embeddedNotice",
 				"calendarDisabled",
 				"calendarOpenOnlyNotice",
@@ -10620,6 +10633,9 @@
 				"mindMapDisabledByWorkspace",
 				"appGroupApps",
 				"navCustomize",
+				"navCustomizeAction",
+				"navGroupViews",
+				"navRestoreDefaults",
 				"sheetPageTitle",
 				"docsAppPageTitle",
 				"sheetFrameTitle",

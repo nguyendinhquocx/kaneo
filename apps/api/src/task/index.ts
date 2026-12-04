@@ -29,6 +29,7 @@ import {
 import { normalizeApiServerUrl } from "../utils/openapi-spec";
 import {
   assertUserWorkspacePermission,
+  hasWorkspacePermission,
   requireWorkspacePermission,
 } from "../utils/require-workspace-permission";
 import { validateWorkspaceAccess } from "../utils/validate-workspace-access";
@@ -151,11 +152,15 @@ const task = new Hono<{
       const hidden = await getEffectivelyHiddenTaskIdsInProject(projectId);
       const excludeIds =
         hidden.size > 0 && requestActorIsAgent(c) ? [...hidden] : [];
-      // SPEC-2026-12-04 T5: the agent assignment projection is a
-      // human-audience feature. API-key/agent callers never receive the
-      // fields — the flag is simply not forwarded (no strip needed).
-      const includeAgentAssignments =
+      // SPEC-2026-12-04 T5: the agent assignment projection is only for
+      // human callers with task:read. Preserve this endpoint's existing
+      // membership-only task-list behavior, but do not add agent title/host
+      // for a member whose role lacks the explicit read permission.
+      const includeAgentAssignmentsRequested =
         !requestActorIsAgent(c) && filters.includeAgentAssignments === "true";
+      const includeAgentAssignments =
+        includeAgentAssignmentsRequested &&
+        (await hasWorkspacePermission(c, { task: ["read"] }));
       const { includeAgentAssignments: _flag, ...humanFilters } = filters;
       void _flag;
       const tasks = await getTasks(projectId, {

@@ -91,7 +91,7 @@ export default function EmbeddedFrame({
             }
           >
             <ExternalLink className="size-4" />
-            {t("openExternally")}
+            {showToolbar ? t("openExternallyForLogin") : t("openExternally")}
           </Button>
         </div>
       </div>
@@ -101,27 +101,36 @@ export default function EmbeddedFrame({
   return (
     <div className={cn("flex h-full w-full flex-col", className)}>
       {showToolbar && (
-        <div className="flex shrink-0 items-center justify-end gap-1 border-b border-border/60 bg-background px-2 py-1">
-          <Button
-            variant="ghost"
-            size="xs"
-            className="gap-1.5 px-2 pointer-coarse:min-h-11"
-            onClick={handleReload}
-          >
-            <RefreshCw className="size-3.5" />
-            {t("reload")}
-          </Button>
-          <Button
-            variant="ghost"
-            size="xs"
-            className="gap-1.5 px-2 pointer-coarse:min-h-11"
-            render={
-              <a href={externalUrl} target="_blank" rel="noopener noreferrer" />
-            }
-          >
-            <ExternalLink className="size-3.5" />
-            {t("openExternally")}
-          </Button>
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-border/60 bg-background px-2 py-1">
+          <span className="min-w-0 flex-1 basis-full text-[11px] leading-tight text-muted-foreground sm:basis-auto">
+            {t("frameAuthHint")}
+          </span>
+          <div className="flex shrink-0 items-center gap-1">
+            <Button
+              variant="ghost"
+              size="xs"
+              className="gap-1.5 px-2 pointer-coarse:min-h-11"
+              onClick={handleReload}
+            >
+              <RefreshCw className="size-3.5" />
+              {t("reload")}
+            </Button>
+            <Button
+              variant="ghost"
+              size="xs"
+              className="gap-1.5 px-2 pointer-coarse:min-h-11"
+              render={
+                <a
+                  href={externalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                />
+              }
+            >
+              <ExternalLink className="size-3.5" />
+              {t("openExternally")}
+            </Button>
+          </div>
         </div>
       )}
       <div className="relative min-h-0 flex-1">

@@ -29,8 +29,10 @@ describe("AgentAssignmentIndicator (SPEC-2026-12-04 T6)", () => {
       />,
     );
 
-    // Visible text + the sr-only announcement both carry title + status.
-    expect(screen.getAllByText("Fix build — Pi connected")).toHaveLength(2);
+    expect(screen.getByText("Fix build — Pi connected")).toBeInTheDocument();
+    expect(
+      screen.getByRole("img", { name: "Fix build — Pi connected" }),
+    ).toHaveAttribute("tabindex", "0");
     // No session/principal id is ever rendered.
     expect(screen.queryByText(/session|principal|[0-9a-f]{8}/i)).toBeNull();
   });
@@ -43,8 +45,8 @@ describe("AgentAssignmentIndicator (SPEC-2026-12-04 T6)", () => {
     );
 
     expect(
-      screen.getAllByText("Refactor widget — Pi offline").length,
-    ).toBeGreaterThan(0);
+      screen.getByRole("img", { name: "Refactor widget — Pi offline" }),
+    ).toBeInTheDocument();
     const dot = document.querySelector(".bg-muted-foreground\\/60");
     expect(dot).not.toBeNull();
   });

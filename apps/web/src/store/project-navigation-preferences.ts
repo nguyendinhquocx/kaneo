@@ -121,6 +121,7 @@ export function useProjectNavigationPreferences(
     isViewHidden: (viewKey: ProjectNavigationViewKey) =>
       hiddenViews.includes(viewKey),
     setViewHidden,
+    resetToDefaults: () => writeToStorage(key, () => []),
   };
 }
 

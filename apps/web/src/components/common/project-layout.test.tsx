@@ -17,6 +17,9 @@ vi.mock("react-i18next", () => ({
           calendarPageTitle: "Calendar",
           pageTitle: "Goals",
           navCustomize: "Customize views",
+          navCustomizeAction: "Customize navigation",
+          navGroupViews: "Views",
+          navRestoreDefaults: "Restore defaults",
           appGroupApps: "Apps",
         }) as Record<string, string>
       )[key] ?? key,
@@ -593,6 +596,7 @@ describe("ProjectLayout navigation visibility prefs (SPEC-2026-12-04 T4)", () =>
       name: "Customize views",
     });
     expect(customize).toBeInTheDocument();
+    expect(screen.getByText("Customize views")).toBeInTheDocument();
 
     fireEvent.click(customize);
     // Every view is listed in the menu, including hidden ones.
@@ -602,6 +606,11 @@ describe("ProjectLayout navigation visibility prefs (SPEC-2026-12-04 T4)", () =>
     expect(
       screen.getByRole("menuitemcheckbox", { name: "Tasks" }),
     ).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByText("Views")).toBeInTheDocument();
+    expect(screen.getByText("Apps")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Restore defaults" }));
+    expect(screen.getByRole("button", { name: "Sheet" })).toBeInTheDocument();
   });
 
   it("keeps a hidden view routable: an active hidden view does not crash the strip", () => {
