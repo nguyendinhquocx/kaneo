@@ -255,7 +255,9 @@ async function fetchDocumentRows(
 ): Promise<Array<Record<string, unknown>>> {
   const qs = new URLSearchParams({ projectId });
   if (includeArchived === true) qs.set("includeArchived", "true");
-  const rows = await client.json(`/api/document/?${qs.toString()}`);
+  // Hono mounts the document router's GET "/" at /api/document (no trailing
+  // slash); `/api/document/?...` 404s in production. Regression: UAT 2026-12-11.
+  const rows = await client.json(`/api/document?${qs.toString()}`);
   return Array.isArray(rows) ? (rows as Array<Record<string, unknown>>) : [];
 }
 
