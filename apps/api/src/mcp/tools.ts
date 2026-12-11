@@ -382,6 +382,30 @@ async function runDocument(
   }
 }
 
+// UAT 2026-12-11: get-session echoes the raw session token; MCP tool
+// results are model-visible, so credential-shaped fields never leave here.
+const CREDENTIAL_FIELD_NAMES = new Set([
+  "token",
+  "accessToken",
+  "refreshToken",
+  "idToken",
+]);
+
+export function stripCredentialFields<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripCredentialFields(item)) as T;
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (CREDENTIAL_FIELD_NAMES.has(key)) continue;
+      out[key] = stripCredentialFields(entry);
+    }
+    return out as T;
+  }
+  return value;
+}
+
 export function registerMcpTools(
   server: McpServer,
   baseUrl: string,
@@ -403,7 +427,11 @@ export function registerMcpTools(
       inputSchema: z.object({}),
     },
     async () =>
-      run(() => client.json("/api/auth/get-session", { method: "GET" })),
+      run(async () =>
+        stripCredentialFields(
+          await client.json("/api/auth/get-session", { method: "GET" }),
+        ),
+      ),
   );
 
   server.registerTool(
