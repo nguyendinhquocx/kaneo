@@ -27,6 +27,7 @@ import { useBindAgentSession } from "@/hooks/mutations/agent-session/use-bind-ag
 import { useUnbindAgentSession } from "@/hooks/mutations/agent-session/use-unbind-agent-session";
 import { useGetAgentSessionRoster } from "@/hooks/queries/agent-session/use-get-agent-session-roster";
 import { useGetTaskBindingStatus } from "@/hooks/queries/agent-session/use-get-task-binding-status";
+import { useGetTaskDelegations } from "@/hooks/queries/agent-session/use-session-messages";
 import { cn } from "@/lib/cn";
 import { toast } from "@/lib/toast";
 
@@ -153,6 +154,43 @@ type TaskAgentBindingPanelProps = {
   /** "block" = desktop sidebar column, "row" = mobile full-width row. */
   layout: "block" | "row";
 };
+
+// SPEC-2026-12-06 T5: full grant state for THIS exact task (prepared/
+// active/ready_for_review/accepted/revoked/expired/stale), host and last
+// explicit checkpoint. Renders nothing when the task has no grants.
+function TaskDelegationSection({ taskId }: { taskId: string }) {
+  const { t } = useTranslation();
+  const { data } = useGetTaskDelegations(taskId);
+  const grants = data?.delegations ?? [];
+  if (grants.length === 0) return null;
+  return (
+    <div className="px-1.5 py-1">
+      <p className="text-xs font-medium text-muted-foreground">
+        {t("tasks:detail.delegation.heading")}
+      </p>
+      {grants.map((grant) => (
+        <div key={grant.grantId} className="mt-1 text-xs text-muted-foreground">
+          <span className="font-medium text-foreground">
+            {t(`tasks:detail.delegation.state.${grant.status}`, {
+              defaultValue: grant.status,
+            })}
+          </span>
+          {grant.sessionTitle || grant.claimedSessionId || grant.targetSessionId
+            ? ` · ${grant.sessionTitle || grant.claimedSessionId || grant.targetSessionId}`
+            : ""}
+          {grant.sessionHost ? ` · ${grant.sessionHost}` : ""}
+          {grant.checkpointAt ? (
+            <>
+              <br />
+              {t("tasks:detail.delegation.lastCheckpoint")}:{" "}
+              {grant.checkpointSummary ?? ""}
+            </>
+          ) : null}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 export default function TaskAgentBindingPanel({
   taskId,
@@ -355,7 +393,7 @@ export default function TaskAgentBindingPanel({
         </div>
       );
     }
-    return null;
+    return <TaskDelegationSection taskId={taskId} />;
   }
 
   const searchVisible = sessions.length >= 8;
@@ -547,6 +585,7 @@ export default function TaskAgentBindingPanel({
             {pickerContent}
           </PopoverContent>
         </Popover>
+        <TaskDelegationSection taskId={taskId} />
         {rebindDialog}
       </>
     );
@@ -640,6 +679,7 @@ export default function TaskAgentBindingPanel({
   return (
     <>
       {panel}
+      <TaskDelegationSection taskId={taskId} />
       {rebindDialog}
       <AlertDialog
         open={confirm?.kind === "unbind"}

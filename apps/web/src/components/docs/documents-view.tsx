@@ -1,12 +1,14 @@
 import { Archive, ChevronRight, FileText, Plus } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import AgentActorIdentity from "@/components/activity/agent-actor-identity";
 import { Button } from "@/components/ui/button";
 import {
   Collapsible,
   CollapsiblePanel,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import { toDocumentAgentActorView } from "@/fetchers/document/document-api";
 import {
   type DocumentSummaryType,
   useArchiveDocument,
@@ -161,53 +163,66 @@ export default function DocumentsView({
         ) : null}
       </div>
       <ul className="space-y-1.5">
-        {documents.map((document: DocumentSummaryType) => (
-          <li key={document.id}>
-            <div
-              className={cn(
-                "flex items-center gap-3 rounded-lg border border-border/80 bg-card px-3 py-2.5 transition-colors hover:bg-accent",
-                document.archivedAt && "opacity-70",
-              )}
-            >
-              <button
-                type="button"
-                onClick={() => onOpen(document.id)}
-                className="flex min-w-0 flex-1 items-center gap-3 text-left"
+        {documents.map((document: DocumentSummaryType) => {
+          const createdByActor = toDocumentAgentActorView(
+            document.createdByAgentActor,
+          );
+          return (
+            <li key={document.id}>
+              <div
+                className={cn(
+                  "flex items-center gap-3 rounded-lg border border-border/80 bg-card px-3 py-2.5 transition-colors hover:bg-accent",
+                  document.archivedAt && "opacity-70",
+                )}
               >
-                <FileText className="size-4 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm text-foreground">
-                    {document.title}
-                  </span>
-                  <span className="block text-[11px] text-muted-foreground">
-                    {new Date(document.updatedAt).toLocaleString(undefined, {
-                      dateStyle: "medium",
-                      timeStyle: "short",
-                    })}
-                    {document.archivedAt ? ` · ${t("archivedBadge")}` : ""}
-                  </span>
-                </span>
-              </button>
-              {canWrite ? (
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  className="shrink-0 text-[11px] text-muted-foreground"
-                  disabled={archiveDocument.isPending}
-                  onClick={() =>
-                    archiveDocument.mutate({
-                      id: document.id,
-                      archived: document.archivedAt === null,
-                      projectId,
-                    })
-                  }
+                <button
+                  type="button"
+                  onClick={() => onOpen(document.id)}
+                  className="flex min-w-0 flex-1 items-center gap-3 text-left"
                 >
-                  {document.archivedAt === null ? t("archive") : t("unarchive")}
-                </Button>
-              ) : null}
-            </div>
-          </li>
-        ))}
+                  <FileText className="size-4 shrink-0 text-muted-foreground" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm text-foreground">
+                      {document.title}
+                    </span>
+                    <span className="block text-[11px] text-muted-foreground">
+                      {new Date(document.updatedAt).toLocaleString(undefined, {
+                        dateStyle: "medium",
+                        timeStyle: "short",
+                      })}
+                      {document.archivedAt ? ` · ${t("archivedBadge")}` : ""}
+                    </span>
+                    {createdByActor ? (
+                      <span className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-[11px] text-muted-foreground">
+                        <span>{t("agentCreated")}</span>
+                        <AgentActorIdentity actor={createdByActor} />
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+                {canWrite ? (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    className="shrink-0 text-[11px] text-muted-foreground"
+                    disabled={archiveDocument.isPending}
+                    onClick={() =>
+                      archiveDocument.mutate({
+                        id: document.id,
+                        archived: document.archivedAt === null,
+                        projectId,
+                      })
+                    }
+                  >
+                    {document.archivedAt === null
+                      ? t("archive")
+                      : t("unarchive")}
+                  </Button>
+                ) : null}
+              </div>
+            </li>
+          );
+        })}
       </ul>
       {archivedSection}
     </div>

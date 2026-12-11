@@ -49,6 +49,7 @@ import invitation from "./invitation";
 import label from "./label";
 import mcpRoutes, { mcpWellKnownRoutes } from "./mcp";
 import agentSessionRoutes from "./agent-session";
+import { enforceDelegatedGuards } from "./agent-session/delegation-auth";
 import { migrateColumns } from "./migrations/column-migration";
 import notification from "./notification";
 import notificationPreferences from "./notification-preferences";
@@ -525,6 +526,9 @@ export function createApp() {
     }
     try {
       await authenticateApiRequest(c);
+      // SPEC-2026-12-06 T2: delegated-capability scope + owner-key
+      // no-fallback guard for Pi-session-tagged requests.
+      await enforceDelegatedGuards(c);
     } catch (error) {
       if (error instanceof HTTPException) {
         throw error;
@@ -612,6 +616,10 @@ export function createApp() {
         throw new HTTPException(500, { message: "Internal Server Error" });
       }
 
+      // SPEC-2026-12-06 T2: delegated capabilities never ride WebSockets.
+      if (c.get("authMode") === "delegated") {
+        throw new HTTPException(403, { message: "delegated scope forbids this operation" });
+      }
       const userId = c.get("userId");
       let conn: ReturnType<typeof addUserConnection> | null = null;
 
@@ -663,6 +671,9 @@ export function createApp() {
         throw new HTTPException(500, { message: "Internal Server Error" });
       }
 
+      if (c.get("authMode") === "delegated") {
+        throw new HTTPException(403, { message: "delegated scope forbids this operation" });
+      }
       const userId = c.get("userId");
 
       if (projectId) {

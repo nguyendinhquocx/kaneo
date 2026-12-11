@@ -1588,6 +1588,41 @@
       "sendToPiReloadRequired": "Reload this Pi session so it can receive agent comments",
       "agentSessionFallback": "Pi session {{id}}",
       "executionRunLabel": "Execution run {{id}}"
+    },
+    "sessionMention": {
+      "listLabel": "Mentions",
+      "people": "People",
+      "agentSessions": "Agent sessions",
+      "online": "online",
+      "offline": "offline",
+      "hiddenBlocked": "This comment is hidden from agents. Remove the agent session mentions, or turn hidden off, before sending.",
+      "hiddenBlockedInherited": "This task is hidden from agents by its parent. Remove the agent session mentions before sending.",
+      "formalHelper": "This comment only goes to the selected sessions at their next turn; it does not steer the running worker. To steer, send a separate plain comment.",
+      "sending": "Sending comment…",
+      "alreadyMentioned": "Already mentioned on this comment",
+      "deliveryStatus": "Delivery status",
+      "loadFailed": "Could not load delivery status",
+      "retry": "Retry",
+      "noAttempts": "No session deliveries for this comment yet.",
+      "retrySend": "Retry send",
+      "resend": "Resend…",
+      "resendWarning": "This may have been lost or already delivered; resending may duplicate it.",
+      "resendConfirmed": "Resend anyway",
+      "resendFailed": "Resend failed",
+      "receiptQueued": "Queued for the session",
+      "receiptQueuedNext": "Waiting for the session to pick it up at its next turn; offline sessions are not woken.",
+      "receiptClaimed": "Sending to the session",
+      "receiptClaimedNext": "Claimed by the session but not yet accepted into its queue; wait, do not resend yet.",
+      "receiptEnqueued": "Accepted into the session queue",
+      "receiptEnqueuedNext": "Accepted into the process-local Pi queue. It may be lost if Pi restarts before the next prompt and has not been read yet; it is never replayed automatically.",
+      "receiptFailedBeforeSend": "Not sent",
+      "receiptFailedBeforeSendNext": "Sending failed before the message entered the queue. You can safely retry with a fresh attempt.",
+      "receiptStale": "Stale — cannot be sent",
+      "receiptStaleNext": "The comment, task visibility, or grant changed before delivery. Correct and repost instead of resending.",
+      "receiptExpired": "Expired unsent",
+      "receiptExpiredNext": "The 24-hour queue TTL passed before pickup. You can safely send a fresh attempt if the session is still eligible.",
+      "receiptUnknown": "Delivery unknown",
+      "receiptUnknownNext": "The ack was lost after possible delivery, so it cannot be confirmed or recalled. Resending may duplicate it."
     }
   },
   "tasks": {
@@ -1805,6 +1840,19 @@
         "formalRunOwned": "Formal worker owns this card",
         "offline": "Pi offline",
         "host": "Host: {{host}}"
+      },
+      "delegation": {
+        "heading": "Delegation",
+        "lastCheckpoint": "Last checkpoint",
+        "state": {
+          "prepared": "Prepared",
+          "active": "Active",
+          "ready_for_review": "Ready for review",
+          "accepted": "Accepted",
+          "revoked": "Revoked",
+          "expired": "Expired",
+          "stale": "Stale"
+        }
       }
     },
     "entity": {
@@ -2332,7 +2380,13 @@
       "placeholder": "Write a comment…",
       "submit": "Comment",
       "delete": "Delete",
-      "error": "Could not add the comment"
+      "error": "Could not add the comment",
+      "loadError": "Could not load comments",
+      "retry": "Try again",
+      "submitting": "Sending…",
+      "pendingUpload": "Waiting for upload to finish…",
+      "uncertain": "Not sure this saved — check the comments above before resending.",
+      "retrySubmit": "Retry"
     },
     "errors": {
       "loadFailed": "Could not load documents",
@@ -2347,7 +2401,9 @@
       "action": "Delete document",
       "success": "Document deleted",
       "error": "Failed to delete document"
-    }
+    },
+    "agentCreated": "Created by agent",
+    "agentEdited": "Last edited by agent"
   },
   "share": {
     "manage": "Share",

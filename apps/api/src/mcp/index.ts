@@ -1,8 +1,13 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { Hono } from "hono";
 import { describeRoute, resolver, validator } from "hono-openapi";
+import {
+  isDelegatedToken,
+  resolveDelegatedCapability,
+  type DelegationCapabilityContext,
+} from "../agent-session/delegation-auth";
 import { auth } from "../auth";
 import { verifyApiKey } from "../utils/verify-api-key";
 import {
@@ -36,13 +41,30 @@ const internalApiUrl = (
   process.env.KANEO_INTERNAL_API_URL || "http://127.0.0.1:1337"
 ).replace(/\/api\/?$/, "");
 
-const sessions = new Map<string, WebStandardStreamableHTTPServerTransport>();
-type McpAuthMode = "bearer" | "x-api-key";
+const sessions = new Map<
+  string,
+  {
+    transport: WebStandardStreamableHTTPServerTransport;
+    // SPEC-2026-12-06 T3: only a credential fingerprint is stored (never a
+    // raw token) so a session id cannot be reused by a different key —
+    // including another key of the same user with different scopes.
+    credentialFingerprint: string;
+    userId: string;
+    authMode: McpAuthMode;
+    piSessionId: string | null;
+    grantId: string | null;
+    generation: number | null;
+  }
+>();
+type McpAuthMode = "bearer" | "x-api-key" | "delegated";
 
 type McpAuthResult = {
   userId: string;
   token: string;
   authMode: McpAuthMode;
+  credentialFingerprint: string;
+  piSessionId: string | null;
+  delegation?: DelegationCapabilityContext;
 };
 
 function createMcpServerForUser(authResult: McpAuthResult): McpServer {
@@ -55,6 +77,7 @@ function createMcpServerForUser(authResult: McpAuthResult): McpServer {
     internalApiUrl,
     authResult.token,
     authResult.authMode,
+    { piSessionId: authResult.piSessionId },
   );
   return server;
 }
@@ -68,12 +91,40 @@ async function validateBearerToken(
   const token = bearerMatch?.[1] ?? apiKeyHeader;
   if (!token) return null;
 
+  // SPEC-2026-12-06 T2: delegated capability authenticates through the same
+  // path and binds the transport to the exact grant tuple. Rejected here
+  // (fail closed) rather than falling through to owner-key verification.
+  if (isDelegatedToken(token)) {
+    try {
+      const delegation = await resolveDelegatedCapability(
+        token,
+        req.headers.get("x-kaneo-pi-session-id")?.trim() || null,
+      );
+      return {
+        userId: delegation.userId,
+        token,
+        authMode: "delegated",
+        credentialFingerprint: delegation.credentialFingerprint,
+        piSessionId: delegation.sessionId,
+        delegation,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   // The REST auth middleware already accepts API keys as either x-api-key or
   // Bearer. MCP bypasses that middleware, so verify the same key explicitly
   // before falling back to a normal Better Auth bearer session.
   const apiKeyResult = await verifyApiKey(token);
   if (apiKeyResult?.valid && apiKeyResult.key?.userId) {
-    return { userId: apiKeyResult.key.userId, token, authMode: "x-api-key" };
+    return {
+      userId: apiKeyResult.key.userId,
+      token,
+      authMode: "x-api-key",
+      credentialFingerprint: `apikey:${apiKeyResult.key.id}`,
+      piSessionId: req.headers.get("x-kaneo-pi-session-id")?.trim() || null,
+    };
   }
 
   if (!bearerMatch?.[1]) return null;
@@ -83,7 +134,13 @@ async function validateBearerToken(
   const session = await auth.api.getSession({ headers });
 
   if (!session?.user?.id) return null;
-  return { userId: session.user.id, token, authMode: "bearer" };
+  return {
+    userId: session.user.id,
+    token,
+    authMode: "bearer",
+    credentialFingerprint: `session:${createHash("sha256").update(token).digest("hex").slice(0, 32)}`,
+    piSessionId: req.headers.get("x-kaneo-pi-session-id")?.trim() || null,
+  };
 }
 
 const mcp = new Hono();
@@ -304,10 +361,31 @@ mcp.all("/mcp", async (c) => {
 
   if (sessionId) {
     const existing = sessions.get(sessionId);
-    if (existing) {
-      return existing.handleRequest(c.req.raw);
+    if (!existing) {
+      return c.json({ error: "Session not found" }, 404);
     }
-    return c.json({ error: "Session not found" }, 404);
+    // Credential binding: the token was re-validated above (revocation /
+    // expiry already fail there); a different credential — even another
+    // key of the same user — must not ride this session into tool calls.
+    // SPEC-2026-12-06 T2: the full tuple (user, Pi session, auth mode,
+    // grant/generation) must match on every request, not just the key.
+    const tupleMatches =
+      existing.credentialFingerprint === authResult.credentialFingerprint &&
+      existing.userId === authResult.userId &&
+      existing.authMode === authResult.authMode &&
+      existing.piSessionId === authResult.piSessionId &&
+      existing.grantId === (authResult.delegation?.grantId ?? null) &&
+      existing.generation === (authResult.delegation?.generation ?? null);
+    if (!tupleMatches) {
+      return c.json(
+        {
+          error: "invalid_token",
+          error_description: "Credential does not match this MCP session",
+        },
+        401,
+      );
+    }
+    return existing.transport.handleRequest(c.req.raw);
   }
 
   if (c.req.method !== "POST") {
@@ -329,7 +407,15 @@ mcp.all("/mcp", async (c) => {
   const response = await transport.handleRequest(c.req.raw);
 
   if (transport.sessionId) {
-    sessions.set(transport.sessionId, transport);
+    sessions.set(transport.sessionId, {
+      transport,
+      credentialFingerprint: authResult.credentialFingerprint,
+      userId: authResult.userId,
+      authMode: authResult.authMode,
+      piSessionId: authResult.piSessionId,
+      grantId: authResult.delegation?.grantId ?? null,
+      generation: authResult.delegation?.generation ?? null,
+    });
   }
 
   return response;

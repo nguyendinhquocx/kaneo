@@ -19,6 +19,17 @@ const state = vi.hoisted(() => ({
   mutateAsync: vi.fn(),
 }));
 
+vi.mock("@/hooks/queries/agent-session/use-session-messages", () => ({
+  useGetSessionMessageHistory: () => ({
+    data: undefined,
+    isError: false,
+    isFetching: false,
+    refetch: vi.fn(),
+  }),
+  useGetSessionMentionCandidates: () => ({ data: undefined }),
+  useGetTaskDelegations: () => ({ data: undefined }),
+  useGetChildTaskDelegations: () => ({ data: undefined }),
+}));
 vi.mock("@/hooks/queries/agent-session/use-get-task-binding-status", () => ({
   useGetTaskBindingStatus: () => ({
     data: state.binding,

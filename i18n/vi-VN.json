@@ -1588,6 +1588,41 @@
       "sendToPiReloadRequired": "Reload session Pi này để nhận được comment từ agent",
       "agentSessionFallback": "Pi session {{id}}",
       "executionRunLabel": "Execution run {{id}}"
+    },
+    "sessionMention": {
+      "listLabel": "Nhắc đến",
+      "people": "Mọi người",
+      "agentSessions": "Phiên agent",
+      "online": "đang online",
+      "offline": "offline",
+      "hiddenBlocked": "Comment này đang ẩn với agent. Hãy bỏ các mention phiên agent, hoặc tắt ẩn, trước khi gửi.",
+      "hiddenBlockedInherited": "Task này bị ẩn với agent bởi task cha. Hãy bỏ các mention phiên agent trước khi gửi.",
+      "formalHelper": "Comment này chỉ vào lượt kế tiếp của session được chọn; không steer worker đang chạy. Muốn steer thì gửi comment thường riêng.",
+      "sending": "Đang gửi comment…",
+      "alreadyMentioned": "Đã được mention trong comment này",
+      "deliveryStatus": "Trạng thái giao",
+      "loadFailed": "Không tải được trạng thái giao",
+      "retry": "Thử lại",
+      "noAttempts": "Chưa có lần giao tới session nào cho comment này.",
+      "retrySend": "Gửi lại",
+      "resend": "Gửi lại…",
+      "resendWarning": "Tin này có thể đã mất hoặc đã được giao; gửi lại có thể trùng.",
+      "resendConfirmed": "Vẫn gửi lại",
+      "resendFailed": "Gửi lại thất bại",
+      "receiptQueued": "Đã xếp hàng chờ session",
+      "receiptQueuedNext": "Đang chờ session nhận ở lượt kế tiếp; session offline không được đánh thức.",
+      "receiptClaimed": "Đang gửi tới session",
+      "receiptClaimedNext": "Session đã claim nhưng chưa xác nhận vào queue; hãy chờ, chưa cần gửi lại.",
+      "receiptEnqueued": "Đã vào queue của session",
+      "receiptEnqueuedNext": "Đã vào queue process-local của Pi. Có thể mất nếu Pi restart trước prompt kế tiếp và chưa được đọc; không tự replay.",
+      "receiptFailedBeforeSend": "Chưa gửi được",
+      "receiptFailedBeforeSendNext": "Gửi thất bại trước khi vào queue. Có thể retry an toàn bằng attempt mới.",
+      "receiptStale": "Stale — không gửi được nữa",
+      "receiptStaleNext": "Comment, visibility của task, hoặc grant đã đổi trước khi giao. Hãy sửa và đăng lại thay vì gửi lại.",
+      "receiptExpired": "Hết hạn chưa gửi",
+      "receiptExpiredNext": "TTL queue 24 giờ đã hết trước khi session nhận. Có thể gửi attempt mới nếu session còn đủ điều kiện.",
+      "receiptUnknown": "Không xác định đã giao hay chưa",
+      "receiptUnknownNext": "Ack bị mất sau khi có thể đã giao, nên không xác nhận cũng không thu hồi được. Gửi lại có thể trùng."
     }
   },
   "tasks": {
@@ -1794,6 +1829,19 @@
         "formalRunOwned": "Worker chính thức đang giữ card này",
         "offline": "Pi ngoại tuyến",
         "host": "Máy: {{host}}"
+      },
+      "delegation": {
+        "heading": "Uỷ quyền",
+        "lastCheckpoint": "Checkpoint cuối",
+        "state": {
+          "prepared": "Đã chuẩn bị",
+          "active": "Đang làm",
+          "ready_for_review": "Chờ nghiệm thu",
+          "accepted": "Đã nghiệm thu",
+          "revoked": "Đã thu hồi",
+          "expired": "Hết hạn",
+          "stale": "Stale"
+        }
       }
     },
     "entity": {
@@ -2332,7 +2380,13 @@
       "placeholder": "Viết bình luận…",
       "submit": "Bình luận",
       "delete": "Xóa",
-      "error": "Không thêm được bình luận"
+      "error": "Không thêm được bình luận",
+      "loadError": "Không tải được bình luận",
+      "retry": "Thử lại",
+      "submitting": "Đang gửi…",
+      "pendingUpload": "Đang chờ tải file lên…",
+      "uncertain": "Chưa xác định đã lưu — kiểm tra danh sách bình luận trước khi gửi lại.",
+      "retrySubmit": "Thử lại"
     },
     "errors": {
       "loadFailed": "Không tải được tài liệu",
@@ -2347,7 +2401,9 @@
       "action": "Xoá tài liệu",
       "success": "Đã xoá tài liệu",
       "error": "Không xoá được tài liệu"
-    }
+    },
+    "agentCreated": "Tạo bởi agent",
+    "agentEdited": "Sửa lần cuối bởi agent"
   },
   "share": {
     "manage": "Chia sẻ",

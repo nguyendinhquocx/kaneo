@@ -7,10 +7,11 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import AgentActorIdentity from "@/components/activity/agent-actor-identity";
 import CommentEditor from "@/components/activity/comment-editor";
 import { MarkdownRenderer } from "@/components/public-project/markdown-renderer";
-import ShareDialog from "@/components/share/share-dialog";
 import { getShareCapability } from "@/components/share/share-capability";
+import ShareDialog from "@/components/share/share-dialog";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -22,6 +23,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { toDocumentAgentActorView } from "@/fetchers/document/document-api";
 import {
   useArchiveDocument,
   useCreateDocumentComment,
@@ -42,20 +44,77 @@ type DocumentWorkspaceProps = {
   onBack: () => void;
 };
 
+type PendingCommentSnapshot = { content: string; clientActionKey: string };
+
+function newClientActionKey(): string {
+  return (
+    globalThis.crypto?.randomUUID?.() ??
+    `${Date.now()}-${Math.random().toString(36).slice(2)}`
+  );
+}
+
 function DocumentComments({ documentId }: { documentId: string }) {
   const { t } = useTranslation("documents");
-  const { data: comments = [], isLoading } = useGetDocumentComments(documentId);
+  const {
+    data: comments = [],
+    isLoading,
+    isError,
+    refetch,
+  } = useGetDocumentComments(documentId);
   const createComment = useCreateDocumentComment();
   const deleteComment = useDeleteDocumentComment();
   const [draft, setDraft] = useState("");
+  const [uploadPending, setUploadPending] = useState(false);
+  // SPEC-2026-12-06 T4: submit freezes the composer on an immutable
+  // text+key snapshot. Definitive failures and uncertain outcomes
+  // (timeout/network/5xx) both retain the exact snapshot; retry reuses
+  // the same clientActionKey so a server-committed-but-lost response can
+  // never duplicate the comment or reclaim its attachments.
+  const [inFlight, setInFlight] = useState<PendingCommentSnapshot | null>(null);
+  const [retrySnapshot, setRetrySnapshot] =
+    useState<PendingCommentSnapshot | null>(null);
+  const [uncertain, setUncertain] = useState(false);
+  const submitting = inFlight !== null || createComment.isPending;
+
+  const handleDraftChange = (next: string) => {
+    // C4: while uncertain, the draft is frozen with its key — editing here
+    // would mint a new submission and could duplicate a comment the server
+    // already committed (or lose the attachment claim to it). A definitive
+    // failure (4xx) may be edited freely; that clears the retry snapshot.
+    if (uncertain) return;
+    setDraft(next);
+    if (retrySnapshot && next !== retrySnapshot.content) {
+      setRetrySnapshot(null);
+    }
+  };
 
   const handleSubmit = async () => {
-    if (!draft.trim()) return;
+    if (submitting || uploadPending || !draft.trim()) return;
+    const snapshot: PendingCommentSnapshot =
+      retrySnapshot && retrySnapshot.content === draft
+        ? retrySnapshot
+        : { content: draft, clientActionKey: newClientActionKey() };
+    setInFlight(snapshot);
+    setUncertain(false);
     try {
-      await createComment.mutateAsync({ documentId, content: draft });
+      await createComment.mutateAsync({
+        documentId,
+        content: snapshot.content,
+        clientActionKey: snapshot.clientActionKey,
+      });
       setDraft("");
-    } catch {
-      toast.error(t("comments.error"));
+      setRetrySnapshot(null);
+      setUncertain(false);
+    } catch (error) {
+      setRetrySnapshot(snapshot);
+      const status = (error as { status?: number }).status;
+      if (status === undefined || status >= 500) {
+        setUncertain(true);
+      } else {
+        toast.error(t("comments.error"));
+      }
+    } finally {
+      setInFlight(null);
     }
   };
 
@@ -72,36 +131,54 @@ function DocumentComments({ documentId }: { documentId: string }) {
 
       {isLoading ? (
         <div className="h-16 animate-pulse rounded-lg bg-muted" />
+      ) : isError ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="text-xs text-muted-foreground">
+            {t("comments.loadError")}
+          </p>
+          <Button size="xs" variant="outline" onClick={() => void refetch()}>
+            {t("comments.retry")}
+          </Button>
+        </div>
       ) : (
         <div className="space-y-2">
-          {comments.map((comment) => (
-            <div
-              key={comment.id}
-              className="group rounded-lg border border-border/80 bg-card p-3"
-            >
-              <div className="mb-1 flex items-center gap-2">
-                <span className="text-xs font-medium text-foreground">
-                  {comment.userName}
-                </span>
-                <span className="text-[11px] text-muted-foreground">
-                  {new Date(comment.createdAt).toLocaleString(undefined, {
-                    dateStyle: "medium",
-                    timeStyle: "short",
-                  })}
-                </span>
-                <div className="flex-1" />
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  className="text-muted-foreground"
-                  onClick={() => deleteComment.mutate(comment.id)}
-                >
-                  {t("comments.delete")}
-                </Button>
+          {comments.map((comment) => {
+            const commentActorView = toDocumentAgentActorView(
+              comment.agentActor,
+            );
+            return (
+              <div
+                key={comment.id}
+                className="group rounded-lg border border-border/80 bg-card p-3"
+              >
+                <div className="mb-1 flex min-w-0 flex-wrap items-center gap-2">
+                  {commentActorView ? (
+                    <AgentActorIdentity actor={commentActorView} />
+                  ) : (
+                    <span className="max-w-full break-words text-xs font-medium text-foreground">
+                      {comment.userName}
+                    </span>
+                  )}
+                  <span className="text-[11px] text-muted-foreground">
+                    {new Date(comment.createdAt).toLocaleString(undefined, {
+                      dateStyle: "medium",
+                      timeStyle: "short",
+                    })}
+                  </span>
+                  <div className="flex-1" />
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    className="text-muted-foreground"
+                    onClick={() => deleteComment.mutate(comment.id)}
+                  >
+                    {t("comments.delete")}
+                  </Button>
+                </div>
+                <MarkdownRenderer content={comment.content} />
               </div>
-              <MarkdownRenderer content={comment.content} />
-            </div>
-          ))}
+            );
+          })}
           {comments.length === 0 ? (
             <p className="text-xs text-muted-foreground">
               {t("comments.empty")}
@@ -110,22 +187,52 @@ function DocumentComments({ documentId }: { documentId: string }) {
         </div>
       )}
 
-      <div className="rounded-lg border border-border/80 bg-card p-2">
+      <div
+        className="rounded-lg border border-border/80 bg-card p-2"
+        aria-busy={submitting || undefined}
+      >
         <CommentEditor
           value={draft}
-          onChange={setDraft}
+          onChange={handleDraftChange}
           placeholder={t("comments.placeholder")}
           onSubmitShortcut={handleSubmit}
+          onUploadPendingChange={setUploadPending}
+          disabled={submitting || uncertain}
           uploadOwner={{ ownerType: "document_comment", ownerId: documentId }}
         />
-        <div className="mt-2 flex justify-end">
+        {uncertain ? (
+          <p role="status" className="mt-2 text-xs text-warning-foreground">
+            {t("comments.uncertain")}
+          </p>
+        ) : null}
+        {uploadPending ? (
+          <p role="status" className="mt-2 text-xs text-muted-foreground">
+            {t("comments.pendingUpload")}
+          </p>
+        ) : null}
+        <span role="status" aria-live="polite" className="sr-only">
+          {submitting ? t("comments.submitting") : ""}
+        </span>
+        <div className="mt-2 flex items-center justify-end gap-2">
+          {uncertain ? (
+            <Button
+              size="xs"
+              variant="outline"
+              className="min-h-11 sm:min-h-6"
+              disabled={submitting || uploadPending}
+              onClick={handleSubmit}
+            >
+              {t("comments.retrySubmit")}
+            </Button>
+          ) : null}
           <Button
             size="xs"
             className="min-h-11 sm:min-h-6"
-            disabled={!draft.trim() || createComment.isPending}
+            aria-busy={submitting}
+            disabled={!draft.trim() || submitting || uploadPending}
             onClick={handleSubmit}
           >
-            {t("comments.submit")}
+            {submitting ? t("comments.submitting") : t("comments.submit")}
           </Button>
         </div>
       </div>
@@ -326,6 +433,13 @@ export default function DocumentWorkspace({
     }
   };
 
+  const createdByActorView = toDocumentAgentActorView(
+    document?.createdByAgentActor,
+  );
+  const lastEditedByActorView = toDocumentAgentActorView(
+    document?.lastEditedByAgentActor,
+  );
+
   if (isLoading || !document) {
     return (
       <div className="mx-auto w-full max-w-3xl space-y-3 px-4 py-6">
@@ -451,6 +565,25 @@ export default function DocumentWorkspace({
             title={title}
             className="border-none bg-transparent px-0 text-xl font-semibold shadow-none focus-visible:ring-0 [&_[data-slot=input]]:truncate"
           />
+          {/* SPEC-2026-12-06 T4: agent attribution (authenticated surface
+              only; share readers never reach this workspace). */}
+          {!getShareCapability() &&
+          (createdByActorView || lastEditedByActorView) ? (
+            <div className="mb-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+              {createdByActorView ? (
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span>{t("agentCreated")}</span>
+                  <AgentActorIdentity actor={createdByActorView} />
+                </span>
+              ) : null}
+              {lastEditedByActorView ? (
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span>{t("agentEdited")}</span>
+                  <AgentActorIdentity actor={lastEditedByActorView} />
+                </span>
+              ) : null}
+            </div>
+          ) : null}
           <div
             className={cn(
               "flex flex-col",

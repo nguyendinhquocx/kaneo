@@ -1,0 +1,499 @@
+import { createHash } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { beforeEach, describe, expect, it } from "vitest";
+import db, { schema } from "../../apps/api/src/database";
+import { createApp } from "../../apps/api/src/index";
+import { mockAuthenticatedSession } from "./helpers/auth";
+import { resetTestDatabase } from "./helpers/database";
+import {
+  bindDelegationParent,
+  claimDelegationGrant,
+  createDelegationTask,
+  delegatedRequest,
+  parentDelegationAction,
+  prepareDelegationGrant,
+  seedDelegationPresence,
+  seedDelegationPrincipal,
+  seedDelegationWorld,
+} from "./helpers/delegation";
+
+// SPEC-2026-12-06 T4: recipient authorization at enqueue and claim,
+// hidden-source fencing, sender-self, and protocol-version gating.
+describe("API integration: session message recipient scope", () => {
+  beforeEach(async () => {
+    await resetTestDatabase();
+  });
+
+  async function setupScope() {
+    const world = await seedDelegationWorld();
+    const { app } = createApp();
+    const parentTask = await createDelegationTask({
+      projectId: world.project.id,
+      title: "Root",
+      columnId: world.columns.todo.id,
+    });
+    const childA = await createDelegationTask({
+      projectId: world.project.id,
+      title: "Child A",
+      parentTaskId: parentTask.id,
+      columnId: world.columns.todo.id,
+    });
+    const childB = await createDelegationTask({
+      projectId: world.project.id,
+      title: "Child B",
+      parentTaskId: parentTask.id,
+      columnId: world.columns.todo.id,
+    });
+    const parent = await bindDelegationParent({
+      app,
+      world,
+      taskId: parentTask.id,
+    });
+    return { world, app, parentTask, childA, childB, parent };
+  }
+
+  async function seedRecipient(
+    setup: Awaited<ReturnType<typeof setupScope>>,
+    sessionId: string,
+    version: number,
+  ) {
+    const principal = await seedDelegationPrincipal(setup.world.user.id);
+    await seedDelegationPresence({
+      sessionId,
+      agentPrincipalId: principal.id,
+      commentDeliveryVersion: version,
+      title: sessionId,
+    });
+    return principal;
+  }
+
+  const commentWithMention = async (
+    setup: Awaited<ReturnType<typeof setupScope>>,
+    input: {
+      taskId: string;
+      key: string;
+      recipients: string[];
+      content?: string;
+      agentHidden?: boolean;
+    },
+  ) => {
+    mockAuthenticatedSession(setup.world.user);
+    return setup.app.request("/api/activity/comment", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        taskId: input.taskId,
+        comment: input.content ?? "mention body",
+        clientActionKey: input.key,
+        agentHidden: input.agentHidden ?? false,
+        mentionSessionIds: input.recipients,
+      }),
+    });
+  };
+
+  it("creates no outbox rows without an explicit mention", async () => {
+    const setup = await setupScope();
+    await seedRecipient(setup, "recipient-1", 2);
+    mockAuthenticatedSession(setup.world.user);
+    const res = await setup.app.request("/api/activity/comment", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        taskId: setup.parentTask.id,
+        comment: "ordinary comment, no mention",
+        clientActionKey: "plain-1",
+      }),
+    });
+    expect(res.status).toBe(200);
+    expect(await db.select().from(schema.agentSessionMessageTable)).toHaveLength(0);
+  });
+
+  it("rejects v1 recipients and hidden comments fail-closed", async () => {
+    const setup = await setupScope();
+    await seedRecipient(setup, "recipient-v1", 1);
+    const v1 = await commentWithMention(setup, {
+      taskId: setup.parentTask.id,
+      key: "v1-1",
+      recipients: ["recipient-v1"],
+    });
+    expect(v1.status).toBe(403);
+
+    await seedRecipient(setup, "recipient-1", 2);
+    const hidden = await commentWithMention(setup, {
+      taskId: setup.parentTask.id,
+      key: "hidden-1",
+      recipients: ["recipient-1"],
+      agentHidden: true,
+    });
+    expect(hidden.status).toBe(400);
+    expect(await db.select().from(schema.agentSessionMessageTable)).toHaveLength(0);
+  });
+
+  it("claim returns the bounded payload only to the selected session", async () => {
+    const setup = await setupScope();
+    await seedRecipient(setup, "recipient-1", 2);
+    const created = await commentWithMention(setup, {
+      taskId: setup.childA.id,
+      key: "claim-1",
+      recipients: ["recipient-1"],
+      content: "please review the subtask",
+    });
+    expect(created.status).toBe(200);
+    const body = (await created.json()) as { id: string };
+
+    mockAuthenticatedSession(setup.world.user);
+    const wrong = await setup.app.request(
+      "/api/agent-session/session-messages/claim",
+      { headers: { "X-Kaneo-Pi-Session-Id": "someone-else" } },
+    );
+    expect(((await wrong.json()) as { message: unknown }).message).toBeNull();
+
+    const right = await setup.app.request(
+      "/api/agent-session/session-messages/claim",
+      { headers: { "X-Kaneo-Pi-Session-Id": "recipient-1" } },
+    );
+    const claimed = (await right.json()) as {
+      message: { commentId: string; content: string; taskId: string } | null;
+    };
+    expect(claimed.message?.commentId).toBe(body.id);
+    expect(claimed.message?.content).toContain("please review");
+    expect(claimed.message?.taskId).toBe(setup.childA.id);
+  });
+
+  it("edited source before claim goes stale with no payload", async () => {
+    const setup = await setupScope();
+    await seedRecipient(setup, "recipient-1", 2);
+    const created = await commentWithMention(setup, {
+      taskId: setup.parentTask.id,
+      key: "edit-1",
+      recipients: ["recipient-1"],
+    });
+    const body = (await created.json()) as { id: string };
+
+    mockAuthenticatedSession(setup.world.user);
+    const edit = await setup.app.request("/api/activity/comment", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        activityId: body.id,
+        comment: "edited body after enqueue",
+      }),
+    });
+    expect(edit.status).toBe(200);
+
+    const claim = await setup.app.request(
+      "/api/agent-session/session-messages/claim",
+      { headers: { "X-Kaneo-Pi-Session-Id": "recipient-1" } },
+    );
+    expect(((await claim.json()) as { message: unknown }).message).toBeNull();
+    const [row] = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .where(eq(schema.agentSessionMessageTable.commentId, body.id));
+    expect(row?.state).toBe("stale");
+  });
+
+  it("delegated recipient: sibling mention denied, parent-root mention delivered via capability", async () => {
+    const setup = await setupScope();
+    const childPrincipal = await seedDelegationPrincipal(setup.world.user.id);
+    await seedDelegationPresence({
+      sessionId: "delegated-child",
+      agentPrincipalId: childPrincipal.id,
+      commentDeliveryVersion: 2,
+    });
+    const prepared = await prepareDelegationGrant({
+      app: setup.app,
+      world: setup.world,
+      parent: setup.parent,
+      rootTaskId: setup.childA.id,
+      targetSessionId: "delegated-child",
+    });
+    const { inviteToken } = (await prepared.json()) as { inviteToken: string };
+    const claimedRes = await claimDelegationGrant({
+      app: setup.app,
+      world: setup.world,
+      inviteToken,
+      sessionId: "delegated-child",
+    });
+    const claimed = (await claimedRes.json()) as { capabilityToken: string };
+
+    const sibling = await commentWithMention(setup, {
+      taskId: setup.childB.id,
+      key: "sibling-1",
+      recipients: ["delegated-child"],
+    });
+    expect(sibling.status).toBe(403);
+
+    const parentMention = await commentWithMention(setup, {
+      taskId: setup.parentTask.id,
+      key: "parent-1",
+      recipients: ["delegated-child"],
+      content: "parent note for child",
+    });
+    expect(parentMention.status).toBe(200);
+
+    const claim = await delegatedRequest({
+      app: setup.app,
+      world: setup.world,
+      path: "/api/agent-session/session-messages/claim",
+      token: claimed.capabilityToken,
+      sessionId: "delegated-child",
+      method: "GET",
+    });
+    expect(claim.status).toBe(200);
+    const body = (await claim.json()) as {
+      message: { content: string } | null;
+    };
+    expect(body.message?.content).toContain("parent note");
+  });
+
+  it("claim with a different credential fingerprint than enqueue fails without payload", async () => {
+    const setup = await setupScope();
+    await seedRecipient(setup, "recipient-1", 2);
+    const childPrincipal = await seedDelegationPrincipal(setup.world.user.id);
+    await seedDelegationPresence({
+      sessionId: "delegated-child",
+      agentPrincipalId: childPrincipal.id,
+      commentDeliveryVersion: 2,
+    });
+    const prepared = await prepareDelegationGrant({
+      app: setup.app,
+      world: setup.world,
+      parent: setup.parent,
+      rootTaskId: setup.childA.id,
+      targetSessionId: "delegated-child",
+    });
+    const { inviteToken } = (await prepared.json()) as { inviteToken: string };
+    const claimedRes = await claimDelegationGrant({
+      app: setup.app,
+      world: setup.world,
+      inviteToken,
+      sessionId: "delegated-child",
+    });
+    const claimed = (await claimedRes.json()) as { capabilityToken: string };
+    const sent = await delegatedRequest({
+      app: setup.app,
+      world: setup.world,
+      path: "/api/agent-session/delegations/me/comment",
+      token: claimed.capabilityToken,
+      sessionId: "delegated-child",
+      method: "POST",
+      body: {
+        taskId: setup.childA.id,
+        content: "fingerprint-bound mention",
+        mentionSessionIds: ["recipient-1"],
+        clientActionKey: "fp-1",
+      },
+    });
+    expect(sent.status).toBe(200);
+    const [row] = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .where(eq(schema.agentSessionMessageTable.recipientSessionId, "recipient-1"));
+    expect(row?.credentialFingerprint).toContain("delegated:");
+    const rawKey = "recipient-claim-key";
+    const hashed = createHash("sha256")
+      .update(rawKey)
+      .digest("base64")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+    await db.insert(schema.apikeyTable).values({
+      id: "recipient-key-1",
+      key: hashed,
+      referenceId: setup.world.user.id,
+      userId: setup.world.user.id,
+      enabled: true,
+      permissions: JSON.stringify({ task: ["read", "update"] }),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const claim = await setup.app.request("/api/agent-session/session-messages/claim", {
+      headers: {
+        authorization: `Bearer ${rawKey}`,
+        "X-Kaneo-Pi-Session-Id": "recipient-1",
+      },
+    });
+    expect(claim.status).toBe(403);
+    const [after] = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .where(eq(schema.agentSessionMessageTable.id, row!.id));
+    expect(after?.state).toBe("queued");
+  });
+
+  it("ancestor hidden before claim returns no payload and marks stale", async () => {
+    const setup = await setupScope();
+    await seedRecipient(setup, "recipient-1", 2);
+    const grandchild = await createDelegationTask({
+      projectId: setup.world.project.id,
+      title: "Grandchild",
+      parentTaskId: setup.childA.id,
+      columnId: setup.world.columns.todo.id,
+    });
+    const created = await commentWithMention(setup, {
+      taskId: grandchild.id,
+      key: "hidden-ancestry-1",
+      recipients: ["recipient-1"],
+    });
+    expect(created.status).toBe(200);
+    const body = (await created.json()) as { id: string };
+    await db
+      .update(schema.taskTable)
+      .set({ agentHidden: true })
+      .where(eq(schema.taskTable.id, setup.childA.id));
+    mockAuthenticatedSession(setup.world.user);
+    const claim = await setup.app.request("/api/agent-session/session-messages/claim", {
+      headers: { "X-Kaneo-Pi-Session-Id": "recipient-1" },
+    });
+    expect(((await claim.json()) as { message: unknown }).message).toBeNull();
+    const [row] = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .where(eq(schema.agentSessionMessageTable.commentId, body.id));
+    expect(row?.state).toBe("stale");
+  });
+
+  async function setupDelegatedMention() {
+    const setup = await setupScope();
+    const childPrincipal = await seedDelegationPrincipal(setup.world.user.id);
+    await seedDelegationPresence({
+      sessionId: "delegated-child",
+      agentPrincipalId: childPrincipal.id,
+      commentDeliveryVersion: 2,
+    });
+    const prepared = await prepareDelegationGrant({
+      app: setup.app,
+      world: setup.world,
+      parent: setup.parent,
+      rootTaskId: setup.childA.id,
+      targetSessionId: "delegated-child",
+    });
+    const { inviteToken, grantId } = (await prepared.json()) as {
+      inviteToken: string;
+      grantId: string;
+    };
+    const claimedRes = await claimDelegationGrant({
+      app: setup.app,
+      world: setup.world,
+      inviteToken,
+      sessionId: "delegated-child",
+    });
+    const claimed = (await claimedRes.json()) as { capabilityToken: string };
+    return { ...setup, grantId, capabilityToken: claimed.capabilityToken };
+  }
+
+  it("invalidation before claim commit: revoke first -> no payload, row stale", async () => {
+    const setup = await setupDelegatedMention();
+    const created = await commentWithMention(setup, {
+      taskId: setup.childA.id,
+      key: "race-revoke-first",
+      recipients: ["delegated-child"],
+    });
+    expect(created.status).toBe(200);
+    const body = (await created.json()) as { id: string };
+    const revoked = await parentDelegationAction({
+      app: setup.app,
+      world: setup.world,
+      parent: setup.parent,
+      path: "/api/agent-session/delegations/revoke",
+      grantId: setup.grantId,
+    });
+    expect(revoked.status).toBe(200);
+    const claim = await delegatedRequest({
+      app: setup.app,
+      world: setup.world,
+      path: "/api/agent-session/session-messages/claim",
+      token: setup.capabilityToken,
+      sessionId: "delegated-child",
+      method: "GET",
+    });
+    expect([401, 403, 409]).toContain(claim.status);
+    const [row] = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .where(eq(schema.agentSessionMessageTable.commentId, body.id));
+    expect(row?.state).toBe("stale");
+  });
+
+  it("claim commit before invalidation: payload returned, revoke -> unknown, late ack cannot upgrade", async () => {
+    const setup = await setupDelegatedMention();
+    const created = await commentWithMention(setup, {
+      taskId: setup.childA.id,
+      key: "race-claim-first",
+      recipients: ["delegated-child"],
+      content: "claim first payload",
+    });
+    expect(created.status).toBe(200);
+    const body = (await created.json()) as { id: string };
+    const claim = await delegatedRequest({
+      app: setup.app,
+      world: setup.world,
+      path: "/api/agent-session/session-messages/claim",
+      token: setup.capabilityToken,
+      sessionId: "delegated-child",
+      method: "GET",
+    });
+    expect(claim.status).toBe(200);
+    const claimed = (await claim.json()) as {
+      message: { messageId: string; content: string } | null;
+    };
+    expect(claimed.message?.content).toContain("claim first payload");
+    const messageId = claimed.message!.messageId;
+    const revoked = await parentDelegationAction({
+      app: setup.app,
+      world: setup.world,
+      parent: setup.parent,
+      path: "/api/agent-session/delegations/revoke",
+      grantId: setup.grantId,
+    });
+    expect(revoked.status).toBe(200);
+    const [afterRevoke] = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .where(eq(schema.agentSessionMessageTable.commentId, body.id));
+    expect(afterRevoke?.state).toBe("unknown");
+    mockAuthenticatedSession(setup.world.user);
+    const lateAck = await setup.app.request(
+      "/api/agent-session/session-messages/ack",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "X-Kaneo-Pi-Session-Id": "delegated-child",
+        },
+        body: JSON.stringify({ messageId, outcome: "enqueued" }),
+      },
+    );
+    // Owner-key ack after revoke is guard-blocked (403); either way the
+    // terminal unknown receipt must not be upgraded by the late ack.
+    expect([200, 403]).toContain(lateAck.status);
+    const [finalRow] = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .where(eq(schema.agentSessionMessageTable.commentId, body.id));
+    expect(finalRow?.state).toBe("unknown");
+  });
+
+  it("receipt history is reloadable by comment id", async () => {
+    const setup = await setupScope();
+    await seedRecipient(setup, "recipient-1", 2);
+    const created = await commentWithMention(setup, {
+      taskId: setup.parentTask.id,
+      key: "history-1",
+      recipients: ["recipient-1"],
+    });
+    const body = (await created.json()) as { id: string };
+    mockAuthenticatedSession(setup.world.user);
+    const history = await setup.app.request(
+      `/api/agent-session/session-messages/by-comment/${body.id}`,
+    );
+    expect(history.status).toBe(200);
+    const data = (await history.json()) as {
+      attempts: Array<{ state: string; recipientSessionId: string }>;
+    };
+    expect(data.attempts).toHaveLength(1);
+    expect(data.attempts[0]?.state).toBe("queued");
+    expect(data.attempts[0]?.recipientSessionId).toBe("recipient-1");
+  });
+});

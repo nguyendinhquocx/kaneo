@@ -16,6 +16,7 @@ import { toast } from "@/lib/toast";
 import type Task from "@/types/task";
 import SubtaskAssigneePopover from "./subtask-assignee-popover";
 import SubtaskStatusPopover from "./subtask-status-popover";
+import AgentAssignmentIndicator from "./agent-assignment-indicator";
 import WorkMarkerCountList from "./work-marker-counts";
 import WorkMarkerPicker from "./work-marker-picker";
 
@@ -34,6 +35,9 @@ type SubtaskRowProps = {
   assignee: {
     user?: { image?: string | null; name?: string | null } | null;
   } | null;
+  // SPEC-2026-12-06 T5: exact-root delegation chip (dot + session title
+  // only in the compact row; full state lives in task details).
+  delegation?: { title: string; host: string; online: boolean };
   onToggleComplete: () => void;
   onNavigate: () => void;
   onDeleteClick: () => void;
@@ -52,6 +56,7 @@ export default function SubtaskRow({
   canEdit,
   selectionRadius,
   assignee,
+  delegation,
   onToggleComplete,
   onNavigate,
   onDeleteClick,
@@ -240,6 +245,12 @@ export default function SubtaskRow({
                       >
                         <EyeOff className="size-3.5" aria-hidden="true" />
                       </span>
+                    ) : null}
+                    {delegation ? (
+                      <AgentAssignmentIndicator
+                        assignment={delegation}
+                        className="shrink-0"
+                      />
                     ) : null}
                     <WorkMarkerCountList counts={task.workMarkerCounts} />
                     {canEdit ? (

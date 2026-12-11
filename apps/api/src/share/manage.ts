@@ -5,11 +5,11 @@ import { HTTPException } from "hono/http-exception";
 import { describeRoute, resolver, validator } from "hono-openapi";
 import * as v from "valibot";
 import db, { schema } from "../database";
+import { isProjectAgentControlled } from "../project/controllers/public-project-dto";
 import {
   isCommentEffectivelyAgentHidden,
   isTaskEffectivelyAgentHidden,
 } from "../task/agent-hidden-visibility";
-import { isProjectAgentControlled } from "../project/controllers/public-project-dto";
 import { requireWorkspacePermission } from "../utils/require-workspace-permission";
 import {
   isSharePermission,
@@ -195,10 +195,22 @@ const shareManage = new Hono<{
         ]),
         resourceId: v.string(),
         permission: v.picklist(["view", "edit", "full"]),
+        // SPEC-2026-12-06 T5: optional bounded TTL for view links. Omitted
+        // preserves the legacy no-expiry browser behavior; edit/full keep
+        // their fixed TTL and reject the field.
+        expiresInDays: v.optional(
+          v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(30)),
+        ),
       }),
     ),
     async (c) => {
-      const { resourceType, resourceId, permission } = c.req.valid("json");
+      const { resourceType, resourceId, permission, expiresInDays } =
+        c.req.valid("json");
+      if (expiresInDays !== undefined && permission !== "view") {
+        throw new HTTPException(400, {
+          message: "expiresInDays is only supported for view links",
+        });
+      }
       const userId = c.get("userId");
 
       if (
@@ -270,10 +282,7 @@ const shareManage = new Hono<{
       // hidden comments can never get a direct bearer link — their bearer
       // projection would 404 anyway. Project/parent links keep working and
       // simply filter the hidden content at read time.
-      if (
-        resourceType === "task" ||
-        resourceType === "task_description"
-      ) {
+      if (resourceType === "task" || resourceType === "task_description") {
         if (await isTaskEffectivelyAgentHidden(resourceId)) {
           throw new HTTPException(404, { message: "Resource not found" });
         }
@@ -305,7 +314,9 @@ const shareManage = new Hono<{
       const expiresAt =
         permission === "edit" || permission === "full"
           ? new Date(Date.now() + EDIT_LINK_TTL_DAYS * 24 * 60 * 60 * 1000)
-          : null;
+          : expiresInDays !== undefined
+            ? new Date(Date.now() + expiresInDays * 24 * 60 * 60 * 1000)
+            : null;
 
       const created = await db
         .insert(schema.shareLinkTable)
@@ -486,8 +497,25 @@ const shareManage = new Hono<{
       },
     }),
     validator("param", v.object({ id: v.string() })),
+    validator(
+      "query",
+      v.object({
+        // SPEC-2026-12-06 T5: optional exact-scope fence for agent revoke.
+        // When present, the link must match resourceType/resourceId/
+        // permission exactly or the revoke fails with a generic 404 and
+        // mutates nothing. Browser callers omit it (legacy behavior).
+        resourceType: v.optional(v.string()),
+        resourceId: v.optional(v.string()),
+        permission: v.optional(v.string()),
+      }),
+    ),
     async (c) => {
       const { id } = c.req.valid("param");
+      const scope = c.req.valid("query");
+      const scoped =
+        scope.resourceType !== undefined ||
+        scope.resourceId !== undefined ||
+        scope.permission !== undefined;
 
       const [link] = await db
         .select()
@@ -506,6 +534,35 @@ const shareManage = new Hono<{
       await permissionMiddleware(c, async () => {});
       if (link.permission === "full") {
         await assertFullLinkAdmin(c.get("userId"), link.workspaceId);
+      }
+
+      if (scoped) {
+        // Atomic exact-scope check under the link row lock: a mismatched
+        // scope (task/project/edit/full link) returns the generic 404 and
+        // the row is never mutated.
+        await db.transaction(async (tx) => {
+          const [locked] = await tx
+            .select()
+            .from(schema.shareLinkTable)
+            .where(eq(schema.shareLinkTable.id, id))
+            .for("update")
+            .limit(1);
+          if (
+            !locked ||
+            locked.resourceType !== scope.resourceType ||
+            locked.resourceId !== scope.resourceId ||
+            locked.permission !== scope.permission
+          ) {
+            throw new HTTPException(404, {
+              message: "Share link not found",
+            });
+          }
+          await tx
+            .update(schema.shareLinkTable)
+            .set({ revokedAt: new Date() })
+            .where(eq(schema.shareLinkTable.id, id));
+        });
+        return c.json({ success: true });
       }
 
       await db

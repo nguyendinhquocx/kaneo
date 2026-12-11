@@ -14,6 +14,7 @@ function useCreateComment() {
       comment: string;
       agentHidden?: boolean;
       clientActionKey?: string;
+      mentionSessionIds?: string[];
     }) => {
       const capability = getShareCapability();
       if (capability) {

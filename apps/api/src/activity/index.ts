@@ -19,6 +19,7 @@ import {
   requestActorIsAgent,
 } from "../execution/phase-progress";
 import { activitySchema } from "../schemas";
+import { extractAssetIds } from "../storage/cleanup-assets";
 import { requireWorkspacePermission } from "../utils/require-workspace-permission";
 import { workspaceAccess } from "../utils/workspace-access-middleware";
 import createActivity from "./controllers/create-activity";
@@ -31,6 +32,9 @@ const activity = new Hono<{
   Variables: {
     userId: string;
     apiKey?: { id: string };
+    piSessionId?: string | null;
+    authMode?: string;
+    delegation?: unknown;
   };
 }>()
   .get(
@@ -132,6 +136,12 @@ const activity = new Hono<{
         clientActionKey: v.optional(
           v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
         ),
+        mentionSessionIds: v.optional(
+          v.pipe(
+            v.array(v.pipe(v.string(), v.minLength(1), v.maxLength(200))),
+            v.maxLength(20),
+          ),
+        ),
       }),
     ),
     async (c, next) => {
@@ -139,6 +149,7 @@ const activity = new Hono<{
       const actorIsAgent = requestActorIsAgent(c);
       const body = c.req.valid("json");
       if (!userId || actorIsAgent || !body.clientActionKey) return next();
+      const mentionIds = [...new Set(body.mentionSessionIds ?? [])];
       const resolution = await resolveOwnerMutationReceipt(db, {
         actorUserId: userId,
         operation: OWNER_OPERATION_COMMENT_CREATE,
@@ -147,6 +158,12 @@ const activity = new Hono<{
           taskId: body.taskId,
           content: body.comment,
           agentHidden: body.agentHidden === true,
+          ...(mentionIds.length > 0
+            ? {
+                mentionSessionIds: mentionIds,
+                attachmentIds: [...extractAssetIds(body.comment)].sort(),
+              }
+            : {}),
         }),
       });
       // The workspace-access middleware below queries the parent task. Check
@@ -161,7 +178,8 @@ const activity = new Hono<{
     phaseCardTaskGuard("body", "taskId"),
     requireWorkspacePermission({ task: ["update"] }),
     async (c) => {
-      const { taskId, comment, agentHidden, clientActionKey } = c.req.valid("json");
+      const { taskId, comment, agentHidden, clientActionKey, mentionSessionIds } =
+        c.req.valid("json");
       const userId = c.get("userId");
       const actorIsAgent = requestActorIsAgent(c);
       const newComment = await createComment(
@@ -172,6 +190,13 @@ const activity = new Hono<{
         {
           agentHidden: actorIsAgent ? false : agentHidden,
           clientActionKey: actorIsAgent ? undefined : clientActionKey,
+          mentionSessionIds,
+          senderSessionId:
+            (c.get("piSessionId") as string | null | undefined) ?? null,
+          credentialFingerprint: c.get("apiKey")?.id
+            ? `apikey:${c.get("apiKey")!.id}`
+            : null,
+          authMode: c.get("apiKey") ? "x-api-key" : null,
         },
       );
 

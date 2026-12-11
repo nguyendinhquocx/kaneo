@@ -22,6 +22,20 @@ const {
   toastSuccessMock: vi.fn(),
 }));
 
+vi.mock("@/hooks/queries/agent-session/use-get-task-binding-status", () => ({
+  useGetTaskBindingStatus: () => ({ data: undefined }),
+}));
+vi.mock("@/hooks/queries/agent-session/use-session-messages", () => ({
+  useGetSessionMessageHistory: () => ({
+    data: undefined,
+    isError: false,
+    isFetching: false,
+    refetch: vi.fn(),
+  }),
+  useGetSessionMentionCandidates: () => ({ data: undefined }),
+  useGetTaskDelegations: () => ({ data: undefined }),
+  useGetChildTaskDelegations: () => ({ data: undefined }),
+}));
 vi.mock("@tanstack/react-query", () => ({
   useQueryClient: () => ({
     invalidateQueries: vi.fn(async () => {}),

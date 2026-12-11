@@ -1,5 +1,6 @@
 import { Readable } from "node:stream";
 import {
+  CopyObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
@@ -179,6 +180,19 @@ function getMaxImageUploadBytes() {
   return parsePositiveInt(
     process.env.S3_MAX_IMAGE_UPLOAD_BYTES,
     DEFAULT_MAX_IMAGE_UPLOAD_BYTES,
+  );
+}
+
+/** SPEC-2026-12-06 T4: shared upload size cap (document assets use the
+ * same S3_MAX_IMAGE_UPLOAD_BYTES configuration). */
+export function getMaxUploadBytes() {
+  return getMaxImageUploadBytes();
+}
+
+export function getPresignTtlSeconds() {
+  return parsePositiveInt(
+    process.env.S3_PRESIGN_TTL_SECONDS,
+    DEFAULT_PRESIGN_TTL_SECONDS,
   );
 }
 
@@ -435,6 +449,7 @@ export function assertTaskImageKeyMatchesContext(
 export async function getPrivateObjectMeta(key: string): Promise<{
   contentType: string | undefined;
   contentLength: number | undefined;
+  etag: string | undefined;
 }> {
   const config = getStorageConfig();
   const client = getClient(config);
@@ -447,6 +462,7 @@ export async function getPrivateObjectMeta(key: string): Promise<{
   return {
     contentType: response.ContentType,
     contentLength: response.ContentLength,
+    etag: response.ETag,
   };
 }
 
@@ -509,4 +525,107 @@ export async function deleteS3Object(key: string): Promise<void> {
       Key: key,
     }),
   );
+}
+
+// SPEC-2026-12-06 T4: immutable finalized keys live under a prefix no
+// upload-ticket route accepts (ticket keys are workspace/<ws>/content/...),
+// so a presigned PUT can never address finalized bytes.
+export function buildFinalizedContentObjectKey(
+  context: ContentAssetUploadContext,
+) {
+  const extension = getFileExtension(context.filename);
+  const baseName = sanitizePathSegment(
+    context.filename.replace(/\.[^/.]+$/, "") || "file",
+  ).slice(0, 64);
+  const suffix = `${Date.now()}-${createId()}`;
+  const rawKey = [
+    "workspace",
+    sanitizePathSegment(context.workspaceId),
+    "finalized",
+    sanitizePathSegment(context.ownerType),
+    sanitizePathSegment(context.ownerId),
+    extension ? `${baseName}-${suffix}.${extension}` : `${baseName}-${suffix}`,
+  ].join("/");
+  return applyKeyPrefix(getStorageConfig().keyPrefix, rawKey);
+}
+
+/**
+ * Conditional server-side copy of exactly the ETag observed by HEAD.
+ * Fails when the source changed since (CopySourceIfMatch) or the provider
+ * cannot honor it — callers fail closed. An ABA rewrite returning to the
+ * same ETag is undetectable by construction; only the immutable
+ * destination (re-validated by the caller) is ever published.
+ */
+export async function copyPrivateObjectConditional(
+  sourceKey: string,
+  destKey: string,
+  sourceEtag: string,
+): Promise<void> {
+  const config = getStorageConfig();
+  const client = getClient(config);
+  await client.send(
+    new CopyObjectCommand({
+      Bucket: config.bucket,
+      Key: destKey,
+      CopySource: `${config.bucket}/${sourceKey
+        .split("/")
+        .map(encodeURIComponent)
+        .join("/")}`,
+      CopySourceIfMatch: sourceEtag,
+    }),
+  );
+}
+
+function asciiAt(bytes: Uint8Array, offset: number, length: number): string {
+  return String.fromCharCode(...bytes.subarray(offset, offset + length));
+}
+
+function hasContainerBrand(bytes: Uint8Array, brands: string[]): boolean {
+  if (asciiAt(bytes, 4, 4) !== "ftyp") return false;
+  for (let offset = 8; offset + 4 <= bytes.length; offset += 4) {
+    if (brands.includes(asciiAt(bytes, offset, 4))) return true;
+  }
+  return false;
+}
+
+function hasPngSignature(bytes: Uint8Array): boolean {
+  return [137, 80, 78, 71, 13, 10, 26, 10].every(
+    (value, index) => bytes[index] === value,
+  );
+}
+
+/** Magic-byte check for declared image types (moved from share/full-write
+ * so the authenticated document finalizer shares one implementation). */
+export function hasValidImageSignature(
+  contentType: string,
+  bytes: Uint8Array,
+): boolean {
+  switch (contentType) {
+    case "image/png":
+    case "image/apng":
+      return hasPngSignature(bytes);
+    case "image/jpeg":
+    case "image/jpg":
+      return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    case "image/gif":
+      return ["GIF87a", "GIF89a"].includes(asciiAt(bytes, 0, 6));
+    case "image/webp":
+      return asciiAt(bytes, 0, 4) === "RIFF" && asciiAt(bytes, 8, 4) === "WEBP";
+    case "image/avif":
+      return hasContainerBrand(bytes, ["avif", "avis"]);
+    case "image/heic":
+      return hasContainerBrand(bytes, ["heic", "heix", "hevc", "hevx"]);
+    case "image/heif":
+      return hasContainerBrand(bytes, [
+        "heif",
+        "heim",
+        "heis",
+        "hevc",
+        "hevx",
+        "mif1",
+        "msf1",
+      ]);
+    default:
+      return false;
+  }
 }

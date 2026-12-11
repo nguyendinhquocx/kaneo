@@ -5,6 +5,8 @@ import { format } from "date-fns";
 import { Calendar, CalendarClock, CalendarX } from "lucide-react";
 import { type CSSProperties, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { getShareCapability } from "@/components/share/share-capability";
+import AgentAssignmentIndicator from "@/components/task/agent-assignment-indicator";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -28,16 +30,22 @@ import queryClient from "@/query-client";
 import useBacklogBulkSelectionStore from "@/store/backlog-bulk-selection";
 import useProjectStore from "@/store/project";
 import { useUserPreferencesStore } from "@/store/user-preferences";
-import type Task from "@/types/task";
+import type { ProjectBoardTask } from "@/types/project";
 import TaskCardContextMenuContent from "../kanban-board/task-card-context-menu/task-card-context-menu-content";
 import TaskCardLabels from "../kanban-board/task-labels";
 import { ContextMenu, ContextMenuTrigger } from "../ui/context-menu";
 
 type BacklogTaskRowProps = {
-  task: Task;
+  task: ProjectBoardTask;
+  // SPEC-2026-12-06 T1: project-scoped display preference resolved by the
+  // backlog route; share/public callers never pass it (default off).
+  showAgentAssignments?: boolean;
 };
 
-export default function BacklogTaskRow({ task }: BacklogTaskRowProps) {
+export default function BacklogTaskRow({
+  task,
+  showAgentAssignments = false,
+}: BacklogTaskRowProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const {
@@ -65,6 +73,9 @@ export default function BacklogTaskRow({ task }: BacklogTaskRowProps) {
   const isTaskSelected = isSelected(task.id);
   const isTaskFocused = isFocused(task.id);
 
+  const isShareSurface = Boolean(getShareCapability());
+  const showAgentAssignment =
+    !isShareSurface && showAgentAssignments && Boolean(task.agentAssignment);
   const { data: workspaceUsers } = useGetActiveWorkspaceUsers(
     workspace?.id ?? "",
   );
@@ -84,6 +95,12 @@ export default function BacklogTaskRow({ task }: BacklogTaskRowProps) {
   const handleClick = (e: React.MouseEvent) => {
     if (!project || !task) return;
     if (e.defaultPrevented) return;
+    // Indicator interactions (click/focus-toggle) never open the task.
+    if (
+      (e.target as HTMLElement).closest?.("[data-agent-assignment-indicator]")
+    ) {
+      return;
+    }
 
     if (e.metaKey || e.ctrlKey) {
       e.preventDefault();
@@ -108,6 +125,11 @@ export default function BacklogTaskRow({ task }: BacklogTaskRowProps) {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (
+      (e.target as HTMLElement).closest?.("[data-agent-assignment-indicator]")
+    ) {
+      return;
+    }
     if (e.key === "Enter") {
       handleClick(e as unknown as React.MouseEvent);
     }
@@ -147,7 +169,7 @@ export default function BacklogTaskRow({ task }: BacklogTaskRowProps) {
             onClick={handleClick}
             onKeyDown={handleKeyDown}
             className={cn(
-              "group relative flex items-center gap-3 px-4 py-1.5 transition-colors cursor-pointer",
+              "group relative flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1.5 transition-colors cursor-pointer sm:flex-nowrap sm:gap-3",
               isTaskSelected ? "bg-accent/45" : "hover:bg-accent/60",
             )}
             {...attributes}
@@ -164,7 +186,7 @@ export default function BacklogTaskRow({ task }: BacklogTaskRowProps) {
               </div>
             )}
 
-            <div className="flex-1 min-w-0 flex items-center gap-2">
+            <div className="basis-full min-w-0 flex-1 flex items-center gap-2 sm:basis-0">
               <div className="flex items-center gap-2 justify-between w-full">
                 <span className="text-sm text-foreground truncate">
                   {task.title}
@@ -192,6 +214,12 @@ export default function BacklogTaskRow({ task }: BacklogTaskRowProps) {
                   <Calendar className="w-3 h-3" />
                 )}
                 <span>{format(new Date(task.dueDate), "MMM d")}</span>
+              </div>
+            )}
+
+            {showAgentAssignment && task.agentAssignment && (
+              <div className="flex shrink-0 items-center gap-1 sm:ml-auto">
+                <AgentAssignmentIndicator assignment={task.agentAssignment} />
               </div>
             )}
 

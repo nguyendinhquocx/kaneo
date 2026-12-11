@@ -2,6 +2,10 @@ import { APIError } from "better-auth/api";
 import type { Context } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { auth } from "../auth";
+import {
+  isDelegatedToken,
+  resolveDelegatedCapability,
+} from "../agent-session/delegation-auth";
 import { verifyApiKey } from "./verify-api-key";
 
 function isAuthRejection(error: unknown) {
@@ -58,6 +62,29 @@ export async function authenticateApiRequest(c: Context): Promise<void> {
   const { token, malformed } = parseBearerToken(c.req.header("Authorization"));
   if (malformed) {
     throw new HTTPException(401, { message: "Unauthorized" });
+  }
+
+  // SPEC-2026-12-06 T2: delegated capability (opaque, Pi-session-bound).
+  // Checked before owner API keys so a delegated token can never fall back
+  // to account scope; the central guard in index.ts enforces grant scope.
+  const piSessionHeader = c.req.header("X-Kaneo-Pi-Session-Id")?.trim() || null;
+  c.set("piSessionId", piSessionHeader);
+  const delegatedCandidate =
+    token ?? c.req.header("x-api-key")?.trim() ?? null;
+  if (isDelegatedToken(delegatedCandidate)) {
+    const delegation = await resolveDelegatedCapability(
+      delegatedCandidate as string,
+      piSessionHeader,
+    );
+    c.set("userId", delegation.userId);
+    c.set("userEmail", "");
+    c.set("user", null);
+    c.set("session", null);
+    c.set("apiKey", undefined);
+    c.set("authMode", "delegated");
+    c.set("delegation", delegation);
+    c.set("piSessionId", delegation.sessionId);
+    return;
   }
 
   const apiKeyHeader = c.req.header("x-api-key")?.trim();

@@ -94,6 +94,91 @@ async function lockSessionIdentity(tx: BindingTransaction, sessionId: string) {
   );
 }
 
+// SPEC-2026-12-06 T1: parent unbind/rebind bulk-fences descendant grants
+// WITHOUT acquiring any child-session lock (lock order stays
+// root-session -> sorted project scopes -> task rows). Queued session
+// messages go stale; claimed rows (payload may have been returned) go
+// terminal unknown; enqueued/terminal receipts are preserved.
+async function fenceDelegationsForBinding(
+  tx: BindingTransaction,
+  binding: AgentSessionBinding,
+) {
+  const now = new Date();
+  const staleGrants = await tx
+    .update(schema.agentDelegationGrantTable)
+    .set({
+      status: "stale",
+      capabilityHash: null,
+      inviteHash: null,
+      generation: sql`${schema.agentDelegationGrantTable.generation} + 1`,
+      revision: sql`${schema.agentDelegationGrantTable.revision} + 1`,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(schema.agentDelegationGrantTable.parentBindingId, binding.id),
+        or(
+          eq(schema.agentDelegationGrantTable.status, "prepared"),
+          eq(schema.agentDelegationGrantTable.status, "active"),
+          eq(schema.agentDelegationGrantTable.status, "ready_for_review"),
+        ),
+      ),
+    )
+    .returning({ id: schema.agentDelegationGrantTable.id });
+  await tx
+    .update(schema.agentSessionMessageTable)
+    .set({ state: "stale", updatedAt: now })
+    .where(
+      and(
+        eq(schema.agentSessionMessageTable.sourceBindingId, binding.id),
+        eq(schema.agentSessionMessageTable.state, "queued"),
+      ),
+    );
+  await tx
+    .update(schema.agentSessionMessageTable)
+    .set({ state: "unknown", updatedAt: now })
+    .where(
+      and(
+        eq(schema.agentSessionMessageTable.sourceBindingId, binding.id),
+        eq(schema.agentSessionMessageTable.state, "claimed"),
+      ),
+    );
+  return staleGrants.length;
+}
+
+// Binding <-> grant exclusivity, checked under the session identity lock:
+// a session holding a live grant (claimed, or reserved by an unexpired
+// prepared invite) cannot take a binding until the grant is released.
+async function assertSessionHasNoDelegationGrant(
+  tx: BindingTransaction,
+  sessionId: string,
+) {
+  const now = new Date();
+  const [grant] = await tx
+    .select({ id: schema.agentDelegationGrantTable.id })
+    .from(schema.agentDelegationGrantTable)
+    .where(
+      or(
+        and(
+          eq(schema.agentDelegationGrantTable.claimedSessionId, sessionId),
+          sql`${schema.agentDelegationGrantTable.releasedAt} IS NULL`,
+        ),
+        and(
+          eq(schema.agentDelegationGrantTable.targetSessionId, sessionId),
+          eq(schema.agentDelegationGrantTable.status, "prepared"),
+          sql`${schema.agentDelegationGrantTable.inviteExpiresAt} > ${now}`,
+        ),
+      ),
+    )
+    .limit(1);
+  if (grant) {
+    throw new HTTPException(409, {
+      message:
+        "session holds a delegation grant; revoke/release it before binding",
+    });
+  }
+}
+
 async function assertWebBindTargetOwnership(
   tx: BindingTransaction,
   input: {
@@ -207,6 +292,7 @@ export async function bindAgentSession(input: {
     // task rows (otherwise it can deadlock with a relation writer that locks
     // two endpoints in the opposite order).
     await lockSessionIdentity(tx, input.sessionId);
+    await assertSessionHasNoDelegationGrant(tx, input.sessionId);
     const initialCandidates = await tx
       .select()
       .from(schema.agentSessionBindingTable)
@@ -309,6 +395,9 @@ export async function bindAgentSession(input: {
             eq(schema.agentSessionDeliveryTable.state, "claimed"),
           ),
         );
+      // SPEC-2026-12-06 T1: rebind fences descendant grants in bulk (no
+      // child-session locks) before the prior binding is revoked.
+      await fenceDelegationsForBinding(tx, prior);
       await tx
         .update(schema.agentSessionBindingTable)
         .set({
@@ -353,6 +442,42 @@ export async function bindAgentSession(input: {
       ) {
         throw new HTTPException(409, {
           message: "task tree overlaps an active agent-session binding",
+        });
+      }
+    }
+
+    // SPEC-2026-12-06 T1: a new binding tree must also stay disjoint from
+    // every live child-grant subtree in the project (the coordinator
+    // exception applies only to the binding that issued the grant, which
+    // is the pre-existing active binding checked above).
+    const nowForGrants = new Date();
+    const liveProjectGrants = await tx
+      .select()
+      .from(schema.agentDelegationGrantTable)
+      .where(
+        and(
+          eq(schema.agentDelegationGrantTable.projectId, lockedTask.projectId),
+          or(
+            eq(schema.agentDelegationGrantTable.status, "active"),
+            eq(schema.agentDelegationGrantTable.status, "ready_for_review"),
+            and(
+              eq(schema.agentDelegationGrantTable.status, "prepared"),
+              sql`${schema.agentDelegationGrantTable.inviteExpiresAt} > ${nowForGrants}`,
+            ),
+          ),
+        ),
+      );
+    for (const grant of liveProjectGrants) {
+      const grantScope = await resolveTaskSubtreeScope(
+        grant.rootTaskId,
+        grant.projectId,
+        tx,
+      );
+      if (
+        grantScope.tasks.some((candidate) => newScopeTaskIds.has(candidate.id))
+      ) {
+        throw new HTTPException(409, {
+          message: "task tree overlaps an active delegation grant",
         });
       }
     }
@@ -485,6 +610,7 @@ export async function unbindAgentSession(input: {
   );
   await db.transaction(async (tx) => {
     await lockSessionIdentity(tx, input.sessionId);
+    await lockBindingProjectScope(tx, [binding.projectId]);
     await lockBindingIdentity(tx, binding, input.sessionId, input.generation);
     await tx
       .update(schema.agentSessionDeliveryTable)
@@ -504,6 +630,7 @@ export async function unbindAgentSession(input: {
           eq(schema.agentSessionDeliveryTable.state, "claimed"),
         ),
       );
+    await fenceDelegationsForBinding(tx, binding);
     const [revoked] = await tx
       .update(schema.agentSessionBindingTable)
       .set({
@@ -614,8 +741,11 @@ async function loadScopedBinding(input: {
 // Resolve the one active binding whose root is this card or a current
 // same-project subtask ancestor. Bindings own their whole live subtree, so a
 // child comment/status lookup routes to its root Pi session without a picker.
-export async function findActiveBindingForTask(taskId: string) {
-  const [task] = await db
+export async function findActiveBindingForTask(
+  taskId: string,
+  executor: BindingExecutor = db,
+) {
+  const [task] = await executor
     .select({ projectId: schema.taskTable.projectId })
     .from(schema.taskTable)
     .where(eq(schema.taskTable.id, taskId))
@@ -629,7 +759,7 @@ export async function findActiveBindingForTask(taskId: string) {
     if (current.length === 0) return null;
     for (const id of current) visited.add(id);
 
-    const [binding] = await db
+    const [binding] = await executor
       .select()
       .from(schema.agentSessionBindingTable)
       .where(
@@ -642,7 +772,7 @@ export async function findActiveBindingForTask(taskId: string) {
       .limit(1);
     if (binding) return binding;
 
-    const parentEdges = await db
+    const parentEdges = await executor
       .select({ sourceTaskId: schema.taskRelationTable.sourceTaskId })
       .from(schema.taskRelationTable)
       .where(
@@ -655,7 +785,7 @@ export async function findActiveBindingForTask(taskId: string) {
       ...new Set(parentEdges.map((edge) => edge.sourceTaskId)),
     ];
     if (parentIds.length === 0) return null;
-    const sameProjectParents = await db
+    const sameProjectParents = await executor
       .select({ id: schema.taskTable.id })
       .from(schema.taskTable)
       .where(

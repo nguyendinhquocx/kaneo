@@ -24,6 +24,11 @@ import {
   clampSessionTitle,
 } from "../agent-session/agent-actor";
 import { fenceBindingForRunClaim } from "../agent-session/card-tools";
+import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
+import {
+  assertNoDelegatedWorkOverlap,
+  collectSubtreeTaskIds,
+} from "../agent-session/delegation-service";
 import db from "../database";
 import { isTaskEffectivelyAgentHidden } from "../task/agent-hidden-visibility";
 import {
@@ -1364,6 +1369,22 @@ export async function claimTaskRun(
   });
 
   const execute = async (tx: ExecutionTransaction) => {
+    // SPEC-2026-12-06 H1: standalone claims take the common project-scope
+    // prelude before concurrency/task locks so grant prepare (session ->
+    // project scope -> tasks) serializes with formal claim. Caller-owned
+    // transactions take the same prelude before invoking claimTaskRun:
+    // scheduled dispatch after its schedule lock (schedules.ts) and
+    // preapproved fallback before its schedule/task/run locks (below).
+    if (!transaction) {
+      const [claimTask] = await tx
+        .select({ projectId: taskTable.projectId })
+        .from(taskTable)
+        .where(eq(taskTable.id, taskId))
+        .limit(1);
+      if (claimTask) {
+        await lockBindingProjectScope(tx, [claimTask.projectId]);
+      }
+    }
     if (concurrencyKey) {
       if (!scheduleId) {
         throw new HTTPException(400, {
@@ -1398,6 +1419,25 @@ export async function claimTaskRun(
         throw new HTTPException(409, {
           message: "Idempotency-Key belongs to a different host binding",
         });
+      }
+      // SPEC-2026-12-06 T1: a live overlapping delegation grant fences every
+      // formal replay/recovery return — no run authority is handed back
+      // while delegated child work owns the scope. Scheduled callers treat
+      // this as transient (see schedules.ts delegated-work-active path).
+      {
+        const [existingTask] = await tx
+          .select({ projectId: taskTable.projectId })
+          .from(taskTable)
+          .where(eq(taskTable.id, existingRequest.taskId))
+          .limit(1);
+        if (existingTask) {
+          const existingSet = await collectSubtreeTaskIds(
+            tx,
+            existingRequest.taskId,
+            existingTask.projectId,
+          );
+          await assertNoDelegatedWorkOverlap(tx, existingSet);
+        }
       }
       // SPEC-kaneo-wavefix-v0-2 (T7): bounded recovery — an endlessly
       // recycling run must escalate to the parent instead of adopting
@@ -1472,7 +1512,26 @@ export async function claimTaskRun(
     // ad-hoc-delivery-in-flight; otherwise queued/claimed deliveries go
     // stale and the binding revokes with an incremented generation so the
     // old session cannot act after the run starts.
+    // SPEC-2026-12-06 T1: formal claim fails 409 delegated-work-active
+    // while an overlapping child grant is live; it never auto-revokes the
+    // grant or discards checkpoints. Scheduled dispatch converts this to
+    // a transient backoff retry of the same occurrence/request key.
+    {
+      const [claimedTaskRow] = await tx
+        .select({ projectId: taskTable.projectId })
+        .from(taskTable)
+        .where(eq(taskTable.id, taskId))
+        .limit(1);
+      if (claimedTaskRow) {
+        const claimSet = await collectSubtreeTaskIds(tx, taskId, claimedTaskRow.projectId);
+        await assertNoDelegatedWorkOverlap(tx, claimSet);
+      }
+    }
+
+    // Grant fence passed: now fence ad-hoc bindings (which bulk-stales
+    // any remaining descendant grants of disjoint subtrees, H2).
     await fenceBindingForRunClaim(tx, taskId);
+
 
     let taskContext: Awaited<ReturnType<typeof getTaskContext>>;
     try {
@@ -2247,7 +2306,39 @@ export async function advancePreapprovedFallback(input: {
     sourceRunId: input.sourceRunId,
     agentPrincipalId: input.agentPrincipalId,
   });
+  // SPEC-2026-12-06 H1: plain reads first (no locks) to learn the
+  // project/schedule, then the common project-scope prelude BEFORE any
+  // schedule/task/run row lock, so grant prepare and formal fallback
+  // serialize on the same advisory instead of racing past each other.
+  const [plainTask] = await db
+    .select({ projectId: taskTable.projectId })
+    .from(taskTable)
+    .where(eq(taskTable.id, input.taskId))
+    .limit(1);
+  const [plainSource] = await db
+    .select({ scheduleId: taskRunTable.scheduleId })
+    .from(taskRunTable)
+    .where(
+      and(
+        eq(taskRunTable.id, input.sourceRunId),
+        eq(taskRunTable.taskId, input.taskId),
+      ),
+    )
+    .limit(1);
+  let lockedSchedule: typeof executionScheduleTable.$inferSelect | undefined;
   const result = await db.transaction(async (tx) => {
+    if (plainTask) {
+      await lockBindingProjectScope(tx, [plainTask.projectId]);
+    }
+    if (plainSource?.scheduleId) {
+      const [scheduleRow] = await tx
+        .select()
+        .from(executionScheduleTable)
+        .where(eq(executionScheduleTable.id, plainSource.scheduleId))
+        .limit(1)
+        .for("update");
+      lockedSchedule = scheduleRow;
+    }
     await tx
       .select({ id: taskTable.id })
       .from(taskTable)
@@ -2315,11 +2406,16 @@ export async function advancePreapprovedFallback(input: {
         message: "Preapproved fallback requires a scheduled run",
       });
     }
-    const [schedule] = await tx
-      .select()
-      .from(executionScheduleTable)
-      .where(eq(executionScheduleTable.id, source.scheduleId))
-      .limit(1);
+    const schedule =
+      lockedSchedule ??
+      (
+        await tx
+          .select()
+          .from(executionScheduleTable)
+          .where(eq(executionScheduleTable.id, source.scheduleId))
+          .limit(1)
+          .for("update")
+      )[0];
     if (schedule?.fallbackMode !== "preapproved") {
       throw new HTTPException(409, {
         message: "The source schedule does not allow preapproved fallback",

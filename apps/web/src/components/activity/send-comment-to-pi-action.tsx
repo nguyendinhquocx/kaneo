@@ -12,6 +12,7 @@ import { useSendCommentToPi } from "@/hooks/mutations/agent-session/use-send-com
 import { useGetCommentDeliveryByComment } from "@/hooks/queries/agent-session/use-get-comment-delivery-by-comment";
 import { useGetCommentDeliveryStatus } from "@/hooks/queries/agent-session/use-get-comment-delivery-status";
 import { useGetTaskBindingStatus } from "@/hooks/queries/agent-session/use-get-task-binding-status";
+import { useGetSessionMessageHistory } from "@/hooks/queries/agent-session/use-session-messages";
 
 export default function SendCommentToPiAction({
   taskId,
@@ -43,6 +44,12 @@ export default function SendCommentToPiAction({
   const restoredDelivery = useGetCommentDeliveryByComment(
     binding.data?.bindingId,
     commentId,
+  );
+  // SPEC-2026-12-06 T4: a target already selected as a session mention on
+  // this comment must not also receive a manual Send-to-Pi steer.
+  const sessionHistory = useGetSessionMessageHistory(
+    commentId,
+    Boolean(binding.data?.sessionId),
   );
 
   const state =
@@ -104,8 +111,16 @@ export default function SendCommentToPiAction({
     isAgentComment &&
     bindingData?.sessionId != null &&
     bindingData.sessionId === authorSessionId;
+  const alreadyMentioned = Boolean(
+    sessionId &&
+      sessionHistory.data?.attempts.some(
+        (attempt) => attempt.recipientSessionId === sessionId,
+      ),
+  );
   let disabledHint: string | undefined;
-  if (sameSession) {
+  if (alreadyMentioned) {
+    disabledHint = t("activity:sessionMention.alreadyMentioned");
+  } else if (sameSession) {
     disabledHint = t("activity:comment.sendToPiSameSession");
   } else if (versionTooOld) {
     disabledHint = t("activity:comment.sendToPiReloadRequired");

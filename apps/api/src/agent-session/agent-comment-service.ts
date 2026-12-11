@@ -38,6 +38,11 @@ import {
   getOwnedAgentPrincipal,
 } from "./binding-service";
 import { PRESENCE_TTL_MS } from "./presence-service";
+import {
+  enqueueSessionMentions,
+  listSessionMessageReceiptsForComment,
+  presentSessionMessageReceipt,
+} from "./session-message-service";
 
 type CommentTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type CommentExecutor = typeof db | CommentTransaction;
@@ -50,7 +55,10 @@ export type AgentCommentChannel =
   // Upload-asset auto-comment (POST /api/agent-session/comments/assets).
   | "asset_auto";
 
-export type CreatedAgentComment = typeof schema.activityTable.$inferSelect;
+export type CreatedAgentComment =
+  typeof schema.activityTable.$inferSelect & {
+    sessionMessageReceipts?: ReturnType<typeof presentSessionMessageReceipt>[];
+  };
 
 // Same key space as binding-service/presence-service so bind/unbind,
 // announce and comment creation serialize on one exact session id.
@@ -182,6 +190,7 @@ async function findIdempotentComment(
  */
 type CommentInsertOutcome = {
   row: CreatedAgentComment;
+  sessionReceipts?: ReturnType<typeof presentSessionMessageReceipt>[];
   // SPEC-2026-12-02 T1: notifications only fire for the ONE insert that
   // won the idempotency race; a retry that found the existing comment is
   // silent (at-most-once best-effort).
@@ -199,7 +208,9 @@ export async function createAgentSessionComment(input: {
   sessionId: string;
   channel: AgentCommentChannel;
   idempotencyKey?: string;
+  mentionSessionIds?: string[];
 }): Promise<CreatedAgentComment> {
+  const mentionSessionIds = [...new Set(input.mentionSessionIds ?? [])];
   const trimmedContent = input.content.trim();
   if (!trimmedContent) {
     throw new HTTPException(400, { message: "Comment content is required" });
@@ -244,7 +255,17 @@ export async function createAgentSessionComment(input: {
         channel: input.channel,
       });
       if (existing) {
-        return { row: existing, inserted: false, notificationContext: null };
+        const sessionReceipts =
+          mentionSessionIds.length > 0
+            ? (
+                await listSessionMessageReceiptsForComment(
+                  tx,
+                  existing.id,
+                  idempotencyKey ?? null,
+                )
+              ).map(presentSessionMessageReceipt)
+            : undefined;
+        return { row: existing, inserted: false, notificationContext: null, sessionReceipts };
       }
     }
 
@@ -470,7 +491,23 @@ export async function createAgentSessionComment(input: {
           ),
         );
     }
-    return { row, inserted: true, notificationContext };
+    // SPEC-2026-12-06 T4: explicit session mentions commit atomically with
+    // the agent comment; any recipient failure aborts the insert.
+    let sessionReceipts:
+      | ReturnType<typeof presentSessionMessageReceipt>[]
+      | undefined;
+    if (mentionSessionIds.length > 0) {
+      const rows = await enqueueSessionMentions(tx, {
+        commentId: row.id,
+        taskId: lockedTarget.id,
+        senderUserId: input.userId,
+        senderSessionId: input.sessionId,
+        recipientSessionIds: mentionSessionIds,
+        clientActionKey: idempotencyKey ?? null,
+      });
+      sessionReceipts = rows.map(presentSessionMessageReceipt);
+    }
+    return { row, inserted: true, notificationContext, sessionReceipts };
   });
 
   await publishEvent("comment.created", {
@@ -497,5 +534,10 @@ export async function createAgentSessionComment(input: {
     }
   }
 
-  return created.row;
+  return {
+    ...created.row,
+    ...(created.sessionReceipts !== undefined
+      ? { sessionMessageReceipts: created.sessionReceipts }
+      : {}),
+  };
 }

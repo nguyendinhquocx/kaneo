@@ -1345,9 +1345,11 @@ export const ownerMutationReceiptTable = pgTable(
     expiresAt: timestamp("expires_at", { mode: "date" }).notNull(),
   },
   (table) => [
-    unique(
-      "owner_mutation_receipt_actor_operation_key_unique",
-    ).on(table.actorUserId, table.operation, table.clientActionKeyHash),
+    unique("owner_mutation_receipt_actor_operation_key_unique").on(
+      table.actorUserId,
+      table.operation,
+      table.clientActionKeyHash,
+    ),
     index("owner_mutation_receipt_expires_at_idx").on(table.expiresAt),
   ],
 );
@@ -1389,6 +1391,16 @@ export const assetTable = pgTable(
       { onDelete: "cascade", onUpdate: "cascade" },
     ),
     objectKey: text("object_key").notNull().unique(),
+    // SPEC-2026-12-06 T4: presigned temporary key a document asset was
+    // finalized from (null for task/goal/legacy assets). Finalize is
+    // idempotent per source key; the published row points at an immutable
+    // server-only finalized key instead.
+    sourceObjectKey: text("source_object_key"),
+    // SPEC-2026-12-06 T4: newly finalized document/document_comment assets
+    // stay pending until referenced/claimed; after this instant the
+    // lifecycle sweeper may delete still-unreferenced assets. Null clears
+    // on claim/reference and for legacy/task/goal assets.
+    pendingUntil: timestamp("pending_until", { mode: "date" }),
     filename: text("filename").notNull(),
     mimeType: text("mime_type").notNull(),
     size: integer("size").notNull(),
@@ -1409,6 +1421,44 @@ export const assetTable = pgTable(
     index("asset_documentCommentId_idx").on(table.documentCommentId),
     index("asset_goalCheckinId_idx").on(table.goalCheckinId),
     index("asset_createdBy_idx").on(table.createdBy),
+    index("asset_sourceObjectKey_idx").on(table.sourceObjectKey),
+    index("asset_pendingUntil_idx").on(table.pendingUntil),
+  ],
+);
+
+// SPEC-2026-12-06 T4: durable upload-cleanup intents for the document
+// asset finalizer. One row per temporary/candidate object key, recorded
+// before any external copy so crashes leave a retryable trace. The
+// sweeper deletes temporary keys after ticket expiry + grace and
+// candidate keys that never went live; live finalized keys are marked
+// done on commit. Deliberately no FKs (mirrors share_upload_cleanup).
+export const assetUploadCleanupIntentTable = pgTable(
+  "asset_upload_cleanup_intent",
+  {
+    objectKey: text("object_key").primaryKey(),
+    ownerType: text("owner_type").notNull(),
+    ownerId: text("owner_id").notNull(),
+    workspaceId: text("workspace_id").notNull(),
+    // temporary | candidate | orphan
+    kind: text("kind").notNull(),
+    // pending | live | done
+    state: text("state").notNull().default("pending"),
+    // SPEC-2026-12-06 self-review F1: ticket-issued binding. Finalize for
+    // document surfaces must match the size declared at ticket time and
+    // happen before this expiry (presign TTL), not a finalize-supplied size.
+    expectedSize: integer("expected_size"),
+    expiresAt: timestamp("expires_at", { mode: "date" }),
+    createdAt: timestamp("created_at", { mode: "date" }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { mode: "date" })
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull(),
+  },
+  (table) => [
+    index("asset_upload_cleanup_state_created_idx").on(
+      table.state,
+      table.createdAt,
+    ),
   ],
 );
 
@@ -1837,6 +1887,12 @@ export const documentTable = pgTable(
     title: text("title").notNull(),
     content: text("content").notNull().default(""),
     revision: integer("revision").notNull().default(1),
+    // SPEC-2026-12-06 T4: server-derived agent attribution snapshots.
+    // Attribution/audit only — ACL stays workspace/project permissions.
+    // Human/generic/share writers clear lastEditedByAgentActor in the same
+    // transaction/CAS as the content write; only session-aware Pi routes set it.
+    createdByAgentActor: jsonb("created_by_agent_actor"),
+    lastEditedByAgentActor: jsonb("last_edited_by_agent_actor"),
     createdByUserId: text("created_by_user_id").references(() => userTable.id, {
       onDelete: "set null",
       onUpdate: "cascade",
@@ -1870,6 +1926,13 @@ export const documentCommentTable = pgTable(
         onUpdate: "cascade",
       }),
     content: text("content").notNull(),
+    // SPEC-2026-12-06 T4: server-derived agent actor snapshot (session-aware
+    // Pi writes only; null for human/generic comments).
+    agentActor: jsonb("agent_actor"),
+    // SPEC-2026-12-06 T4: logical-submission idempotency for comment create.
+    // Fingerprint binds documentId + body + exact attachment asset IDs.
+    clientActionKey: text("client_action_key"),
+    clientActionFingerprint: text("client_action_fingerprint"),
     createdAt: timestamp("created_at", { mode: "date" }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { mode: "date" })
       .defaultNow()
@@ -1879,6 +1942,9 @@ export const documentCommentTable = pgTable(
   (table) => [
     index("document_comment_documentId_idx").on(table.documentId),
     index("document_comment_userId_idx").on(table.userId),
+    uniqueIndex("document_comment_user_client_action_unique")
+      .on(table.userId, table.clientActionKey)
+      .where(sql`client_action_key is not null`),
   ],
 );
 
@@ -2107,6 +2173,136 @@ export const agentSessionPresenceTable = pgTable(
   },
   (table) => [
     index("agent_session_presence_last_seen_idx").on(table.lastSeenAt),
+  ],
+);
+
+// SPEC-2026-12-06-kaneo-scoped-agent-delegation T1: parent-scoped delegation
+// ledger. A grant is NOT a binding row: the parent binding on the root card
+// stays the coordinator, and each grant owns one disjoint subtask subtree.
+// Invitation and capability tokens exist only as SHA-256 hashes at rest.
+export const agentDelegationGrantTable = pgTable(
+  "agent_delegation_grant",
+  {
+    id: text("id")
+      .$defaultFn(() => createId())
+      .primaryKey(),
+    parentBindingId: text("parent_binding_id")
+      .notNull()
+      .references(() => agentSessionBindingTable.id, { onDelete: "cascade" }),
+    parentBindingGeneration: integer("parent_binding_generation")
+      .notNull()
+      .default(1),
+    userId: text("user_id")
+      .notNull()
+      .references(() => userTable.id, { onDelete: "cascade" }),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projectTable.id, { onDelete: "cascade" }),
+    // Root card the parent remains bound to (comment-only for the child).
+    parentTaskId: text("parent_task_id")
+      .notNull()
+      .references(() => taskTable.id, { onDelete: "cascade" }),
+    // Assigned subtask root; the child owns this whole subtree.
+    rootTaskId: text("root_task_id")
+      .notNull()
+      .references(() => taskTable.id, { onDelete: "cascade" }),
+    // Known target at prepare time; null for a one-time new-session invite.
+    targetSessionId: text("target_session_id"),
+    targetPrincipalId: text("target_principal_id"),
+    claimedSessionId: text("claimed_session_id"),
+    agentPrincipalId: text("agent_principal_id"),
+    status: text("status").notNull().default("prepared"),
+    generation: integer("generation").notNull().default(1),
+    inviteHash: text("invite_hash"),
+    inviteExpiresAt: timestamp("invite_expires_at", { mode: "date" }),
+    capabilityHash: text("capability_hash"),
+    capabilityExpiresAt: timestamp("capability_expires_at", { mode: "date" }),
+    vaultDocIdsJson: text("vault_doc_ids_json").notNull().default("[]"),
+    vaultWriteDocIdsJson: text("vault_write_doc_ids_json")
+      .notNull()
+      .default("[]"),
+    vaultCreateProjectId: text("vault_create_project_id"),
+    checkpointSummary: text("checkpoint_summary"),
+    checkpointAt: timestamp("checkpoint_at", { mode: "date" }),
+    claimedAt: timestamp("claimed_at", { mode: "date" }),
+    expiresAt: timestamp("expires_at", { mode: "date" }).notNull(),
+    releasedAt: timestamp("released_at", { mode: "date" }),
+    revokedAt: timestamp("revoked_at", { mode: "date" }),
+    revokedReason: text("revoked_reason"),
+    createdAt: timestamp("created_at", { mode: "date" }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { mode: "date" })
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull(),
+    revision: integer("revision").notNull().default(1),
+  },
+  (table) => [
+    index("agent_delegation_parent_idx").on(table.parentBindingId),
+    index("agent_delegation_root_idx").on(table.rootTaskId),
+    index("agent_delegation_claimed_session_idx").on(table.claimedSessionId),
+    index("agent_delegation_target_session_idx").on(table.targetSessionId),
+    index("agent_delegation_invite_hash_idx").on(table.inviteHash),
+    index("agent_delegation_capability_hash_idx").on(table.capabilityHash),
+    uniqueIndex("agent_delegation_active_claimed_session_unique")
+      .on(table.claimedSessionId)
+      .where(
+        sql`claimed_session_id IS NOT NULL AND status IN ('active', 'ready_for_review')`,
+      ),
+  ],
+);
+
+// SPEC-2026-12-06 T4: durable session-mention outbox. One row per
+// (comment, recipient, attempt); the body is NEVER copied here — claim
+// re-authorizes and materializes bounded content from the live comment.
+export const agentSessionMessageTable = pgTable(
+  "agent_session_message",
+  {
+    id: text("id")
+      .$defaultFn(() => createId())
+      .primaryKey(),
+    commentId: text("comment_id").notNull(),
+    taskId: text("task_id").notNull(),
+    recipientSessionId: text("recipient_session_id").notNull(),
+    recipientPrincipalId: text("recipient_principal_id"),
+    senderUserId: text("sender_user_id").notNull(),
+    senderSessionId: text("sender_session_id"),
+    attemptId: text("attempt_id").notNull(),
+    clientActionKey: text("client_action_key"),
+    resendActionKey: text("resend_action_key"),
+    credentialFingerprint: text("credential_fingerprint"),
+    authMode: text("auth_mode"),
+    sourceBindingId: text("source_binding_id"),
+    sourceBindingGeneration: integer("source_binding_generation"),
+    commentUpdatedAt: timestamp("comment_updated_at", { mode: "date" }),
+    commentContentHash: text("comment_content_hash"),
+    state: text("state").notNull().default("queued"),
+    claimedAt: timestamp("claimed_at", { mode: "date" }),
+    claimedLeaseExpiresAt: timestamp("claimed_lease_expires_at", {
+      mode: "date",
+    }),
+    enqueuedAt: timestamp("enqueued_at", { mode: "date" }),
+    expiresAt: timestamp("expires_at", { mode: "date" }).notNull(),
+    createdAt: timestamp("created_at", { mode: "date" }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { mode: "date" })
+      .defaultNow()
+      .$onUpdate(() => new Date())
+      .notNull(),
+  },
+  (table) => [
+    unique("agent_session_message_attempt_unique").on(
+      table.commentId,
+      table.recipientSessionId,
+      table.attemptId,
+    ),
+    uniqueIndex("agent_session_message_resend_key_unique")
+      .on(table.resendActionKey)
+      .where(sql`resend_action_key IS NOT NULL`),
+    index("agent_session_message_recipient_state_idx").on(
+      table.recipientSessionId,
+      table.state,
+    ),
+    index("agent_session_message_comment_idx").on(table.commentId),
+    index("agent_session_message_source_binding_idx").on(table.sourceBindingId),
   ],
 );
 

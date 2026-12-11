@@ -16,10 +16,26 @@ import {
   getGoalCheckin,
 } from "../goal/controllers/goal-controllers";
 import { hasShareUploadCleanupMarker } from "../share/resolve-share-link";
+import { sweepExpiredPendingDocumentAssets } from "../storage/cleanup-assets";
+import {
+  fenceObjectKeysForCleanup,
+  getUploadCleanupIntent,
+  markUploadCleanupIntentLive,
+  recordUploadCleanupIntents,
+  recordUploadTicketIntent,
+  sweepPendingUploadCleanup,
+} from "../storage/document-asset-lifecycle";
 import {
   assertContentAssetKeyMatchesContext,
+  buildFinalizedContentObjectKey,
   type ContentAssetOwnerType,
+  copyPrivateObjectConditional,
   createContentAssetUploadUrl,
+  getMaxUploadBytes,
+  getPrivateObjectMeta,
+  getPrivateObjectPrefix,
+  hasValidImageSignature,
+  isFullLinkAllowedContentType,
   isImageContentType,
   validateTaskAssetUploadInput,
 } from "../storage/s3";
@@ -348,6 +364,299 @@ async function lockUploadOwnerForFinalize(
   throw new HTTPException(404, { message: "Content resource not found" });
 }
 
+const DOCUMENT_ASSET_PENDING_DAYS = 7;
+
+function normalizeMimeType(contentType: string): string {
+  return contentType.toLowerCase().split(";")[0]?.trim() ?? "";
+}
+
+/**
+ * SPEC-2026-12-06 T4 document finalizer: HEAD the staged object, capture
+ * its ETag, conditionally copy exactly that version to a random immutable
+ * finalized key, re-HEAD the destination and (for images) verify the
+ * signature from destination bytes before any asset row exists. The
+ * presigned PUT addresses only the temporary key, so replaying it after
+ * finalize can never change published bytes. Task/goal owners keep the
+ * legacy direct-publish path below.
+ */
+async function finalizeDocumentAsset(
+  c: Context<ContentAssetEnv>,
+  input: {
+    ownerType: ContentAssetOwnerType;
+    ownerId: string;
+    key: string;
+    filename: string;
+    contentType: string;
+    size: number;
+  },
+  owner: UploadOwner,
+  normalizedKey: string,
+) {
+  const declaredType = normalizeMimeType(input.contentType);
+  if (!isFullLinkAllowedContentType(declaredType)) {
+    throw new HTTPException(400, {
+      message:
+        "This file type is not allowed for document uploads. Allowed: images, PDF, Word, Excel, PowerPoint, plain text, Markdown, CSV, JSON, XML.",
+    });
+  }
+
+  const existingBySource = async (
+    executor: typeof db | ContentUploadTransaction,
+  ) =>
+    (
+      await executor
+        .select({
+          id: schema.assetTable.id,
+          mimeType: schema.assetTable.mimeType,
+          size: schema.assetTable.size,
+          kind: schema.assetTable.kind,
+        })
+        .from(schema.assetTable)
+        .where(eq(schema.assetTable.sourceObjectKey, normalizedKey))
+        .limit(1)
+    )[0];
+
+  const alreadyFinalized = await existingBySource(db);
+  if (alreadyFinalized) {
+    const apiBaseUrl = await getAssetApiBase(c);
+    return {
+      id: alreadyFinalized.id,
+      url: `${apiBaseUrl}/asset/${alreadyFinalized.id}`,
+      filename: input.filename,
+      mimeType: alreadyFinalized.mimeType,
+      size: alreadyFinalized.size,
+      kind: alreadyFinalized.kind,
+    };
+  }
+
+  let stagedMeta: Awaited<ReturnType<typeof getPrivateObjectMeta>>;
+  try {
+    stagedMeta = await getPrivateObjectMeta(normalizedKey);
+  } catch {
+    throw new HTTPException(404, {
+      message: "Staged upload not found. Upload the file first.",
+    });
+  }
+  const actualType = normalizeMimeType(stagedMeta.contentType ?? "");
+  const actualLength = stagedMeta.contentLength ?? 0;
+  if (actualLength <= 0 || actualLength !== input.size) {
+    throw new HTTPException(400, {
+      message: "Uploaded file size does not match the finalized metadata.",
+    });
+  }
+  if (actualType !== declaredType) {
+    throw new HTTPException(400, {
+      message: "Uploaded file type does not match the finalized metadata.",
+    });
+  }
+  if (actualLength > getMaxUploadBytes()) {
+    throw new HTTPException(400, {
+      message: "Upload exceeds the maximum upload size.",
+    });
+  }
+  if (!stagedMeta.etag) {
+    throw new HTTPException(502, {
+      message: "Could not verify the uploaded file. Try uploading it again.",
+    });
+  }
+
+  const destKey = buildFinalizedContentObjectKey({
+    workspaceId: owner.workspaceId,
+    ownerType: owner.ownerType,
+    ownerId: owner.ownerId,
+    filename: input.filename,
+    contentType: actualType,
+  });
+  await recordUploadCleanupIntents([
+    {
+      objectKey: normalizedKey,
+      ownerType: owner.ownerType,
+      ownerId: owner.ownerId,
+      workspaceId: owner.workspaceId,
+      kind: "temporary",
+    },
+    {
+      objectKey: destKey,
+      ownerType: owner.ownerType,
+      ownerId: owner.ownerId,
+      workspaceId: owner.workspaceId,
+      kind: "candidate",
+    },
+  ]);
+
+  const failClosed = async (error: HTTPException): Promise<never> => {
+    await fenceObjectKeysForCleanup([normalizedKey, destKey]).catch(() => {});
+    throw error;
+  };
+
+  const ticketIntent = await getUploadCleanupIntent(normalizedKey);
+  if (
+    ticketIntent?.expiresAt &&
+    ticketIntent.expiresAt.getTime() < Date.now()
+  ) {
+    return failClosed(
+      new HTTPException(409, {
+        message: "Upload ticket has expired. Request a new upload.",
+      }),
+    );
+  }
+  if (
+    ticketIntent?.expectedSize != null &&
+    ticketIntent.expectedSize !== actualLength
+  ) {
+    return failClosed(
+      new HTTPException(400, {
+        message: "Uploaded file size does not match the upload ticket.",
+      }),
+    );
+  }
+
+  try {
+    await copyPrivateObjectConditional(normalizedKey, destKey, stagedMeta.etag);
+  } catch {
+    return failClosed(
+      new HTTPException(502, {
+        message:
+          "Could not finalize the uploaded file. Try uploading it again.",
+      }),
+    );
+  }
+
+  let destMeta: Awaited<ReturnType<typeof getPrivateObjectMeta>>;
+  try {
+    destMeta = await getPrivateObjectMeta(destKey);
+  } catch {
+    return failClosed(
+      new HTTPException(502, {
+        message: "Could not verify the finalized file. Try uploading it again.",
+      }),
+    );
+  }
+  const destType = normalizeMimeType(destMeta.contentType ?? "");
+  if (
+    (destMeta.contentLength ?? 0) !== actualLength ||
+    (destType !== "" && destType !== actualType)
+  ) {
+    return failClosed(
+      new HTTPException(400, {
+        message: "Finalized file metadata does not match the upload.",
+      }),
+    );
+  }
+
+  if (isImageContentType(actualType)) {
+    let prefix: Uint8Array;
+    try {
+      prefix = await getPrivateObjectPrefix(destKey);
+    } catch {
+      return failClosed(
+        new HTTPException(502, {
+          message:
+            "Could not verify the uploaded image. Try uploading it again.",
+        }),
+      );
+    }
+    if (!hasValidImageSignature(actualType, prefix)) {
+      return failClosed(
+        new HTTPException(400, {
+          message: "Uploaded image bytes do not match the declared image type.",
+        }),
+      );
+    }
+  }
+
+  const pendingUntil = new Date(
+    Date.now() + DOCUMENT_ASSET_PENDING_DAYS * 24 * 60 * 60 * 1000,
+  );
+  let duplicateDestKey: string | null = null;
+  const asset = await db.transaction(async (tx) => {
+    if (owner.projectId) {
+      await lockBindingProjectScope(tx, [owner.projectId]);
+    }
+    const freshOwner = await lockUploadOwnerForFinalize(c, tx, owner);
+    if (
+      freshOwner.projectId !== owner.projectId ||
+      freshOwner.workspaceId !== owner.workspaceId
+    ) {
+      throw new HTTPException(404, {
+        message: "Content resource not found",
+      });
+    }
+    await validateWorkspaceAccess(
+      c.get("userId"),
+      freshOwner.workspaceId,
+      c.get("apiKey")?.id,
+      tx,
+      { task: ["update"] },
+    );
+    if (
+      (await hasShareUploadCleanupMarker(tx, normalizedKey)) ||
+      (await hasShareUploadCleanupMarker(tx, destKey))
+    ) {
+      throw new HTTPException(409, {
+        message: "Upload key is no longer available.",
+      });
+    }
+    const raced = await existingBySource(tx);
+    if (raced) {
+      duplicateDestKey = destKey;
+      return raced;
+    }
+    const [row] = await tx
+      .insert(schema.assetTable)
+      .values({
+        workspaceId: freshOwner.workspaceId,
+        projectId: freshOwner.projectId,
+        taskId: null,
+        documentId: freshOwner.documentId,
+        goalCheckinId: null,
+        objectKey: destKey,
+        sourceObjectKey: normalizedKey,
+        pendingUntil,
+        filename: input.filename,
+        mimeType: actualType,
+        size: actualLength,
+        kind: isImageContentType(actualType) ? "image" : "attachment",
+        surface: freshOwner.surface,
+        createdBy: c.get("userId") || null,
+      })
+      .returning({
+        id: schema.assetTable.id,
+        mimeType: schema.assetTable.mimeType,
+        size: schema.assetTable.size,
+        kind: schema.assetTable.kind,
+      });
+    return row;
+  });
+
+  if (!asset) {
+    await fenceObjectKeysForCleanup([destKey]).catch(() => {});
+    throw new HTTPException(500, {
+      message: "Failed to persist content asset",
+    });
+  }
+
+  if (duplicateDestKey) {
+    // F3: leave the losing candidate intent pending (fenced) — the sweeper
+    // deletes its object after grace instead of abandoning it here.
+    await fenceObjectKeysForCleanup([duplicateDestKey]).catch(() => {});
+  } else {
+    await markUploadCleanupIntentLive(destKey).catch(() => {});
+  }
+  void sweepPendingUploadCleanup().catch(() => {});
+  void sweepExpiredPendingDocumentAssets().catch(() => {});
+
+  const apiBaseUrl = await getAssetApiBase(c);
+  return {
+    id: asset.id,
+    url: `${apiBaseUrl}/asset/${asset.id}`,
+    filename: input.filename,
+    mimeType: asset.mimeType,
+    size: asset.size,
+    kind: asset.kind,
+  };
+}
+
 async function getAssetApiBase(c: Context<ContentAssetEnv>) {
   return normalizeApiServerUrl(
     process.env.KANEO_PUBLIC_API_URL ||
@@ -382,6 +691,19 @@ contentAsset.put(
           error instanceof Error ? error.message : "Invalid asset upload",
       });
     }
+    // SPEC-2026-12-06 T4: document surfaces enforce the allowlist at ticket
+    // time for every caller (no client bypass); finalize re-validates the
+    // actual stored object.
+    if (
+      (owner.ownerType === "document" ||
+        owner.ownerType === "document_comment") &&
+      !isFullLinkAllowedContentType(input.contentType)
+    ) {
+      throw new HTTPException(400, {
+        message:
+          "This file type is not allowed for document uploads. Allowed: images, PDF, Word, Excel, PowerPoint, plain text, Markdown, CSV, JSON, XML.",
+      });
+    }
 
     try {
       const upload = await createContentAssetUploadUrl({
@@ -390,6 +712,15 @@ contentAsset.put(
         ownerId: owner.ownerId,
         filename: input.filename,
         contentType: input.contentType,
+      });
+      // F1: bind expected size + ticket expiry server-side at issuance;
+      // document finalize verifies against this record, not caller claims.
+      await recordUploadTicketIntent({
+        objectKey: upload.key,
+        ownerType: owner.ownerType,
+        ownerId: owner.ownerId,
+        workspaceId: owner.workspaceId,
+        expectedSize: input.size,
       });
       return c.json(upload);
     } catch (error) {
@@ -438,6 +769,17 @@ contentAsset.post(
       throw new HTTPException(400, {
         message: "Upload key does not match the content resource.",
       });
+    }
+
+    // SPEC-2026-12-06 T4: document surfaces finalize through the immutable
+    // copy path; task/goal owners keep the legacy direct publish below.
+    if (
+      owner.ownerType === "document" ||
+      owner.ownerType === "document_comment"
+    ) {
+      return c.json(
+        await finalizeDocumentAsset(c, input, owner, normalizedKey),
+      );
     }
 
     const asset = await db.transaction(async (tx) => {
@@ -513,6 +855,8 @@ contentAsset.post(
         projectId: owner.projectId,
       });
     }
+    void sweepPendingUploadCleanup().catch(() => {});
+    void sweepExpiredPendingDocumentAssets().catch(() => {});
 
     const apiBaseUrl = await getAssetApiBase(c);
     return c.json({

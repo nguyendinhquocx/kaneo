@@ -65,6 +65,17 @@ const unbindMutation = vi.hoisted(() => ({
 
 const toast = vi.hoisted(() => ({ error: vi.fn(), message: vi.fn() }));
 
+vi.mock("@/hooks/queries/agent-session/use-session-messages", () => ({
+  useGetSessionMessageHistory: () => ({
+    data: undefined,
+    isError: false,
+    isFetching: false,
+    refetch: vi.fn(),
+  }),
+  useGetSessionMentionCandidates: () => ({ data: undefined }),
+  useGetTaskDelegations: () => ({ data: undefined }),
+  useGetChildTaskDelegations: () => ({ data: undefined }),
+}));
 vi.mock("@/hooks/queries/agent-session/use-get-task-binding-status", () => ({
   useGetTaskBindingStatus: () => bindingQuery,
 }));

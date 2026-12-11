@@ -8,6 +8,7 @@ import BacklogListView from "@/components/backlog-list-view";
 import ProjectLayout from "@/components/common/project-layout";
 import SortControl from "@/components/common/sort-control";
 import PageTitle from "@/components/page-title";
+import { useAuth } from "@/components/providers/auth-provider/hooks/use-auth";
 import CreateTaskModal from "@/components/shared/modals/create-task-modal";
 import TaskDetailsSheet from "@/components/task/task-details-sheet";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -37,6 +38,7 @@ import type { SortConfig } from "@/lib/sort-tasks";
 import { sortTasks } from "@/lib/sort-tasks";
 import { toast } from "@/lib/toast";
 import useProjectStore from "@/store/project";
+import { useProjectDisplayPreferences } from "@/store/project-display-preferences";
 import { useUserPreferencesStore } from "@/store/user-preferences";
 import type Task from "@/types/task";
 
@@ -58,7 +60,16 @@ function RouteComponent() {
   const { projectId, workspaceId } = Route.useParams();
   const { taskId } = Route.useSearch();
   const navigate = useNavigate();
-  const { data } = useGetTasks(projectId);
+  const { user } = useAuth();
+  const { preferences: displayPreferences } = useProjectDisplayPreferences(
+    user?.id ?? null,
+    projectId,
+  );
+  // SPEC-2026-12-06 T1: same project-scoped preference + batch projection
+  // as Board (one project list query, never per-row); the value also gates
+  // rendering in each row.
+  const showAgentAssignments = displayPreferences.showAgentAssignments ?? true;
+  const { data } = useGetTasks(projectId, undefined, showAgentAssignments);
   const { project, setProject } = useProjectStore();
   const [isTaskModalOpen, setIsTaskModalOpen] = useState(false);
   const { mutate: updateTask } = useUpdateTask();
@@ -692,6 +703,7 @@ function RouteComponent() {
             <BacklogListView
               project={sortedProject}
               disableDragDrop={sort.field !== "position"}
+              showAgentAssignments={showAgentAssignments}
             />
           ) : (
             <div className="flex h-full items-center justify-center">

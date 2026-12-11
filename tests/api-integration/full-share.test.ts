@@ -20,12 +20,23 @@ import {
 // Every full action is project-scoped, agent-control aware, audited
 // atomically, and never elevates view/edit links.
 
+// SPEC-2026-12-06 T4: document finalize copies the staged object to an
+// immutable finalized key (conditional copy); task owners keep the legacy
+// direct publish. Mocks model ticket -> PUT -> HEAD -> copy -> dest HEAD.
 const storageMocks = vi.hoisted(() => ({
   assertContentAssetKeyMatchesContext: vi.fn().mockReturnValue(true),
   createContentAssetUploadUrl: vi.fn(),
+  buildFinalizedContentObjectKey: vi
+    .fn()
+    .mockImplementation(
+      (context: { workspaceId: string; ownerType: string; ownerId: string }) =>
+        `workspace/${context.workspaceId}/finalized/${context.ownerType}/${context.ownerId}/finalized-${Math.random().toString(36).slice(2, 10)}.png`,
+    ),
+  copyPrivateObjectConditional: vi.fn().mockResolvedValue(undefined),
   getPrivateObjectMeta: vi.fn().mockResolvedValue({
     contentType: "image/png",
     contentLength: 100,
+    etag: '"etag-1"',
   }),
   getPrivateObjectPrefix: vi
     .fn()
@@ -48,6 +59,8 @@ vi.mock("../../apps/api/src/storage/s3", async (importOriginal) => {
     assertContentAssetKeyMatchesContext:
       storageMocks.assertContentAssetKeyMatchesContext,
     createContentAssetUploadUrl: storageMocks.createContentAssetUploadUrl,
+    buildFinalizedContentObjectKey: storageMocks.buildFinalizedContentObjectKey,
+    copyPrivateObjectConditional: storageMocks.copyPrivateObjectConditional,
     getPrivateObjectMeta: storageMocks.getPrivateObjectMeta,
     getPrivateObjectPrefix: storageMocks.getPrivateObjectPrefix,
     getPrivateObject: storageMocks.getPrivateObject,
@@ -554,6 +567,7 @@ describe("API integration: full project share capability", () => {
     storageMocks.getPrivateObjectMeta.mockResolvedValue({
       contentType: "image/png",
       contentLength: 100,
+      etag: '"etag-1"',
     });
     auditMock.fail = false;
   });
@@ -1416,6 +1430,7 @@ describe("API integration: full project share capability", () => {
     storageMocks.getPrivateObjectMeta.mockResolvedValueOnce({
       contentType: "image/png",
       contentLength: 101,
+      etag: '"etag-1"',
     });
 
     const deleteStarted = deferred();
@@ -1461,6 +1476,7 @@ describe("API integration: full project share capability", () => {
     storageMocks.getPrivateObjectMeta.mockResolvedValue({
       contentType: "image/png",
       contentLength: 100,
+      etag: '"etag-1"',
     });
     const rejectedFullFinalize = await app.request(
       `/api/share/project/${fullLink.token}/asset/finalize`,
@@ -1559,6 +1575,7 @@ describe("API integration: full project share capability", () => {
     storageMocks.getPrivateObjectMeta.mockResolvedValueOnce({
       contentType: "image/png",
       contentLength: 101,
+      etag: '"etag-1"',
     });
     const staleShareFinalize = await app.request(
       `/api/share/task/${link.token}/asset/finalize`,
@@ -1635,6 +1652,7 @@ describe("API integration: full project share capability", () => {
     storageMocks.getPrivateObjectMeta.mockResolvedValueOnce({
       contentType: "image/png",
       contentLength: 101,
+      etag: '"etag-1"',
     });
     const staleShareFinalize = await app.request(
       `/api/share/task/${link.token}/asset/finalize`,
@@ -2519,6 +2537,7 @@ describe("API integration: full project share capability", () => {
     storageMocks.getPrivateObjectMeta.mockResolvedValue({
       contentType: "image/png",
       contentLength: 100,
+      etag: '"etag-1"',
     });
     storageMocks.getPrivateObjectPrefix.mockResolvedValue(
       new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
@@ -2567,6 +2586,7 @@ describe("API integration: full project share capability", () => {
     storageMocks.getPrivateObjectMeta.mockResolvedValue({
       contentType: "image/png",
       contentLength: 100,
+      etag: '"etag-1"',
     });
     storageMocks.getPrivateObjectPrefix.mockResolvedValue(
       new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
@@ -3599,6 +3619,7 @@ describe("API integration: full project share capability", () => {
     storageMocks.getPrivateObjectMeta.mockResolvedValue({
       contentType: "image/png",
       contentLength: 100,
+      etag: '"etag-1"',
     });
     storageMocks.getPrivateObjectPrefix.mockResolvedValue(
       new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
@@ -3793,6 +3814,7 @@ describe("API integration: full project share capability", () => {
     storageMocks.getPrivateObjectMeta.mockResolvedValue({
       contentType: "application/pdf",
       contentLength: uploadBytes,
+      etag: '"etag-1"',
     });
     const finalize = (key: string) =>
       app.request(`/api/share/task/${link.token}/asset/finalize`, {
@@ -3935,6 +3957,7 @@ describe("API integration: full project share capability", () => {
     storageMocks.getPrivateObjectMeta.mockResolvedValue({
       contentType: "image/png",
       contentLength: 999,
+      etag: '"etag-1"',
     });
     const mismatch = await finalize(100);
     expect(mismatch.status).toBe(400);
@@ -3943,6 +3966,7 @@ describe("API integration: full project share capability", () => {
     storageMocks.getPrivateObjectMeta.mockResolvedValue({
       contentType: "text/html",
       contentLength: 100,
+      etag: '"etag-1"',
     });
     const wrongType = await finalize(100);
     expect(wrongType.status).toBe(400);
@@ -3951,6 +3975,7 @@ describe("API integration: full project share capability", () => {
     storageMocks.getPrivateObjectMeta.mockResolvedValue({
       contentType: "image/png",
       contentLength: 100,
+      etag: '"etag-1"',
     });
     storageMocks.getPrivateObjectPrefix.mockResolvedValue(
       new Uint8Array([
@@ -4049,6 +4074,7 @@ describe("API integration: full project share capability", () => {
     storageMocks.getPrivateObjectMeta.mockResolvedValue({
       contentType: "image/png",
       contentLength: 100,
+      etag: '"etag-1"',
     });
     storageMocks.getPrivateObjectPrefix.mockResolvedValue(
       new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
@@ -4489,6 +4515,14 @@ describe("API integration: full project share capability", () => {
       );
       mockAuthenticatedSession(admin.user);
       const { app: authenticatedApp } = createApp();
+      // SPEC-2026-12-06 T4: authenticated document finalize HEADs/copies
+      // before its transaction; stage a matching object so the request
+      // reaches the advisory-lock wait this test asserts.
+      storageMocks.getPrivateObjectMeta.mockResolvedValue({
+        contentType: "application/pdf",
+        contentLength: 100,
+        etag: '"etag-1"',
+      });
       finalizeRequest = authenticatedApp.request(
         "/api/content-asset/finalize",
         {

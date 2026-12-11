@@ -9,6 +9,9 @@ import MentionList, {
 
 type MentionSuggestionOptions = {
   getMembers: () => MentionMember[];
+  // SPEC-2026-12-06 T5: agent-session candidates shown in a separate
+  // section (each section capped at 8); keyboard traverses both.
+  getAgents?: () => MentionMember[];
 };
 
 // Adds an @-triggered autocomplete of workspace members to an editor. On select
@@ -19,11 +22,12 @@ export const MentionSuggestion = Extension.create<MentionSuggestionOptions>({
   name: "kaneoMentionSuggestion",
 
   addOptions() {
-    return { getMembers: () => [] };
+    return { getMembers: () => [], getAgents: () => [] };
   },
 
   addProseMirrorPlugins() {
     const getMembers = this.options.getMembers;
+    const getAgents = this.options.getAgents ?? (() => []);
 
     const suggestion: Omit<SuggestionOptions, "editor"> = {
       char: "@",
@@ -31,9 +35,14 @@ export const MentionSuggestion = Extension.create<MentionSuggestionOptions>({
       allowSpaces: false,
       items: ({ query }) => {
         const q = query.toLowerCase();
-        return getMembers()
+        const people = getMembers()
+          .filter((m) => m.kind !== "agent_session")
           .filter((m) => m.label?.toLowerCase().includes(q))
           .slice(0, 8);
+        const agents = getAgents()
+          .filter((m) => m.label?.toLowerCase().includes(q))
+          .slice(0, 8);
+        return [...people, ...agents];
       },
       command: ({ editor, range, props }) => {
         const member = props as unknown as MentionMember;
@@ -43,7 +52,12 @@ export const MentionSuggestion = Extension.create<MentionSuggestionOptions>({
           .insertContentAt(range, [
             {
               type: "kaneoMention",
-              attrs: { id: member.id, label: member.label },
+              attrs: {
+                id: member.id,
+                label: member.label,
+                kind: member.kind ?? "user",
+                sessionId: member.sessionId ?? "",
+              },
             },
             { type: "text", text: " " },
           ])
@@ -57,8 +71,28 @@ export const MentionSuggestion = Extension.create<MentionSuggestionOptions>({
           if (!popup || !clientRect) return;
           const rect = clientRect();
           if (!rect) return;
-          popup.style.top = `${rect.bottom + window.scrollY + 4}px`;
-          popup.style.left = `${rect.left + window.scrollX}px`;
+          // SPEC-2026-12-06 T5: clamp the popup inside the viewport
+          // (320px stress + zoom) and flip above the anchor when the
+          // space below is too small.
+          const popupWidth = popup.offsetWidth || 280;
+          const popupHeight = popup.offsetHeight || 200;
+          const margin = 8;
+          const left = Math.max(
+            margin,
+            Math.min(
+              rect.left + window.scrollX,
+              window.scrollX + window.innerWidth - popupWidth - margin,
+            ),
+          );
+          const below = rect.bottom + window.scrollY + 4;
+          const maxTop =
+            window.scrollY + window.innerHeight - popupHeight - margin;
+          const top =
+            below > maxTop
+              ? Math.max(window.scrollY + margin, rect.top + window.scrollY - popupHeight - 4)
+              : below;
+          popup.style.top = `${top}px`;
+          popup.style.left = `${left}px`;
         };
 
         return {

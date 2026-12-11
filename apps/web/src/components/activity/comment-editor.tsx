@@ -101,6 +101,9 @@ type CommentEditorProps = {
   slashMenuPosition?: "absolute" | "fixed";
   onSubmitShortcut?: () => void;
   onCancelShortcut?: () => void;
+  // SPEC-2026-12-06 T4: notify owners while file uploads are in flight so
+  // composers can block submit until attachments settle.
+  onUploadPendingChange?: (pending: boolean) => void;
   taskId?: string;
   uploadSurface?: "description" | "comment";
   uploadOwner?: {
@@ -110,6 +113,9 @@ type CommentEditorProps = {
   ensureTaskId?: () => Promise<string | null>;
   showQuickAttachButton?: boolean;
   onAttachActionChange?: (attach: (() => void) | null) => void;
+  // SPEC-2026-12-06 T5: agent-session mention candidates (roster/TTL +
+  // bound/granted targets). Empty on share/public surfaces.
+  agentSessionCandidates?: MentionMember[];
 };
 
 const editorApiBase = resolveApiBaseUrl(
@@ -202,12 +208,14 @@ export default function CommentEditor({
   slashMenuPosition = "absolute",
   onSubmitShortcut,
   onCancelShortcut,
+  onUploadPendingChange,
   taskId,
   uploadSurface = "comment",
   uploadOwner,
   ensureTaskId,
   showQuickAttachButton = true,
   onAttachActionChange,
+  agentSessionCandidates = [],
 }: CommentEditorProps) {
   const { t } = useTranslation();
   const resolvedPlaceholder =
@@ -223,9 +231,12 @@ export default function CommentEditor({
         id: member.userId,
         label: member.user?.name ?? member.user?.email ?? "",
         image: member.user?.image ?? null,
+        kind: "user" as const,
       })),
     [workspaceUsers],
   );
+  const agentCandidatesRef = useRef<MentionMember[]>([]);
+  agentCandidatesRef.current = agentSessionCandidates;
   const editorShellRef = useRef<HTMLDivElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
@@ -247,6 +258,8 @@ export default function CommentEditor({
   readOnlyRef.current = readOnly;
   const disabledRef = useRef(disabled);
   disabledRef.current = disabled;
+  const onUploadPendingChangeRef = useRef(onUploadPendingChange);
+  onUploadPendingChangeRef.current = onUploadPendingChange;
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const pendingImageInsertRef = useRef<{
@@ -364,6 +377,7 @@ export default function CommentEditor({
       const loadingToast = toast.loading(
         t("activity:comment.editor.uploadingFile"),
       );
+      onUploadPendingChangeRef.current?.(true);
 
       try {
         const owner = uploadOwnerRef.current;
@@ -410,6 +424,7 @@ export default function CommentEditor({
             : t("activity:comment.editor.failedToUploadFile"),
         );
       } finally {
+        onUploadPendingChangeRef.current?.(false);
         toast.dismiss(loadingToast);
       }
     },
@@ -677,6 +692,7 @@ export default function CommentEditor({
         KaneoMention,
         MentionSuggestion.configure({
           getMembers: () => mentionMembersRef.current,
+          getAgents: () => agentCandidatesRef.current,
         }),
         TaskList,
         Image.configure({

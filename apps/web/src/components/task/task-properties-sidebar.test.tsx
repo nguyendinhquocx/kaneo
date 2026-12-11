@@ -20,6 +20,17 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
+vi.mock("@/hooks/queries/agent-session/use-session-messages", () => ({
+  useGetSessionMessageHistory: () => ({
+    data: undefined,
+    isError: false,
+    isFetching: false,
+    refetch: vi.fn(),
+  }),
+  useGetSessionMentionCandidates: () => ({ data: undefined }),
+  useGetTaskDelegations: () => ({ data: undefined }),
+  useGetChildTaskDelegations: () => ({ data: undefined }),
+}));
 vi.mock("react-i18next", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react-i18next")>();
   return {

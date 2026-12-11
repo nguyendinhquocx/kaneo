@@ -1,11 +1,14 @@
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
+import type { AgentActor } from "../../agent-session/agent-actor";
 import db, { schema } from "../../database";
 import {
   assertContentAssetReferencesAvailable,
   assertNoAssetReferencesOnNewOwner,
+  assertNoNewCrossSurfaceReferences,
   deleteOrphanedAssets,
   deleteS3Keys,
+  extractAssetIds,
 } from "../../storage/cleanup-assets";
 import { lockBindingProjectScope } from "../../task/lock-binding-project-scope";
 import { assertUserWorkspacePermission } from "../../utils/require-workspace-permission";
@@ -15,11 +18,54 @@ import { validateWorkspaceAccess } from "../../utils/validate-workspace-access";
 // plain Markdown entities with a CAS revision counter. Save conflicts are
 // surfaced to the caller (409) instead of silently overwriting.
 
+// SPEC-2026-12-06 T2: UTF-8 byte chunking for bounded agent reads.
+// Offsets are byte positions on code-point boundaries; a chunk never
+// splits a multi-byte character, so concatenating pages in order
+// reproduces the exact document bytes.
+export function chunkTextByUtf8Bytes(
+  content: string,
+  offset: number,
+  maxBytes: number,
+) {
+  const bytes = Buffer.from(content, "utf8");
+  const isBoundary = (position: number) =>
+    position <= 0 ||
+    position >= bytes.length ||
+    ((bytes[position] ?? 0) & 0xc0) !== 0x80;
+  if (
+    !Number.isInteger(offset) ||
+    offset < 0 ||
+    offset > bytes.length ||
+    !isBoundary(offset)
+  ) {
+    throw new HTTPException(400, { message: "Invalid content offset" });
+  }
+  if (!Number.isInteger(maxBytes) || maxBytes < 1) {
+    throw new HTTPException(400, { message: "Invalid chunk size" });
+  }
+  let end = Math.min(bytes.length, offset + maxBytes);
+  while (end > offset && end < bytes.length && !isBoundary(end)) {
+    end -= 1;
+  }
+  if (end === offset && offset < bytes.length) {
+    // maxBytes smaller than one code point: emit that code point.
+    end = offset + 1;
+    while (end < bytes.length && !isBoundary(end)) end += 1;
+  }
+  return {
+    chunk: bytes.subarray(offset, end).toString("utf8"),
+    nextOffset: end,
+    truncated: end < bytes.length,
+    totalBytes: bytes.length,
+  };
+}
+
 export async function createDocument(
   projectId: string,
   title: string,
   content: string,
   userId: string | null,
+  agentActor: AgentActor | null = null,
 ) {
   assertNoAssetReferencesOnNewOwner(content);
   const [document] = await db
@@ -30,6 +76,8 @@ export async function createDocument(
       content,
       revision: 1,
       createdByUserId: userId,
+      createdByAgentActor: agentActor,
+      lastEditedByAgentActor: agentActor,
     })
     .returning();
 
@@ -53,6 +101,8 @@ export async function getDocuments(projectId: string, includeArchived = false) {
       revision: schema.documentTable.revision,
       archivedAt: schema.documentTable.archivedAt,
       createdByUserId: schema.documentTable.createdByUserId,
+      createdByAgentActor: schema.documentTable.createdByAgentActor,
+      lastEditedByAgentActor: schema.documentTable.lastEditedByAgentActor,
       createdAt: schema.documentTable.createdAt,
       updatedAt: schema.documentTable.updatedAt,
     })
@@ -76,11 +126,15 @@ export async function getDocument(documentId: string) {
 
 // CAS update: matches the expected revision; zero affected rows means someone
 // else saved first, so we report 409 with the current server state.
+// `editorActor` is the server-derived agent actor for session-aware writes;
+// every human/generic/share writer passes null, clearing stale attribution
+// in the same transaction as the content write.
 export async function updateDocument(
   documentId: string,
   title: string,
   content: string,
   expectedRevision: number,
+  editorActor: AgentActor | null = null,
 ) {
   const existing = await getDocument(documentId);
   const result = await db.transaction(async (tx) => {
@@ -95,12 +149,18 @@ export async function updateDocument(
       throw new HTTPException(404, { message: "Document not found" });
     }
     await assertContentAssetReferencesAvailable(content, { documentId }, tx);
+    await assertNoNewCrossSurfaceReferences(content, lockedDocument.content, {
+      documentId,
+      allowedSurface: "document",
+      executor: tx,
+    });
     const [updated] = await tx
       .update(schema.documentTable)
       .set({
         title,
         content,
         revision: expectedRevision + 1,
+        lastEditedByAgentActor: editorActor,
       })
       .where(
         and(
@@ -113,6 +173,18 @@ export async function updateDocument(
       throw new HTTPException(409, {
         message: "Document was modified by someone else",
       });
+    }
+    const referencedAssetIds = [...extractAssetIds(content)];
+    if (referencedAssetIds.length > 0) {
+      await tx
+        .update(schema.assetTable)
+        .set({ pendingUntil: null })
+        .where(
+          and(
+            eq(schema.assetTable.documentId, documentId),
+            inArray(schema.assetTable.id, referencedAssetIds),
+          ),
+        );
     }
     return { updated, oldContent: lockedDocument.content };
   });

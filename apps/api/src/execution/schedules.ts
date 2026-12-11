@@ -13,6 +13,7 @@ import { and, desc, eq, inArray, isNull, lte, or } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db from "../database";
 import { isTaskEffectivelyAgentHidden } from "../task/agent-hidden-visibility";
+import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
 import {
   agentPrincipalTable,
   executionPhaseCardTable,
@@ -45,6 +46,23 @@ import {
 } from "./validation";
 
 type OccurrenceState = (typeof SCHEDULE_OCCURRENCE_STATES)[number];
+
+// SPEC-2026-12-06 T1: thrown inside the dispatch transaction so the whole
+// occurrence claim rolls back; the caller then backoffs nextDispatchAt
+// outside the rollback and retries the same deterministic occurrence key.
+export class DelegatedWorkActiveDispatchError extends Error {
+  constructor() {
+    super("delegated-work-active");
+    this.name = "DelegatedWorkActiveDispatchError";
+  }
+}
+
+function isDelegatedWorkActiveError(error: unknown): boolean {
+  return (
+    error instanceof DelegatedWorkActiveDispatchError ||
+    (error instanceof Error && error.message.includes("delegated-work-active"))
+  );
+}
 
 const SCHEDULE_NOTIFICATION_ROUTES = ["prodesk-telegram"] as const;
 const SCHEDULE_QUOTA_RESUME_MODES = [
@@ -707,6 +725,21 @@ export async function acknowledgeScheduleDispatch(input: {
   ackToken: string;
 }) {
   return db.transaction(async (tx) => {
+    // SPEC-2026-12-06 T1 lock order: schedule row before occurrence row.
+    const [schedule] = await tx
+      .select({
+        id: executionScheduleTable.id,
+        host: executionScheduleTable.host,
+        scheduleRevision: executionScheduleTable.scheduleRevision,
+      })
+      .from(executionScheduleTable)
+      .where(eq(executionScheduleTable.id, input.scheduleId))
+      .limit(1)
+      .for("update");
+    if (!schedule) {
+      throw new HTTPException(404, { message: "schedule not found" });
+    }
+
     const [occurrence] = await tx
       .select({
         id: executionScheduleOccurrenceTable.id,
@@ -729,19 +762,6 @@ export async function acknowledgeScheduleDispatch(input: {
         message:
           "schedule occurrence is not ready for dispatch acknowledgement",
       });
-    }
-
-    const [schedule] = await tx
-      .select({
-        id: executionScheduleTable.id,
-        host: executionScheduleTable.host,
-      })
-      .from(executionScheduleTable)
-      .where(eq(executionScheduleTable.id, input.scheduleId))
-      .limit(1)
-      .for("update");
-    if (!schedule) {
-      throw new HTTPException(404, { message: "schedule not found" });
     }
 
     const [run] = await tx
@@ -800,7 +820,15 @@ export async function acknowledgeScheduleDispatch(input: {
     const [updated] = await tx
       .update(executionScheduleTable)
       .set({ enabled: false, nextDispatchAt: null, updatedAt: new Date() })
-      .where(eq(executionScheduleTable.id, input.scheduleId))
+      .where(
+        and(
+          eq(executionScheduleTable.id, input.scheduleId),
+          eq(
+            executionScheduleTable.scheduleRevision,
+            schedule.scheduleRevision,
+          ),
+        ),
+      )
       .returning();
     if (!updated) {
       throw new HTTPException(404, { message: "schedule not found" });
@@ -985,6 +1013,25 @@ async function retireMissingOccurrence(input: {
 }) {
   const now = input.now ?? new Date();
   return db.transaction(async (tx) => {
+    // SPEC-2026-12-06 T1 lock order: schedule row before occurrence row,
+    // with a revision CAS so stale repair cannot overwrite a
+    // cancel/reschedule that landed after the dispatcher snapshot.
+    const [scheduleRow] = await tx
+      .select({
+        scheduleRevision: executionScheduleTable.scheduleRevision,
+      })
+      .from(executionScheduleTable)
+      .where(eq(executionScheduleTable.id, input.scheduleId))
+      .limit(1)
+      .for("update");
+    if (!scheduleRow) return false;
+    const [lockedOccurrence] = await tx
+      .select({ id: executionScheduleOccurrenceTable.id })
+      .from(executionScheduleOccurrenceTable)
+      .where(eq(executionScheduleOccurrenceTable.id, input.occurrenceId))
+      .limit(1)
+      .for("update");
+    if (!lockedOccurrence) return false;
     const [updated] = await tx
       .update(executionScheduleOccurrenceTable)
       .set({
@@ -1005,7 +1052,15 @@ async function retireMissingOccurrence(input: {
       await tx
         .update(executionScheduleTable)
         .set({ enabled: false, nextDispatchAt: null, updatedAt: now })
-        .where(eq(executionScheduleTable.id, input.scheduleId));
+        .where(
+          and(
+            eq(executionScheduleTable.id, input.scheduleId),
+            eq(
+              executionScheduleTable.scheduleRevision,
+              scheduleRow.scheduleRevision,
+            ),
+          ),
+        );
     }
     return Boolean(updated);
   });
@@ -1021,6 +1076,24 @@ async function failOccurrenceAndMaybeDisable(input: {
   retryAt?: Date;
 }) {
   return db.transaction(async (tx) => {
+    // SPEC-2026-12-06 T1 lock order: schedule row before occurrence row,
+    // schedule updates CAS on the locked revision.
+    const [scheduleRow] = await tx
+      .select({
+        scheduleRevision: executionScheduleTable.scheduleRevision,
+      })
+      .from(executionScheduleTable)
+      .where(eq(executionScheduleTable.id, input.scheduleId))
+      .limit(1)
+      .for("update");
+    if (!scheduleRow) return false;
+    const [lockedOccurrence] = await tx
+      .select({ id: executionScheduleOccurrenceTable.id })
+      .from(executionScheduleOccurrenceTable)
+      .where(eq(executionScheduleOccurrenceTable.id, input.occurrenceId))
+      .limit(1)
+      .for("update");
+    if (!lockedOccurrence) return false;
     const [failed] = await tx
       .update(executionScheduleOccurrenceTable)
       .set({
@@ -1041,16 +1114,23 @@ async function failOccurrenceAndMaybeDisable(input: {
       )
       .returning({ id: executionScheduleOccurrenceTable.id });
     if (failed) {
+      const scheduleWhere = and(
+        eq(executionScheduleTable.id, input.scheduleId),
+        eq(
+          executionScheduleTable.scheduleRevision,
+          scheduleRow.scheduleRevision,
+        ),
+      );
       if (input.disableSchedule) {
         await tx
           .update(executionScheduleTable)
           .set({ enabled: false, nextDispatchAt: null, updatedAt: new Date() })
-          .where(eq(executionScheduleTable.id, input.scheduleId));
+          .where(scheduleWhere);
       } else if (input.retryAt) {
         await tx
           .update(executionScheduleTable)
           .set({ nextDispatchAt: input.retryAt, updatedAt: new Date() })
-          .where(eq(executionScheduleTable.id, input.scheduleId));
+          .where(scheduleWhere);
       }
     }
     return Boolean(failed);
@@ -1177,6 +1257,19 @@ async function dispatchNewOccurrenceAtomically(
       .for("update");
     if (!scheduleRow) {
       throw new HTTPException(404, { message: "schedule not found" });
+    }
+    // SPEC-2026-12-06 H1: after the schedule row lock (first in this
+    // lane), take the common project-scope prelude before occurrence /
+    // concurrency / task locks so grant prepare serializes correctly.
+    {
+      const [dispatchTask] = await tx
+        .select({ projectId: taskTable.projectId })
+        .from(taskTable)
+        .where(eq(taskTable.id, scheduleRow.taskId))
+        .limit(1);
+      if (dispatchTask) {
+        await lockBindingProjectScope(tx, [dispatchTask.projectId]);
+      }
     }
     if (
       input.expectedScheduleRevision !== undefined &&
@@ -1390,6 +1483,14 @@ async function dispatchNewOccurrenceAtomically(
         },
       };
     } catch (error) {
+      // SPEC-2026-12-06 T1: delegated-work-active is transient. Throwing
+      // rolls back the occurrence claim + run creation; the caller then
+      // CAS-backoffs nextDispatchAt outside the rollback, keeps the
+      // schedule enabled, does not consume maxAttempts, and retries the
+      // same deterministic occurrence/request key after grant release.
+      if (isDelegatedWorkActiveError(error)) {
+        throw new DelegatedWorkActiveDispatchError();
+      }
       const reason =
         error instanceof ScheduleEligibilityError
           ? `schedule_eligibility: ${error.message}`
@@ -1454,7 +1555,47 @@ export async function dispatchScheduleOnce(
       message: "schedule is not due yet",
     });
   }
-  const atomic = await dispatchNewOccurrenceAtomically({ ...input, now });
+  let atomic: Awaited<ReturnType<typeof dispatchNewOccurrenceAtomically>>;
+  try {
+    atomic = await dispatchNewOccurrenceAtomically({ ...input, now });
+  } catch (error) {
+    if (isDelegatedWorkActiveError(error)) {
+      // Outside the rolled-back transaction: CAS nextDispatchAt with the
+      // existing backoff while keeping the schedule enabled. No terminal
+      // failure event and no started notification for this conflict.
+      const backoffAt = new Date(
+        now.getTime() +
+          (input.schedule.retryPolicy.backoffSeconds ?? 60) * 1_000,
+      );
+      const casConditions = [
+        eq(executionScheduleTable.id, input.schedule.id),
+        eq(executionScheduleTable.enabled, true),
+      ];
+      if (
+        input.expectedScheduleRevision !== undefined &&
+        input.expectedScheduleRevision !== null
+      ) {
+        casConditions.push(
+          eq(
+            executionScheduleTable.scheduleRevision,
+            input.expectedScheduleRevision,
+          ),
+        );
+      }
+      await db
+        .update(executionScheduleTable)
+        .set({ nextDispatchAt: backoffAt, updatedAt: now })
+        .where(and(...casConditions));
+      return {
+        scheduleId: input.schedule.id,
+        occurrenceId: "",
+        runId: null,
+        outcome: "no_op" as const,
+        reason: "delegated-work-active",
+      };
+    }
+    throw error;
+  }
   const claim = atomic.claim;
   if (atomic.outcome) {
     if (atomic.outcome.outcome === "dispatched" && atomic.runId) {
@@ -1633,7 +1774,35 @@ export async function dispatchScheduleOnce(
           runnerSupervisorFence: supervisorFence,
         };
       } catch (error) {
-        if (
+        if (isDelegatedWorkActiveError(error)) {
+          // SPEC-2026-12-06 T1: existing-run recovery is transient under a
+          // live grant — preserve occurrence/run/checkpoint, keep the
+          // schedule enabled, and retry the same run after grant release.
+          await db
+            .update(executionScheduleTable)
+            .set({
+              nextDispatchAt: new Date(
+                now.getTime() +
+                  (input.schedule.retryPolicy.backoffSeconds ?? 60) * 1_000,
+              ),
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(executionScheduleTable.id, input.schedule.id),
+                eq(executionScheduleTable.enabled, true),
+                ...(input.expectedScheduleRevision !== undefined &&
+                input.expectedScheduleRevision !== null
+                  ? [
+                      eq(
+                        executionScheduleTable.scheduleRevision,
+                        input.expectedScheduleRevision,
+                      ),
+                    ]
+                  : []),
+              ),
+            );
+        } else if (
           error instanceof ScheduleEligibilityError ||
           error instanceof HTTPException
         ) {

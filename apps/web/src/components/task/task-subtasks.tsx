@@ -42,6 +42,8 @@ import useCreateTaskRelation from "@/hooks/mutations/task-relation/use-create-ta
 import { useReorderSubtasks } from "@/hooks/mutations/task-relation/use-reorder-subtasks";
 import { useGetColumns } from "@/hooks/queries/column/use-get-columns";
 import { useGetTaskBindingStatus } from "@/hooks/queries/agent-session/use-get-task-binding-status";
+import type { TaskDelegationView } from "@/fetchers/agent-session/session-messages";
+import { useGetChildTaskDelegations } from "@/hooks/queries/agent-session/use-session-messages";
 import useGetTask from "@/hooks/queries/task/use-get-task";
 import useGetTaskRelations from "@/hooks/queries/task-relation/use-get-task-relations";
 import useActiveWorkspace from "@/hooks/queries/workspace/use-active-workspace";
@@ -109,6 +111,17 @@ export default function TaskSubtasks({
   const parentTaskQuery = useGetTask(taskId);
   const { data: parentTask } = parentTaskQuery;
   const bindingStatusQuery = useGetTaskBindingStatus(taskId);
+  // SPEC-2026-12-06 T5: exact-root delegation chips for direct subtasks
+  // only (never ancestor-aggregated onto this parent row/board badge).
+  const childDelegationsQuery = useGetChildTaskDelegations(taskId);
+  const delegationByRootTaskId = new Map<string, TaskDelegationView>();
+  for (const grant of childDelegationsQuery.data?.delegations ?? []) {
+    // Server orders newest-first; first wins so a re-granted root keeps
+    // its live chip instead of an older terminal grant shadowing it.
+    if (!delegationByRootTaskId.has(grant.rootTaskId)) {
+      delegationByRootTaskId.set(grant.rootTaskId, grant);
+    }
+  }
   const { data: bindingStatus } = bindingStatusQuery;
   const visibilityContextResolved =
     !shareCapability &&
@@ -648,6 +661,21 @@ export default function TaskSubtasks({
                         canEdit={canEdit}
                         selectionRadius={getSelectionRadius(index, isSelected)}
                         assignee={getAssignee(subtask.task.userId)}
+                        delegation={
+                          (() => {
+                            const grant =
+                              delegationByRootTaskId.get(subtask.task.id);
+                            return grant &&
+                              (grant.status === "active" ||
+                                grant.status === "ready_for_review")
+                              ? {
+                                  title: grant.sessionTitle ?? "",
+                                  host: grant.sessionHost ?? "",
+                                  online: grant.online ?? false,
+                                }
+                              : undefined;
+                          })()
+                        }
                         onToggleComplete={() => handleToggleComplete(taskObj)}
                         onNavigate={() => navigateToTask(subtask.task.id)}
                         onDeleteClick={() => setDeleteTaskId(subtask.task.id)}

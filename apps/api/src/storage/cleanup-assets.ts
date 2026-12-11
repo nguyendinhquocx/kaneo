@@ -1,9 +1,10 @@
-import { and, eq, ilike, inArray } from "drizzle-orm";
+import { and, eq, ilike, inArray, lt } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db from "../database";
 import {
   activityTable,
   assetTable,
+  assetUploadCleanupIntentTable,
   commentTable,
   documentCommentTable,
   documentTable,
@@ -96,6 +97,53 @@ export type AssetCleanupScope =
   | { taskId: string }
   | { documentId: string }
   | { goalCheckinId: string };
+
+/**
+ * SPEC-2026-12-06 T4: new cross-surface asset references are rejected
+ * (document body may newly reference only surface=document assets;
+ * comments only surface=document_comment assets). References already
+ * present in `previousContent` are grandfathered at rollout: preserving
+ * them stays legal, introducing new cross references does not.
+ */
+export async function assertNoNewCrossSurfaceReferences(
+  content: string | null | undefined,
+  previousContent: string | null | undefined,
+  options: {
+    documentId: string;
+    allowedSurface: "document" | "document_comment";
+    executor?: CleanupExecutor;
+  },
+): Promise<void> {
+  const executor = options.executor ?? db;
+  const previousIds = extractAssetIds(previousContent);
+  const newIds = [...extractAssetIds(content)].filter(
+    (id) => !previousIds.has(id),
+  );
+  if (newIds.length === 0) return;
+  const assets = await executor
+    .select({
+      id: assetTable.id,
+      surface: assetTable.surface,
+      documentId: assetTable.documentId,
+    })
+    .from(assetTable)
+    .where(
+      and(
+        inArray(assetTable.id, newIds),
+        eq(assetTable.documentId, options.documentId),
+      ),
+    );
+  if (assets.length !== newIds.length) {
+    throw new HTTPException(409, {
+      message: "Content references an unavailable asset",
+    });
+  }
+  if (assets.some((asset) => asset.surface !== options.allowedSurface)) {
+    throw new HTTPException(409, {
+      message: "Content references an asset from another surface",
+    });
+  }
+}
 
 async function isAssetReferencedElsewhere(
   assetId: string,
@@ -313,6 +361,80 @@ export async function deleteOrphanedAssets(
   if (objectKeysToDelete.length > 0) {
     await deleteS3Keys(objectKeysToDelete);
   }
+}
+
+/**
+ * SPEC-2026-12-06 T4: delete finalized-but-never-referenced document
+ * assets past their pendingUntil deadline. Runs under the same owner
+ * lock as finalize/claim/save, rechecks every live document/comment
+ * reference, and never touches legacy assets (pendingUntil null) or
+ * task/goal assets. S3 failures keep the durable cleanup fence so a
+ * later sweep retries the object delete.
+ */
+export async function sweepExpiredPendingDocumentAssets(
+  limit = 20,
+  now: Date = new Date(),
+): Promise<{ processed: number; deleted: number }> {
+  const candidates = await db
+    .select({
+      id: assetTable.id,
+      documentId: assetTable.documentId,
+      objectKey: assetTable.objectKey,
+    })
+    .from(assetTable)
+    .where(
+      and(
+        lt(assetTable.pendingUntil, now),
+        inArray(assetTable.surface, ["document", "document_comment"]),
+      ),
+    )
+    .limit(limit);
+
+  let deleted = 0;
+  for (const candidate of candidates) {
+    if (!candidate.documentId) continue;
+    const documentId = candidate.documentId;
+    const scope = { documentId };
+    const objectKeys = await db.transaction(async (tx) => {
+      if (!(await lockAssetCleanupOwner(tx, scope))) return [];
+      const [asset] = await tx
+        .select()
+        .from(assetTable)
+        .where(eq(assetTable.id, candidate.id))
+        .for("update")
+        .limit(1);
+      if (
+        !asset?.pendingUntil ||
+        asset.pendingUntil >= now ||
+        asset.documentId !== candidate.documentId
+      ) {
+        return [];
+      }
+      if (await isAssetReferencedElsewhere(asset.id, scope, tx)) return [];
+      await ensureShareUploadCleanupFence(tx, asset.objectKey);
+      await tx.delete(assetTable).where(eq(assetTable.id, asset.id));
+      // F3: durable orphan intent in the same transaction — if the S3
+      // delete below fails, the lifecycle sweeper retries this exact key
+      // instead of losing the object to a log line.
+      await tx
+        .insert(assetUploadCleanupIntentTable)
+        .values({
+          objectKey: asset.objectKey,
+          ownerType: "document",
+          ownerId: documentId,
+          workspaceId: asset.workspaceId,
+          kind: "orphan",
+          state: "pending",
+        })
+        .onConflictDoNothing();
+      return [asset.objectKey];
+    });
+    if (objectKeys.length > 0) {
+      deleted += objectKeys.length;
+      await deleteS3Keys(objectKeys);
+    }
+  }
+  return { processed: candidates.length, deleted };
 }
 
 export async function getTaskAssetKeys(taskId: string): Promise<string[]> {

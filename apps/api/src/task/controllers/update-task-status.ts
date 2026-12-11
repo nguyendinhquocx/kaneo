@@ -5,7 +5,9 @@ import { columnTable, taskTable } from "../../database/schema";
 import { publishEvent } from "../../events";
 import { assertFinalTaskStatusGate } from "../../execution/finalization-gate";
 import { lockProjectTaskLanes } from "../lock-project-task-lanes";
+import { assertNoActiveBindingTreeTouchesTasks } from "../../agent-session/binding-scope-guard";
 import { assertTaskContentRevision } from "../content-revision";
+import { VIRTUAL_STATUSES } from "../validate-task-fields";
 import { assertValidTaskStatus } from "../validate-task-fields";
 
 async function updateTaskStatus({
@@ -44,6 +46,16 @@ async function updateTaskStatus({
     }
 
     await assertTaskContentRevision(tx, id, expectedContentRevision);
+
+    // SPEC-2026-12-06 M2: archiving/planning a task inside a live binding
+    // tree or delegation grant is fenced like move/delete/relation.
+    if ((VIRTUAL_STATUSES as readonly string[]).includes(status)) {
+      await assertNoActiveBindingTreeTouchesTasks(
+        tx,
+        [existingTask.projectId],
+        [id],
+      );
+    }
 
     // Keep status validation in the same transaction as the locked task read.
     // The final-column flag can change concurrently with a status request.

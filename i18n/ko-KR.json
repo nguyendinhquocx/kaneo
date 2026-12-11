@@ -1588,6 +1588,41 @@
       "sendToPiReloadRequired": "에이전트 댓글을 받으려면 이 Pi 세션을 새로고침하세요",
       "agentSessionFallback": "Pi 세션 {{id}}",
       "executionRunLabel": "실행 {{id}}"
+    },
+    "sessionMention": {
+      "agentSessions": "Agent sessions",
+      "alreadyMentioned": "Already mentioned on this comment",
+      "deliveryStatus": "Delivery status",
+      "formalHelper": "This comment only goes to the selected sessions at their next turn; it does not steer the running worker. To steer, send a separate plain comment.",
+      "hiddenBlocked": "This comment is hidden from agents. Remove the agent session mentions, or turn hidden off, before sending.",
+      "hiddenBlockedInherited": "This task is hidden from agents by its parent. Remove the agent session mentions before sending.",
+      "listLabel": "Mentions",
+      "loadFailed": "Could not load delivery status",
+      "noAttempts": "No session deliveries for this comment yet.",
+      "offline": "offline",
+      "online": "online",
+      "people": "People",
+      "receiptClaimed": "Sending to the session",
+      "receiptClaimedNext": "Claimed by the session but not yet accepted into its queue; wait, do not resend yet.",
+      "receiptEnqueued": "Accepted into the session queue",
+      "receiptEnqueuedNext": "Accepted into the process-local Pi queue. It may be lost if Pi restarts before the next prompt and has not been read yet; it is never replayed automatically.",
+      "receiptExpired": "Expired unsent",
+      "receiptExpiredNext": "The 24-hour queue TTL passed before pickup. You can safely send a fresh attempt if the session is still eligible.",
+      "receiptFailedBeforeSend": "Not sent",
+      "receiptFailedBeforeSendNext": "Sending failed before the message entered the queue. You can safely retry with a fresh attempt.",
+      "receiptQueued": "Queued for the session",
+      "receiptQueuedNext": "Waiting for the session to pick it up at its next turn; offline sessions are not woken.",
+      "receiptStale": "Stale — cannot be sent",
+      "receiptStaleNext": "The comment, task visibility, or grant changed before delivery. Correct and repost instead of resending.",
+      "receiptUnknown": "Delivery unknown",
+      "receiptUnknownNext": "The ack was lost after possible delivery, so it cannot be confirmed or recalled. Resending may duplicate it.",
+      "resend": "Resend…",
+      "resendConfirmed": "Resend anyway",
+      "resendFailed": "Resend failed",
+      "resendWarning": "This may have been lost or already delivered; resending may duplicate it.",
+      "retry": "Retry",
+      "retrySend": "Retry send",
+      "sending": "Sending comment…"
     }
   },
   "tasks": {
@@ -1794,6 +1829,19 @@
         "formalRunOwned": "정식 워커가 이 카드를 담당합니다",
         "offline": "Pi 오프라인",
         "host": "호스트: {{host}}"
+      },
+      "delegation": {
+        "heading": "Delegation",
+        "lastCheckpoint": "Last checkpoint",
+        "state": {
+          "accepted": "Accepted",
+          "active": "Active",
+          "expired": "Expired",
+          "prepared": "Prepared",
+          "ready_for_review": "Ready for review",
+          "revoked": "Revoked",
+          "stale": "Stale"
+        }
       }
     },
     "entity": {
@@ -2311,7 +2359,13 @@
       "error": "Could not add the comment",
       "placeholder": "Write a comment…",
       "submit": "Comment",
-      "title": "Comments"
+      "title": "Comments",
+      "loadError": "Could not load comments",
+      "retry": "Try again",
+      "submitting": "Sending…",
+      "pendingUpload": "Waiting for upload to finish…",
+      "uncertain": "Not sure this saved — check the comments above before resending.",
+      "retrySubmit": "Retry"
     },
     "conflict": {
       "copied": "Draft copied to clipboard",
@@ -2347,7 +2401,9 @@
       "success": "Document deleted",
       "title": "Delete document?"
     },
-    "deleteButton": "Delete"
+    "deleteButton": "Delete",
+    "agentCreated": "Created by agent",
+    "agentEdited": "Last edited by agent"
   },
   "share": {
     "badge": "Shared",

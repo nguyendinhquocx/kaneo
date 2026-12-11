@@ -1,5 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  getShareCapability,
+  invalidateShareQueries,
+} from "@/components/share/share-capability";
+import {
   archiveDocument,
   createDocument,
   createDocumentComment,
@@ -21,10 +25,6 @@ import {
   setShareFullDocumentArchived,
   updateShareFullDocument,
 } from "@/fetchers/share/share-full-api";
-import {
-  getShareCapability,
-  invalidateShareQueries,
-} from "@/components/share/share-capability";
 
 export function useGetDocuments(projectId: string, includeArchived = false) {
   const capability = getShareCapability();
@@ -34,21 +34,20 @@ export function useGetDocuments(projectId: string, includeArchived = false) {
       : ["documents", projectId, includeArchived],
     queryFn: () => {
       if (capability) {
-        return listShareFullDocuments(capability.token).then((rows): DocumentSummary[] =>
-          rows.map((row) => ({
-            ...row,
-            projectId: capability.projectId,
-            createdByUserId: null,
-          })),
+        return listShareFullDocuments(capability.token).then(
+          (rows): DocumentSummary[] =>
+            rows.map((row) => ({
+              ...row,
+              projectId: capability.projectId,
+              createdByUserId: null,
+            })),
         );
       }
       return listDocuments(projectId, includeArchived);
     },
     select: capability
       ? (rows) =>
-          includeArchived
-            ? rows
-            : rows.filter((row) => row.archivedAt === null)
+          includeArchived ? rows : rows.filter((row) => row.archivedAt === null)
       : undefined,
     enabled: Boolean(capability || projectId),
     // A 429/invalid error must not keep a 10s poll hammering the share
@@ -128,6 +127,8 @@ async function syncDocumentQueries(
     revision: document.revision,
     archivedAt: document.archivedAt,
     createdByUserId: document.createdByUserId,
+    createdByAgentActor: document.createdByAgentActor,
+    lastEditedByAgentActor: document.lastEditedByAgentActor,
     createdAt: document.createdAt,
     updatedAt: document.updatedAt,
   };
@@ -153,23 +154,29 @@ async function syncDocumentQueries(
 export function useCreateDocument() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: { projectId: string; title: string; content: string }) => {
+    mutationFn: (input: {
+      projectId: string;
+      title: string;
+      content: string;
+    }) => {
       const capability = getShareCapability();
       if (capability) {
         return createShareFullDocument(capability.token, {
           title: input.title,
           content: input.content,
-        }).then((created): DocumentFull => ({
-          id: created.id,
-          projectId: capability.projectId,
-          title: input.title,
-          content: input.content,
-          revision: created.revision,
-          archivedAt: null,
-          createdByUserId: null,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        }));
+        }).then(
+          (created): DocumentFull => ({
+            id: created.id,
+            projectId: capability.projectId,
+            title: input.title,
+            content: input.content,
+            revision: created.revision,
+            archivedAt: null,
+            createdByUserId: null,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          }),
+        );
       }
       return createDocument(input);
     },
@@ -196,17 +203,19 @@ export function useUpdateDocument() {
           title: input.title,
           content: input.content,
           revision: input.revision,
-        }).then((updated): DocumentFull => ({
-          id: updated.id,
-          projectId: capability.projectId,
-          title: updated.title,
-          content: updated.content,
-          revision: updated.revision,
-          archivedAt: null,
-          createdByUserId: null,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        }));
+        }).then(
+          (updated): DocumentFull => ({
+            id: updated.id,
+            projectId: capability.projectId,
+            title: updated.title,
+            content: updated.content,
+            revision: updated.revision,
+            archivedAt: null,
+            createdByUserId: null,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          }),
+        );
       }
       return updateDocument(input);
     },
@@ -222,7 +231,11 @@ export function useUpdateDocument() {
 export function useArchiveDocument() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: { id: string; archived: boolean; projectId: string }) => {
+    mutationFn: (input: {
+      id: string;
+      archived: boolean;
+      projectId: string;
+    }) => {
       const capability = getShareCapability();
       if (capability) {
         return setShareFullDocumentArchived(
@@ -230,13 +243,15 @@ export function useArchiveDocument() {
           input.id,
           input.archived,
         ).then(() =>
-          getShareFullDocument(capability.token, input.id).then((row): DocumentFull => ({
-            ...row,
-            projectId: capability.projectId,
-            createdByUserId: null,
-            archivedAt: input.archived ? new Date().toISOString() : null,
-            createdAt: row.updatedAt,
-          })),
+          getShareFullDocument(capability.token, input.id).then(
+            (row): DocumentFull => ({
+              ...row,
+              projectId: capability.projectId,
+              createdByUserId: null,
+              archivedAt: input.archived ? new Date().toISOString() : null,
+              createdAt: row.updatedAt,
+            }),
+          ),
         );
       }
       return archiveDocument(input.id, input.archived);
@@ -276,17 +291,19 @@ export function useDeleteDocument() {
     mutationFn: (id: string) => {
       const capability = getShareCapability();
       if (capability) {
-        return deleteShareFullDocument(capability.token, id).then((): DocumentFull => ({
-          id,
-          projectId: capability.projectId,
-          title: '',
-          content: '',
-          revision: 0,
-          archivedAt: null,
-          createdByUserId: null,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        }));
+        return deleteShareFullDocument(capability.token, id).then(
+          (): DocumentFull => ({
+            id,
+            projectId: capability.projectId,
+            title: "",
+            content: "",
+            revision: 0,
+            archivedAt: null,
+            createdByUserId: null,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          }),
+        );
       }
       return deleteDocument(id);
     },

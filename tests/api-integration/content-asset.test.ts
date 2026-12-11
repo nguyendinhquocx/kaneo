@@ -2,14 +2,46 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+// SPEC-2026-12-06 T4: document finalize now HEADs the staged object and
+// conditionally copies it to an immutable finalized key, so the fixture
+// stages objects in an in-memory map mirroring ticket -> PUT -> HEAD ->
+// conditional copy -> destination HEAD.
 const storageMocks = vi.hoisted(() => ({
   deleteS3Object: vi.fn(async () => {}),
+  staged: new Map<
+    string,
+    { contentType: string; contentLength: number; etag: string }
+  >(),
+  copies: [] as Array<{ sourceKey: string; destKey: string; etag: string }>,
+  getPrivateObjectMeta: vi.fn(async (key: string) => {
+    const object = storageMocks.staged.get(key);
+    if (!object) throw new Error("NotFound");
+    return object;
+  }),
+  copyPrivateObjectConditional: vi.fn(
+    async (sourceKey: string, destKey: string, etag: string) => {
+      const object = storageMocks.staged.get(sourceKey);
+      if (!object || object.etag !== etag)
+        throw new Error("PreconditionFailed");
+      storageMocks.copies.push({ sourceKey, destKey, etag });
+      storageMocks.staged.set(destKey, { ...object });
+    },
+  ),
+  getPrivateObjectPrefix: vi.fn(
+    async () => new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+  ),
 }));
 
 vi.mock("../../apps/api/src/storage/s3", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("../../apps/api/src/storage/s3")>();
-  return { ...actual, deleteS3Object: storageMocks.deleteS3Object };
+  return {
+    ...actual,
+    deleteS3Object: storageMocks.deleteS3Object,
+    getPrivateObjectMeta: storageMocks.getPrivateObjectMeta,
+    copyPrivateObjectConditional: storageMocks.copyPrivateObjectConditional,
+    getPrivateObjectPrefix: storageMocks.getPrivateObjectPrefix,
+  };
 });
 
 import db, { getDatabasePool, schema } from "../../apps/api/src/database";
@@ -116,6 +148,8 @@ const s3Env = {
 };
 
 afterEach(() => {
+  storageMocks.staged.clear();
+  storageMocks.copies.length = 0;
   for (const key of Object.keys(s3Env)) delete process.env[key];
   delete process.env.S3_KEY_PREFIX;
 });
@@ -182,6 +216,12 @@ describe("API integration: resource-scoped content assets", () => {
       `workspace/${member.workspace.id}/content/document/${document.id}/`,
     );
 
+    // Simulate the client PUT into the staged (temporary) object.
+    storageMocks.staged.set(documentPlan.key, {
+      contentType: "application/pdf",
+      contentLength: documentContext.size,
+      etag: '"staged-v1"',
+    });
     const documentFinalize = await app.request("/api/content-asset/finalize", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -195,6 +235,22 @@ describe("API integration: resource-scoped content assets", () => {
     };
     expect(documentAsset.kind).toBe("attachment");
     expect(documentAsset.url).toContain(`/asset/${documentAsset.id}`);
+    // SPEC-2026-12-06 T4: published row points at the immutable finalized
+    // key (never the presigned temporary key), with a pending deadline.
+    expect(storageMocks.copies).toHaveLength(1);
+    const [storedDocumentAsset] = await db
+      .select()
+      .from(schema.assetTable)
+      .where(eq(schema.assetTable.id, documentAsset.id))
+      .limit(1);
+    expect(storageMocks.copies[0]?.destKey).toBe(
+      storedDocumentAsset?.objectKey,
+    );
+    expect(storedDocumentAsset?.objectKey).toContain(
+      `/finalized/document/${document.id}/`,
+    );
+    expect(storedDocumentAsset?.sourceObjectKey).toBe(documentPlan.key);
+    expect(storedDocumentAsset?.pendingUntil).not.toBeNull();
 
     const goalContext = {
       ownerType: "goal_checkin",

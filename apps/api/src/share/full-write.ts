@@ -7,15 +7,27 @@ import { assertBulkTaskIdsGuard } from "../execution/phase-progress";
 import {
   assertContentAssetReferencesAvailable,
   assertNoAssetReferencesOnNewOwner,
+  assertNoNewCrossSurfaceReferences,
   deleteOrphanedAssets,
   deleteS3Keys,
 } from "../storage/cleanup-assets";
 import {
+  fenceObjectKeysForCleanup,
+  getUploadCleanupIntent,
+  markUploadCleanupIntentLive,
+  recordUploadCleanupIntents,
+  recordUploadTicketIntent,
+  sweepPendingUploadCleanup,
+} from "../storage/document-asset-lifecycle";
+import {
   assertContentAssetKeyMatchesContext,
+  buildFinalizedContentObjectKey,
+  copyPrivateObjectConditional,
   createContentAssetUploadUrl,
   deleteS3Object,
   getPrivateObjectMeta,
   getPrivateObjectPrefix,
+  hasValidImageSignature,
   isImageContentType,
   validateFullLinkUploadInput,
 } from "../storage/s3";
@@ -1237,12 +1249,24 @@ export async function fullUpdateDocument(
       { documentId: lockedDocument.id },
       tx,
     );
+    // SPEC-2026-12-06 T4: full-share writers are human-class (clear agent
+    // attribution in the CAS transaction; no new cross-surface refs).
+    await assertNoNewCrossSurfaceReferences(
+      safeContent,
+      lockedDocument.content,
+      {
+        documentId: lockedDocument.id,
+        allowedSurface: "document",
+        executor: tx,
+      },
+    );
     const [row] = await tx
       .update(schema.documentTable)
       .set({
         title: body.title,
         content: safeContent,
         revision: body.revision + 1,
+        lastEditedByAgentActor: null,
       })
       .where(
         and(
@@ -2053,58 +2077,6 @@ const FULL_LINK_MAX_BYTES_PER_FILE = 10 * 1024 * 1024;
 const FULL_LINK_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 const FULL_LINK_MAX_FILES_PER_RESOURCE = 20;
 
-function asciiAt(bytes: Uint8Array, offset: number, length: number): string {
-  return String.fromCharCode(...bytes.subarray(offset, offset + length));
-}
-
-function hasContainerBrand(bytes: Uint8Array, brands: string[]): boolean {
-  if (asciiAt(bytes, 4, 4) !== "ftyp") return false;
-  for (let offset = 8; offset + 4 <= bytes.length; offset += 4) {
-    if (brands.includes(asciiAt(bytes, offset, 4))) return true;
-  }
-  return false;
-}
-
-function hasPngSignature(bytes: Uint8Array): boolean {
-  return [137, 80, 78, 71, 13, 10, 26, 10].every(
-    (value, index) => bytes[index] === value,
-  );
-}
-
-function hasValidImageSignature(
-  contentType: string,
-  bytes: Uint8Array,
-): boolean {
-  switch (contentType) {
-    case "image/png":
-    case "image/apng":
-      return hasPngSignature(bytes);
-    case "image/jpeg":
-    case "image/jpg":
-      return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-    case "image/gif":
-      return ["GIF87a", "GIF89a"].includes(asciiAt(bytes, 0, 6));
-    case "image/webp":
-      return asciiAt(bytes, 0, 4) === "RIFF" && asciiAt(bytes, 8, 4) === "WEBP";
-    case "image/avif":
-      return hasContainerBrand(bytes, ["avif", "avis"]);
-    case "image/heic":
-      return hasContainerBrand(bytes, ["heic", "heix", "hevc", "hevx"]);
-    case "image/heif":
-      return hasContainerBrand(bytes, [
-        "heif",
-        "heim",
-        "heis",
-        "hevc",
-        "hevx",
-        "mif1",
-        "msf1",
-      ]);
-    default:
-      return false;
-  }
-}
-
 type UploadOwnerType = "task_description" | "task_comment" | "document";
 
 type UploadOwnerSurface = {
@@ -2259,6 +2231,7 @@ async function cleanupUnfinalizedFullShareUpload(
   link: ResolvedShareLink,
   owner: UploadOwnerSurface,
   objectKey: string,
+  destKey?: string,
 ) {
   let shouldDelete = false;
   try {
@@ -2287,8 +2260,32 @@ async function cleanupUnfinalizedFullShareUpload(
     // Revoked links, moved/controlled owners and database failures fail closed.
   }
   if (shouldDelete) {
-    void deleteS3Object(objectKey).catch(() => {
-      console.error("Failed to delete staged full-share upload object");
+    if (owner.ownerType === "document") {
+      // F4: the fence is committed, but the physical delete is deferred to
+      // the lifecycle sweeper (ticket expiry + grace) so a replayed PUT in
+      // the window cannot resurrect an orphaned staged object.
+      await recordUploadCleanupIntents([
+        {
+          objectKey,
+          ownerType: owner.ownerType,
+          ownerId: owner.ownerId,
+          workspaceId: owner.workspaceId,
+          kind: "temporary",
+        },
+      ]).catch(() => {});
+    } else {
+      void deleteS3Object(objectKey).catch(() => {
+        console.error("Failed to delete staged full-share upload object");
+      });
+    }
+  }
+  // SPEC-2026-12-06 T4: the immutable candidate key never matches a ticket
+  // context, so fence + delete it directly (durable intent remains for the
+  // sweeper if this process dies first).
+  if (destKey) {
+    await fenceObjectKeysForCleanup([destKey]).catch(() => {});
+    void deleteS3Object(destKey).catch(() => {
+      console.error("Failed to delete staged full-share finalized object");
     });
   }
 }
@@ -2353,6 +2350,13 @@ export async function fullCreateUploadTicket(
     filename: input.filename,
     contentType: input.contentType,
   });
+  await recordUploadTicketIntent({
+    objectKey: upload.key,
+    ownerType: owner.ownerType,
+    ownerId: owner.ownerId,
+    workspaceId: owner.workspaceId,
+    expectedSize: input.size,
+  });
   await appendShareActionAudit(link, "asset.upload-ticket");
   return upload;
 }
@@ -2373,6 +2377,7 @@ export async function fullFinalizeUpload(
   assertUploadOwnerInLink(owner, link);
 
   const normalizedKey = input.key.trim();
+  let finalizedKey: string | undefined;
   // Key must belong to exactly this owner surface — including configured S3
   // key prefixes — no cross-resource writes.
   if (
@@ -2392,7 +2397,12 @@ export async function fullFinalizeUpload(
   const [existing] = await db
     .select({ id: schema.assetTable.id })
     .from(schema.assetTable)
-    .where(eq(schema.assetTable.objectKey, normalizedKey))
+    .where(
+      or(
+        eq(schema.assetTable.objectKey, normalizedKey),
+        eq(schema.assetTable.sourceObjectKey, normalizedKey),
+      ),
+    )
     .limit(1);
   if (existing) {
     throw new HTTPException(409, {
@@ -2403,13 +2413,23 @@ export async function fullFinalizeUpload(
   try {
     validateFullLinkUploadInput(input.contentType, input.size);
   } catch (error) {
-    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
+    await cleanupUnfinalizedFullShareUpload(
+      link,
+      owner,
+      normalizedKey,
+      finalizedKey,
+    );
     throw new HTTPException(400, {
       message: error instanceof Error ? error.message : "Invalid upload",
     });
   }
   if (input.size > FULL_LINK_MAX_BYTES_PER_FILE) {
-    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
+    await cleanupUnfinalizedFullShareUpload(
+      link,
+      owner,
+      normalizedKey,
+      finalizedKey,
+    );
     throw new HTTPException(400, {
       message: "Upload exceeds the 10MB per-file share-link limit.",
     });
@@ -2417,12 +2437,17 @@ export async function fullFinalizeUpload(
   try {
     await assertGuestUploadTargetAllowed(owner);
   } catch (error) {
-    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
+    await cleanupUnfinalizedFullShareUpload(
+      link,
+      owner,
+      normalizedKey,
+      finalizedKey,
+    );
     throw error;
   }
 
   // Verify the ACTUAL staged object before trusting declared metadata.
-  let actual: { contentType?: string; contentLength?: number };
+  let actual: Awaited<ReturnType<typeof getPrivateObjectMeta>>;
   try {
     actual = await getPrivateObjectMeta(normalizedKey);
   } catch {
@@ -2434,36 +2459,179 @@ export async function fullFinalizeUpload(
   const actualType =
     (actual.contentType ?? "").toLowerCase().split(";")[0]?.trim() ?? "";
   if (actualLength <= 0 || actualLength !== input.size) {
-    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
+    await cleanupUnfinalizedFullShareUpload(
+      link,
+      owner,
+      normalizedKey,
+      finalizedKey,
+    );
     throw new HTTPException(400, {
       message: "Uploaded file size does not match the finalized metadata.",
     });
   }
   if (actualType !== input.contentType.toLowerCase().split(";")[0]?.trim()) {
-    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
+    await cleanupUnfinalizedFullShareUpload(
+      link,
+      owner,
+      normalizedKey,
+      finalizedKey,
+    );
     throw new HTTPException(400, {
       message: "Uploaded file type does not match the finalized metadata.",
     });
   }
   if (actualLength > FULL_LINK_MAX_BYTES_PER_FILE) {
-    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
+    await cleanupUnfinalizedFullShareUpload(
+      link,
+      owner,
+      normalizedKey,
+      finalizedKey,
+    );
     throw new HTTPException(400, {
       message: "Upload exceeds the 10MB per-file share-link limit.",
     });
   }
 
+  // SPEC-2026-12-06 T4: document assets finalize to an immutable key via
+  // conditional copy of the HEAD-observed ETag; task owners keep the
+  // legacy direct publish. Destination metadata (and image signature
+  // below) is validated from the destination bytes, never the temp key.
+  if (owner.ownerType === "document") {
+    if (!actual.etag) {
+      await cleanupUnfinalizedFullShareUpload(
+        link,
+        owner,
+        normalizedKey,
+        finalizedKey,
+      );
+      throw new HTTPException(503, {
+        message: "Could not verify the uploaded file. Try uploading it again.",
+      });
+    }
+    const ticketIntent = await getUploadCleanupIntent(normalizedKey);
+    if (
+      ticketIntent?.expiresAt &&
+      ticketIntent.expiresAt.getTime() < Date.now()
+    ) {
+      await cleanupUnfinalizedFullShareUpload(
+        link,
+        owner,
+        normalizedKey,
+        finalizedKey,
+      );
+      throw new HTTPException(409, {
+        message: "Upload ticket has expired. Request a new upload.",
+      });
+    }
+    if (
+      ticketIntent?.expectedSize != null &&
+      ticketIntent.expectedSize !== actualLength
+    ) {
+      await cleanupUnfinalizedFullShareUpload(
+        link,
+        owner,
+        normalizedKey,
+        finalizedKey,
+      );
+      throw new HTTPException(400, {
+        message: "Uploaded file size does not match the upload ticket.",
+      });
+    }
+    finalizedKey = buildFinalizedContentObjectKey({
+      workspaceId: owner.workspaceId,
+      ownerType: owner.ownerType,
+      ownerId: owner.ownerId,
+      filename: input.filename,
+      contentType: actualType,
+    });
+    await recordUploadCleanupIntents([
+      {
+        objectKey: normalizedKey,
+        ownerType: owner.ownerType,
+        ownerId: owner.ownerId,
+        workspaceId: owner.workspaceId,
+        kind: "temporary",
+      },
+      {
+        objectKey: finalizedKey,
+        ownerType: owner.ownerType,
+        ownerId: owner.ownerId,
+        workspaceId: owner.workspaceId,
+        kind: "candidate",
+      },
+    ]);
+    try {
+      await copyPrivateObjectConditional(
+        normalizedKey,
+        finalizedKey,
+        actual.etag,
+      );
+    } catch {
+      await cleanupUnfinalizedFullShareUpload(
+        link,
+        owner,
+        normalizedKey,
+        finalizedKey,
+      );
+      throw new HTTPException(502, {
+        message:
+          "Could not finalize the uploaded file. Try uploading it again.",
+      });
+    }
+    let destMeta: Awaited<ReturnType<typeof getPrivateObjectMeta>>;
+    try {
+      destMeta = await getPrivateObjectMeta(finalizedKey);
+    } catch {
+      await cleanupUnfinalizedFullShareUpload(
+        link,
+        owner,
+        normalizedKey,
+        finalizedKey,
+      );
+      throw new HTTPException(503, {
+        message: "Could not verify the finalized file. Try uploading it again.",
+      });
+    }
+    const destType =
+      (destMeta.contentType ?? "").toLowerCase().split(";")[0]?.trim() ?? "";
+    if (
+      (destMeta.contentLength ?? 0) !== actualLength ||
+      (destType !== "" && destType !== actualType)
+    ) {
+      await cleanupUnfinalizedFullShareUpload(
+        link,
+        owner,
+        normalizedKey,
+        finalizedKey,
+      );
+      throw new HTTPException(400, {
+        message: "Finalized file metadata does not match the upload.",
+      });
+    }
+  }
+
   if (isImageContentType(actualType)) {
     let prefix: Uint8Array;
     try {
-      prefix = await getPrivateObjectPrefix(normalizedKey);
+      prefix = await getPrivateObjectPrefix(finalizedKey ?? normalizedKey);
     } catch {
-      await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
+      await cleanupUnfinalizedFullShareUpload(
+        link,
+        owner,
+        normalizedKey,
+        finalizedKey,
+      );
       throw new HTTPException(503, {
         message: "Could not verify the uploaded image. Try uploading it again.",
       });
     }
     if (!hasValidImageSignature(actualType, prefix)) {
-      await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
+      await cleanupUnfinalizedFullShareUpload(
+        link,
+        owner,
+        normalizedKey,
+        finalizedKey,
+      );
       throw new HTTPException(400, {
         message: "Uploaded image bytes do not match the declared image type.",
       });
@@ -2475,13 +2643,23 @@ export async function fullFinalizeUpload(
     countResourceAssets(resourceAssetWhere(owner)),
   ]);
   if (usage.totalSize + actualLength > FULL_LINK_MAX_TOTAL_BYTES) {
-    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
+    await cleanupUnfinalizedFullShareUpload(
+      link,
+      owner,
+      normalizedKey,
+      finalizedKey,
+    );
     throw new HTTPException(400, {
       message: "Share-link upload quota exceeded (100MB total).",
     });
   }
   if (resourceCount >= FULL_LINK_MAX_FILES_PER_RESOURCE) {
-    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
+    await cleanupUnfinalizedFullShareUpload(
+      link,
+      owner,
+      normalizedKey,
+      finalizedKey,
+    );
     throw new HTTPException(400, {
       message: "This resource already has the maximum number of files.",
     });
@@ -2516,14 +2694,22 @@ export async function fullFinalizeUpload(
       const [duplicateKey] = await tx
         .select({ id: schema.assetTable.id })
         .from(schema.assetTable)
-        .where(eq(schema.assetTable.objectKey, normalizedKey))
+        .where(
+          or(
+            eq(schema.assetTable.objectKey, normalizedKey),
+            eq(schema.assetTable.sourceObjectKey, normalizedKey),
+          ),
+        )
         .limit(1);
       if (duplicateKey) {
         throw new HTTPException(409, {
           message: "This upload key has already been finalized.",
         });
       }
-      if (await hasShareUploadCleanupMarker(tx, normalizedKey)) {
+      if (
+        (await hasShareUploadCleanupMarker(tx, normalizedKey)) ||
+        (finalizedKey && (await hasShareUploadCleanupMarker(tx, finalizedKey)))
+      ) {
         throw new HTTPException(409, {
           message: "This upload key is no longer available.",
         });
@@ -2562,7 +2748,11 @@ export async function fullFinalizeUpload(
           surface: freshOwner.surface,
           // Created by the capability, not a user.
           createdBy: null,
-          objectKey: normalizedKey,
+          objectKey: finalizedKey ?? normalizedKey,
+          sourceObjectKey: finalizedKey ? normalizedKey : null,
+          pendingUntil: finalizedKey
+            ? new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+            : null,
         })
         .returning({ id: schema.assetTable.id });
       if (!row) {
@@ -2572,9 +2762,19 @@ export async function fullFinalizeUpload(
       return row.id;
     });
   } catch (error) {
-    await cleanupUnfinalizedFullShareUpload(link, owner, normalizedKey);
+    await cleanupUnfinalizedFullShareUpload(
+      link,
+      owner,
+      normalizedKey,
+      finalizedKey,
+    );
     throw error;
   }
+
+  if (finalizedKey) {
+    await markUploadCleanupIntentLive(finalizedKey).catch(() => {});
+  }
+  void sweepPendingUploadCleanup().catch(() => {});
 
   await publishEvent("asset.created", {
     taskId: owner.taskId ?? undefined,

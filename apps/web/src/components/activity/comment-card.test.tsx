@@ -13,6 +13,17 @@ const uiState = vi.hoisted(() => ({
   currentUser: null as null | { id: string },
 }));
 
+vi.mock("@/hooks/queries/agent-session/use-session-messages", () => ({
+  useGetSessionMessageHistory: () => ({
+    data: undefined,
+    isError: false,
+    isFetching: false,
+    refetch: vi.fn(),
+  }),
+  useGetSessionMentionCandidates: () => ({ data: undefined }),
+  useGetTaskDelegations: () => ({ data: undefined }),
+  useGetChildTaskDelegations: () => ({ data: undefined }),
+}));
 vi.mock("@/components/activity/comment-editor", () => ({
   default: ({ value }: { value: string }) => <div>{value}</div>,
 }));

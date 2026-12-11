@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import type db from "../database";
 import { schema } from "../database";
@@ -51,5 +51,44 @@ export async function assertNoActiveBindingTreeTouchesTasks(
         });
       }
     }
+
+    // SPEC-2026-12-06 T1: generic move/archive/delete/relation mutations are
+    // likewise fenced while a delegation grant owns any touched task. Only
+    // the dedicated atomic delegated create/delete operations bypass this
+    // guard (after capability + CAS validation).
+    const now = new Date();
+    const liveGrants = await tx
+      .select({ rootTaskId: schema.agentDelegationGrantTable.rootTaskId })
+      .from(schema.agentDelegationGrantTable)
+      .where(
+        and(
+          eq(schema.agentDelegationGrantTable.projectId, projectId),
+          or(
+            eq(schema.agentDelegationGrantTable.status, "active"),
+            eq(schema.agentDelegationGrantTable.status, "ready_for_review"),
+            and(
+              eq(schema.agentDelegationGrantTable.status, "prepared"),
+              sql`${schema.agentDelegationGrantTable.inviteExpiresAt} > ${now}`,
+            ),
+          ),
+        ),
+      );
+    for (const grant of liveGrants) {
+      let scope: Awaited<ReturnType<typeof resolveTaskSubtreeScope>>;
+      try {
+        scope = await resolveTaskSubtreeScope(grant.rootTaskId, projectId, tx);
+      } catch {
+        throw new HTTPException(409, {
+          message: "Active delegation scope could not be verified",
+        });
+      }
+      if (scope.tasks.some((task) => taskIdsToCheck.has(task.id))) {
+        throw new HTTPException(409, {
+          message: DELEGATED_WORK_ACTIVE_MESSAGE,
+        });
+      }
+    }
   }
 }
+
+export const DELEGATED_WORK_ACTIVE_MESSAGE = "delegated-work-active";

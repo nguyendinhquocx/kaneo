@@ -428,6 +428,27 @@
       "when": 1796238370522,
       "tag": "0060_agent_hidden_context_items",
       "breakpoints": true
+    },
+    {
+      "idx": 61,
+      "version": "7",
+      "when": 1796974867120,
+      "tag": "0061_confused_blizzard",
+      "breakpoints": true
+    },
+    {
+      "idx": 62,
+      "version": "7",
+      "when": 1796979050200,
+      "tag": "0062_white_nightmare",
+      "breakpoints": true
+    },
+    {
+      "idx": 63,
+      "version": "7",
+      "when": 1796981209339,
+      "tag": "0063_broken_hellion",
+      "breakpoints": true
     }
   ]
 }

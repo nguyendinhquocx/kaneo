@@ -24,15 +24,14 @@ import { produce } from "immer";
 import { Archive, ChevronRight, Clock, Flag, Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { getShareCapability } from "@/components/share/share-capability";
 import { priorityColorsTaskCard } from "@/constants/priority-colors";
 import { useUpdateTask } from "@/hooks/mutations/task/use-update-task";
-import { getShareCapability } from "@/components/share/share-capability";
 import { useRegisterShortcuts } from "@/hooks/use-keyboard-shortcuts";
 import { cn } from "@/lib/cn";
 import useBacklogBulkSelectionStore from "@/store/backlog-bulk-selection";
 import useProjectStore from "@/store/project";
-import type { ProjectWithTasks } from "@/types/project";
-import type Task from "@/types/task";
+import type { ProjectBoardTask, ProjectWithTasks } from "@/types/project";
 import BacklogBulkToolbar from "../bulk-selection/backlog-bulk-toolbar";
 import CreateTaskModal from "../shared/modals/create-task-modal";
 import BacklogTaskRow from "./backlog-task-row";
@@ -40,11 +39,15 @@ import BacklogTaskRow from "./backlog-task-row";
 type BacklogListViewProps = {
   project?: ProjectWithTasks;
   disableDragDrop?: boolean;
+  // SPEC-2026-12-06 T1: project-scoped preference from the backlog route.
+  // Share/public callers omit it, so agent identity never renders there.
+  showAgentAssignments?: boolean;
 };
 
 function BacklogListView({
   project,
   disableDragDrop = false,
+  showAgentAssignments = false,
 }: BacklogListViewProps) {
   const { t } = useTranslation();
   const { mutate: updateTask } = useUpdateTask();
@@ -309,7 +312,7 @@ function BacklogListView({
     sectionId: string;
     title: string;
     icon: typeof Clock;
-    tasks: Task[];
+    tasks: ProjectBoardTask[];
     showAddButton?: boolean;
   }) {
     const { setNodeRef } = useDroppable({
@@ -391,7 +394,10 @@ function BacklogListView({
                     exit={{ opacity: 0 }}
                     transition={{ duration: 0.15, ease: [0.23, 1, 0.32, 1] }}
                   >
-                    <BacklogTaskRow task={task} />
+                    <BacklogTaskRow
+                      task={task}
+                      showAgentAssignments={showAgentAssignments}
+                    />
                   </motion.div>
                 ))}
               </AnimatePresence>

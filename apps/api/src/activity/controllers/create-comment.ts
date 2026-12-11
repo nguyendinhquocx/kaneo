@@ -2,6 +2,11 @@ import { and, eq, inArray } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import { stripReservedActorFromEventData } from "../../agent-session/agent-actor-projection";
 import { findActiveBindingForTask } from "../../agent-session/binding-service";
+import {
+  enqueueSessionMentions,
+  listSessionMessageReceiptsForComment,
+  presentSessionMessageReceipt,
+} from "../../agent-session/session-message-service";
 import db from "../../database";
 import {
   activityTable,
@@ -33,8 +38,20 @@ async function createComment(
   userId: string,
   content: string,
   actorIsAgent: boolean,
-  options: { agentHidden?: boolean; clientActionKey?: string } = {},
+  options: {
+    agentHidden?: boolean;
+    clientActionKey?: string;
+    mentionSessionIds?: string[];
+    senderSessionId?: string | null;
+    credentialFingerprint?: string | null;
+    authMode?: string | null;
+  } = {},
 ) {
+  const mentionSessionIds = [...new Set(options.mentionSessionIds ?? [])];
+  const hasMentions = mentionSessionIds.length > 0;
+  let sessionMessageReceipts:
+    | ReturnType<typeof presentSessionMessageReceipt>[]
+    | undefined;
   const [taskSnapshot] = await db
     .select({ projectId: taskTable.projectId })
     .from(taskTable)
@@ -48,6 +65,14 @@ async function createComment(
     taskId,
     content,
     agentHidden: requestedHidden,
+    // SPEC-2026-12-06 T4: recipient/attachment changes under the same
+    // clientActionKey conflict instead of replaying the wrong delivery.
+    ...(hasMentions
+      ? {
+          mentionSessionIds,
+          attachmentIds: [...extractAssetIds(content)].sort(),
+        }
+      : {}),
   });
   const hasReceiptKey = Boolean(!actorIsAgent && options.clientActionKey);
 
@@ -80,12 +105,25 @@ async function createComment(
           .where(eq(activityTable.id, resolution.receipt.resultActivityId ?? ""))
           .limit(1);
         if (!replay) throw receiptGone();
+        if (hasMentions) {
+          const rows = await listSessionMessageReceiptsForComment(
+            tx,
+            replay.id,
+            options.clientActionKey ?? null,
+          );
+          sessionMessageReceipts = rows.map(presentSessionMessageReceipt);
+        }
         return replay;
       }
     }
 
     const parentEffectivelyHidden = await isTaskEffectivelyAgentHidden(taskId, tx);
     const persistedHidden = requestedHidden || parentEffectivelyHidden;
+    if (hasMentions && persistedHidden) {
+      throw new HTTPException(400, {
+        message: "hidden comments cannot mention agent sessions",
+      });
+    }
     await assertContentAssetReferencesAvailable(content, { taskId }, tx);
     const [row] = await tx
       .insert(activityTable)
@@ -126,6 +164,19 @@ async function createComment(
           ),
         );
     }
+    if (hasMentions) {
+      const rows = await enqueueSessionMentions(tx, {
+        commentId: row.id,
+        taskId,
+        senderUserId: userId,
+        senderSessionId: options.senderSessionId ?? null,
+        recipientSessionIds: mentionSessionIds,
+        clientActionKey: options.clientActionKey ?? null,
+        credentialFingerprint: options.credentialFingerprint ?? null,
+        authMode: options.authMode ?? null,
+      });
+      sessionMessageReceipts = rows.map(presentSessionMessageReceipt);
+    }
     return row;
   });
 
@@ -136,7 +187,9 @@ async function createComment(
   const steerableText = content
     .replace(/<kaneo-attachment\b[^>]*\/\s*>/gi, "")
     .trim();
-  if (!actorIsAgent && !activity.agentHidden && steerableText) {
+  // SPEC-2026-12-06 T4: a comment with explicit session mentions skips the
+  // implicit formal-run steer to avoid an unresolvable duplicate recipient.
+  if (!actorIsAgent && !activity.agentHidden && steerableText && !hasMentions) {
     let hasAdHocBinding = true;
     try {
       hasAdHocBinding = Boolean(await findActiveBindingForTask(taskId));
@@ -233,6 +286,9 @@ async function createComment(
     ...activity,
     effectiveAgentHidden: activity.agentHidden,
     eventData: stripReservedActorFromEventData(activity.eventData),
+    ...(sessionMessageReceipts !== undefined
+      ? { sessionMessageReceipts }
+      : {}),
   };
 }
 

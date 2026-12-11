@@ -1421,6 +1421,48 @@ export async function fenceBindingForRunClaim(
         ),
       ),
     );
+  // SPEC-2026-12-06 H2: fence delegation grants and session messages tied
+  // to the revoked bindings, or zombie grants would poison the scope.
+  for (const binding of bindings) {
+    await tx
+      .update(schema.agentDelegationGrantTable)
+      .set({
+        status: "stale",
+        capabilityHash: null,
+        inviteHash: null,
+        generation: sql`${schema.agentDelegationGrantTable.generation} + 1`,
+        revision: sql`${schema.agentDelegationGrantTable.revision} + 1`,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(schema.agentDelegationGrantTable.parentBindingId, binding.id),
+          inArray(schema.agentDelegationGrantTable.status, [
+            "prepared",
+            "active",
+            "ready_for_review",
+          ]),
+        ),
+      );
+    await tx
+      .update(schema.agentSessionMessageTable)
+      .set({ state: "stale", updatedAt: new Date() })
+      .where(
+        and(
+          eq(schema.agentSessionMessageTable.sourceBindingId, binding.id),
+          eq(schema.agentSessionMessageTable.state, "queued"),
+        ),
+      );
+    await tx
+      .update(schema.agentSessionMessageTable)
+      .set({ state: "unknown", updatedAt: new Date() })
+      .where(
+        and(
+          eq(schema.agentSessionMessageTable.sourceBindingId, binding.id),
+          eq(schema.agentSessionMessageTable.state, "claimed"),
+        ),
+      );
+  }
   for (const binding of bindings) {
     await tx
       .update(schema.agentSessionBindingTable)

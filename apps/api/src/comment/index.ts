@@ -23,6 +23,9 @@ const comment = new Hono<{
   Variables: {
     userId: string;
     apiKey?: { id: string };
+    piSessionId?: string | null;
+    authMode?: string;
+    delegation?: unknown;
   };
 }>()
   .get(
@@ -86,6 +89,12 @@ const comment = new Hono<{
         clientActionKey: v.optional(
           v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
         ),
+        mentionSessionIds: v.optional(
+          v.pipe(
+            v.array(v.pipe(v.string(), v.minLength(1), v.maxLength(200))),
+            v.maxLength(20),
+          ),
+        ),
       }),
     ),
     workspaceAccess.fromTaskId(),
@@ -93,7 +102,8 @@ const comment = new Hono<{
     requireWorkspacePermission({ task: ["update"] }),
     async (c) => {
       const { taskId } = c.req.valid("param");
-      const { content, agentHidden, clientActionKey } = c.req.valid("json");
+      const { content, agentHidden, clientActionKey, mentionSessionIds } =
+        c.req.valid("json");
       const userId = c.get("userId");
       const actorIsAgent = requestActorIsAgent(c);
       const newComment = await createComment(
@@ -104,6 +114,13 @@ const comment = new Hono<{
         {
           agentHidden: actorIsAgent ? false : agentHidden,
           clientActionKey: actorIsAgent ? undefined : clientActionKey,
+          mentionSessionIds,
+          senderSessionId:
+            (c.get("piSessionId") as string | null | undefined) ?? null,
+          credentialFingerprint: c.get("apiKey")?.id
+            ? `apikey:${c.get("apiKey")!.id}`
+            : null,
+          authMode: c.get("apiKey") ? "x-api-key" : null,
         },
       );
       return c.json(newComment);

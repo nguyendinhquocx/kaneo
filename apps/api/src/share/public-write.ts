@@ -2,12 +2,13 @@ import { and, asc, eq, inArray, max } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
 import { isProjectAgentControlled } from "../project/controllers/public-project-dto";
-import { isTaskEffectivelyAgentHidden } from "../task/agent-hidden-visibility";
 import {
   assertContentAssetReferencesAvailable,
   assertNoAssetReferencesOnNewOwner,
+  assertNoNewCrossSurfaceReferences,
   deleteOrphanedAssets,
 } from "../storage/cleanup-assets";
+import { isTaskEffectivelyAgentHidden } from "../task/agent-hidden-visibility";
 import { assertTaskContentRevision } from "../task/content-revision";
 import { claimTaskNumber } from "../task/controllers/claim-task-numbers";
 import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
@@ -315,10 +316,7 @@ export async function publicUpdateTask(
   }
   // SPEC-2026-12-02-kaneo-agent-hidden-context-items: bearer guests can
   // never read or write an effectively hidden card.
-  if (
-    task.agentHidden ||
-    (await isTaskEffectivelyAgentHidden(task.id))
-  ) {
+  if (task.agentHidden || (await isTaskEffectivelyAgentHidden(task.id))) {
     throw new HTTPException(404, { message: "Not found" });
   }
 
@@ -492,12 +490,24 @@ export async function publicUpdateDocument(
       { documentId: lockedDocument.id },
       tx,
     );
+    // SPEC-2026-12-06 T4: share writers are human-class — clear stale agent
+    // attribution in the same CAS transaction; no new cross-surface refs.
+    await assertNoNewCrossSurfaceReferences(
+      body.content,
+      lockedDocument.content,
+      {
+        documentId: lockedDocument.id,
+        allowedSurface: "document",
+        executor: tx,
+      },
+    );
     const [row] = await tx
       .update(schema.documentTable)
       .set({
         title: body.title,
         content: body.content,
         revision: body.revision + 1,
+        lastEditedByAgentActor: null,
       })
       .where(
         and(

@@ -10,6 +10,7 @@ async function createComment({
   comment,
   agentHidden,
   clientActionKey,
+  mentionSessionIds,
 }: CreateCommentRequest) {
   const response = await client.activity.comment.$post({
     json: {
@@ -17,6 +18,7 @@ async function createComment({
       comment,
       agentHidden,
       clientActionKey,
+      ...(mentionSessionIds?.length ? { mentionSessionIds } : {}),
     },
   });
 

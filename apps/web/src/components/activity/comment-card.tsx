@@ -29,6 +29,7 @@ import { formatDateTime, formatRelativeTime } from "@/lib/format";
 import { getInitials } from "@/lib/get-initials";
 import { toast } from "@/lib/toast";
 import SendCommentToPiAction from "./send-comment-to-pi-action";
+import CommentSessionReceipts from "./comment-session-receipts";
 
 type CommentCardProps = {
   commentId: string;
@@ -327,6 +328,10 @@ export default function CommentCard({
             onCancelShortcut={isEditing ? handleCancel : undefined}
           />
         </div>
+
+        {!shareCapability ? (
+          <CommentSessionReceipts commentId={commentId} />
+        ) : null}
 
         {canSendToPi ? (
           <div className="flex justify-end px-3 pb-2">

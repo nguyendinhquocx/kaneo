@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import AgentAssignmentIndicator from "./agent-assignment-indicator";
 
@@ -7,6 +7,8 @@ vi.mock("react-i18next", () => ({
     t: (key: string, vars?: Record<string, string>) => {
       const table: Record<string, string> = {
         "detail.agentBinding.host": `Host: ${vars?.host ?? ""}`,
+        "detail.agentBinding.online": "Pi connected",
+        "detail.agentBinding.offline": "Pi offline",
       };
       return table[key] ?? key;
     },
@@ -15,8 +17,8 @@ vi.mock("react-i18next", () => ({
 
 afterEach(cleanup);
 
-describe("AgentAssignmentIndicator (SPEC-2026-12-04 T6, Revision 1 T-r2)", () => {
-  it("shows only the session title next to the dot — no status text, no pill", () => {
+describe("AgentAssignmentIndicator (SPEC-2026-12-04 T6 + SPEC-2026-12-06 T1)", () => {
+  it("shows only dot + title at rest, with status and host in the accessible name", () => {
     render(
       <AgentAssignmentIndicator
         assignment={{
@@ -28,15 +30,13 @@ describe("AgentAssignmentIndicator (SPEC-2026-12-04 T6, Revision 1 T-r2)", () =>
     );
 
     expect(screen.getByText("Fix build")).toBeInTheDocument();
-    expect(screen.getByRole("img", { name: "Fix build" })).toHaveAttribute(
-      "tabindex",
-      "0",
-    );
-    // No online/offline status text and no leaked i18n keys.
-    expect(screen.queryByText(/Pi (connected|offline)/)).toBeNull();
+    // Resting visual: no status text, no pill chrome (owner Revision 1).
+    expect(screen.queryByText("Pi connected")).toBeNull();
     expect(screen.queryByText(/agentBinding\./)).toBeNull();
-    // No background pill chrome.
-    const badge = screen.getByRole("img", { name: "Fix build" });
+    const badge = screen.getByRole("button", {
+      name: "Fix build · Pi connected · Host: pi-laptop",
+    });
+    expect(badge).toHaveAttribute("tabindex", "0");
     expect(badge.className).not.toContain("bg-muted");
     expect(badge.className).not.toContain("border");
     // No session/principal id is ever rendered.
@@ -51,7 +51,9 @@ describe("AgentAssignmentIndicator (SPEC-2026-12-04 T6, Revision 1 T-r2)", () =>
     );
 
     expect(
-      screen.getByRole("img", { name: "Refactor widget" }),
+      screen.getByRole("button", {
+        name: "Refactor widget · Pi offline",
+      }),
     ).toBeInTheDocument();
     const dot = document.querySelector(".bg-muted-foreground\\/60");
     expect(dot).not.toBeNull();
@@ -65,7 +67,6 @@ describe("AgentAssignmentIndicator (SPEC-2026-12-04 T6, Revision 1 T-r2)", () =>
     );
     const dot = document.querySelector(".bg-emerald-500");
     expect(dot).not.toBeNull();
-    // Host surfaces as the native tooltip only, not as extra visible text.
     expect(
       screen.getByTitle("Ship feature · Host: pi-prodesk"),
     ).toBeInTheDocument();
@@ -88,5 +89,55 @@ describe("AgentAssignmentIndicator (SPEC-2026-12-04 T6, Revision 1 T-r2)", () =>
       />,
     );
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it("reveals status text on focus and hides it again on Escape", () => {
+    render(
+      <AgentAssignmentIndicator
+        assignment={{
+          title: "Fix build",
+          host: "pi-laptop",
+          online: false,
+        }}
+      />,
+    );
+    const badge = screen.getByRole("button", {
+      name: /Fix build · Pi offline/,
+    });
+
+    fireEvent.focus(badge);
+    expect(screen.getByText("Pi offline")).toBeInTheDocument();
+
+    fireEvent.keyDown(badge, { key: "Escape" });
+    expect(screen.queryByText("Pi offline")).toBeNull();
+  });
+
+  it("toggles pinned status with Enter/Space/click and stops row activation", () => {
+    const onRowClick = vi.fn();
+    render(
+      // biome-ignore lint/a11y/noStaticElementInteractions: test harness row capturing bubbled events
+      <div onClick={onRowClick} onKeyDown={onRowClick}>
+        <AgentAssignmentIndicator
+          assignment={{
+            title: "Fix build",
+            host: "pi-laptop",
+            online: true,
+          }}
+        />
+      </div>,
+    );
+    const badge = screen.getByRole("button", { name: /Fix build/ });
+
+    fireEvent.click(badge);
+    expect(screen.getByText("Pi connected")).toBeInTheDocument();
+    expect(onRowClick).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(badge, { key: "Enter" });
+    expect(screen.queryByText("Pi connected")).toBeNull();
+    expect(onRowClick).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(badge, { key: " " });
+    expect(screen.getByText("Pi connected")).toBeInTheDocument();
+    expect(onRowClick).not.toHaveBeenCalled();
   });
 });

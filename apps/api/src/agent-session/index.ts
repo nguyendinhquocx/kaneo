@@ -2,13 +2,18 @@
 // routes. Authenticated (session or API key). The agentPrincipalId comes
 // from the caller's local config (extension env), never from model args,
 // and the server re-proves ownership against the principal row.
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, gte, or } from "drizzle-orm";
 import type { Context, Next } from "hono";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { describeRoute, validator } from "hono-openapi";
 import * as v from "valibot";
 import db, { schema } from "../database";
+import { createDocumentComment } from "../document/controllers/document-comment-controllers";
+import {
+  createDocument,
+  updateDocument,
+} from "../document/controllers/document-controllers";
 import {
   phaseCardTaskGuard,
   requestActorIsAgent,
@@ -19,6 +24,16 @@ import { getPrivateObject } from "../storage/s3";
 import { authenticateApiRequest } from "../utils/authenticate-api-request";
 import { requireWorkspacePermission } from "../utils/require-workspace-permission";
 import { workspaceAccess } from "../utils/workspace-access-middleware";
+import {
+  AGENT_ACTOR_VERSION,
+  type AgentActor,
+  clampSessionTitle,
+} from "./agent-actor";
+import { projectAgentActorsForViewer } from "./agent-actor-projection";
+import {
+  createAgentSessionComment,
+  resolveAgentSessionIdentity,
+} from "./agent-comment-service";
 import {
   bindAgentSession,
   bindingTaskScope,
@@ -45,6 +60,7 @@ import {
   canBindingReadAsset,
   canBindingReadDeliveredHiddenCommentAsset,
 } from "./card-tools";
+import { getCommentContext } from "./comment-context";
 import {
   acknowledgeCommentDelivery,
   claimNextCommentDelivery,
@@ -58,9 +74,36 @@ import {
   assertSessionPresenceForWebBind,
   listAgentSessionRoster,
 } from "./presence-service";
-import { createAgentSessionComment } from "./agent-comment-service";
-import { getCommentContext } from "./comment-context";
-import { projectAgentActorsForViewer } from "./agent-actor-projection";
+import {
+  acceptDelegation,
+  checkpointDelegation,
+  claimDelegation,
+  delegatedContext,
+  delegatedCreateSubtask,
+  delegatedDeleteDescendant,
+  delegatedUpdateTask,
+  delegationStatus,
+  listDelegationsForChildRoots,
+  listDelegationsForParent,
+  listGrantsForExactTask,
+  prepareDelegation,
+  releaseDelegationSession,
+  renewDelegation,
+  requestDelegationChanges,
+  resumeDelegation,
+  revokeDelegation,
+  sessionDelegationState,
+  STALE_DELEGATION_CODE,
+  type DelegationCapabilityContext,
+} from "./delegation-service";
+import {
+  acknowledgeSessionMessage,
+  claimNextSessionMessage,
+  createDelegatedSessionComment,
+  getSessionMessageReceiptHistory,
+  resendSessionMessage,
+} from "./session-message-service";
+import { resolveTaskSubtreeScope } from "../share/task-share-access";
 
 const app = new Hono<{
   Variables: {
@@ -85,6 +128,12 @@ const agentSessionCommentBody = v.object({
   // account's own presence/binding rows; it is never trusted as identity.
   sessionId: v.pipe(v.string(), v.minLength(1), v.maxLength(200)),
   idempotencyKey: v.optional(v.pipe(v.string(), v.maxLength(128))),
+  mentionSessionIds: v.optional(
+    v.pipe(
+      v.array(v.pipe(v.string(), v.minLength(1), v.maxLength(200))),
+      v.maxLength(20),
+    ),
+  ),
 });
 
 function buildAgentSessionCommentRoute(
@@ -98,6 +147,7 @@ function buildAgentSessionCommentRoute(
       content: string;
       sessionId: string;
       idempotencyKey?: string;
+      mentionSessionIds?: string[];
     };
     const activity = await createAgentSessionComment({
       userId: getUserId(c),
@@ -106,6 +156,7 @@ function buildAgentSessionCommentRoute(
       sessionId: body.sessionId,
       channel,
       idempotencyKey: body.idempotencyKey,
+      mentionSessionIds: body.mentionSessionIds,
     });
     // Create responses run through the SAME viewer-aware projection as
     // reads: the snapshot card surfaces only when this caller (user + API-key
@@ -122,6 +173,7 @@ function buildAgentSessionCommentRoute(
       createdAt: activity.createdAt,
       userId: activity.userId,
       agentActor: projections.get(activity.id) ?? null,
+      sessionMessageReceipts: activity.sessionMessageReceipts ?? [],
     });
   };
 }
@@ -359,7 +411,7 @@ app.post(
       // poller. 1 only when the poller parses structured commentAuthor;
       // old/missing clients write 0. Compatibility signal only.
       commentDeliveryVersion: v.optional(
-        v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(1)),
+        v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(2)),
       ),
     }),
   ),
@@ -452,6 +504,38 @@ app.post(
       });
     }
     const body = c.req.valid("json");
+    // SPEC-2026-12-06 T4: Send-to-Pi is hidden/rejected for a target that
+    // was already selected as a session mention on this comment.
+    const [targetBinding] = await db
+      .select({ sessionId: schema.agentSessionBindingTable.sessionId })
+      .from(schema.agentSessionBindingTable)
+      .where(
+        eq(
+          schema.agentSessionBindingTable.id,
+          c.req.param("bindingId") ?? "",
+        ),
+      )
+      .limit(1);
+    if (targetBinding) {
+      const [alreadyMentioned] = await db
+        .select({ id: schema.agentSessionMessageTable.id })
+        .from(schema.agentSessionMessageTable)
+        .where(
+          and(
+            eq(schema.agentSessionMessageTable.commentId, body.commentId),
+            eq(
+              schema.agentSessionMessageTable.recipientSessionId,
+              targetBinding.sessionId,
+            ),
+          ),
+        )
+        .limit(1);
+      if (alreadyMentioned) {
+        throw new HTTPException(409, {
+          message: "session already mentioned on this comment",
+        });
+      }
+    }
     const result = await queueCommentDelivery({
       userId: getUserId(c),
       bindingId: c.req.param("bindingId") ?? "",
@@ -581,7 +665,7 @@ app.post(
       sessionId: v.pipe(v.string(), v.minLength(1), v.maxLength(200)),
       generation: v.pipe(v.number(), v.integer(), v.minValue(1)),
       commentDeliveryVersion: v.optional(
-        v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(1)),
+        v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(2)),
       ),
     }),
   ),
@@ -1123,12 +1207,7 @@ app.get(
     "query",
     v.object({
       descriptionOffset: v.optional(
-        v.pipe(
-          v.string(),
-          v.transform(Number),
-          v.integer(),
-          v.minValue(0),
-        ),
+        v.pipe(v.string(), v.transform(Number), v.integer(), v.minValue(0)),
       ),
       childrenCursor: v.optional(v.string()),
       commentsCursor: v.optional(v.string()),
@@ -1231,6 +1310,772 @@ app.get(
     } catch {
       throw new HTTPException(404, { message: "Not found" });
     }
+  },
+);
+
+// --- SPEC-2026-12-06 T4 session-aware Vault document routes ----------------
+// Identity is derived server-side from the caller's own presence/principal
+// rows (resolveAgentSessionIdentity); sessionId in the body is a lookup
+// key for that proof, never an identity claim. Model-supplied actor fields
+// are rejected by the schemas (unknown keys fail closed at valibot object
+// level for these routes' explicit fields).
+
+const requireTaskRead = requireWorkspacePermission({ task: ["read"] });
+
+async function resolveDocumentAgentActor(
+  userId: string,
+  sessionId: string,
+): Promise<AgentActor> {
+  const { principal, presence, binding } = await resolveAgentSessionIdentity({
+    userId,
+    sessionId,
+  });
+  return {
+    version: AGENT_ACTOR_VERSION,
+    actorType: "agent_session",
+    agentPrincipalId: principal.id,
+    hostId: presence.host || principal.hostId,
+    sessionId,
+    sessionTitle: clampSessionTitle(presence.title),
+    executionContext: null,
+    bindingAtCreation: null,
+    shareVisibilityAtCreation: binding ? "bound_agent" : "member",
+  };
+}
+
+function documentMetadataDto(document: {
+  id: string;
+  projectId: string;
+  title: string;
+  revision: number;
+  archivedAt: Date | null;
+  createdByAgentActor?: unknown;
+  lastEditedByAgentActor?: unknown;
+  createdAt: Date;
+  updatedAt: Date;
+}) {
+  return {
+    id: document.id,
+    projectId: document.projectId,
+    title: document.title,
+    revision: document.revision,
+    archivedAt: document.archivedAt,
+    createdByAgentActor: document.createdByAgentActor ?? null,
+    lastEditedByAgentActor: document.lastEditedByAgentActor ?? null,
+    createdAt: document.createdAt,
+    updatedAt: document.updatedAt,
+  };
+}
+
+const agentDocumentCreateBody = v.object({
+  projectId: v.pipe(v.string(), v.minLength(1)),
+  title: v.pipe(v.string(), v.minLength(1)),
+  content: v.optional(v.string()),
+  sessionId: v.pipe(v.string(), v.minLength(1), v.maxLength(200)),
+});
+
+const agentDocumentUpdateBody = v.object({
+  title: v.pipe(v.string(), v.minLength(1)),
+  content: v.string(),
+  expectedRevision: v.pipe(v.number(), v.integer(), v.minValue(1)),
+  sessionId: v.pipe(v.string(), v.minLength(1), v.maxLength(200)),
+});
+
+const agentDocumentCommentBody = v.object({
+  content: v.pipe(v.string(), v.minLength(1)),
+  sessionId: v.pipe(v.string(), v.minLength(1), v.maxLength(200)),
+  clientActionKey: v.pipe(v.string(), v.minLength(1), v.maxLength(256)),
+});
+
+app.post(
+  "/documents",
+  describeRoute({
+    operationId: "createAgentSessionDocument",
+    tags: ["Agent Sessions"],
+    description:
+      "Create a Vault document attributed to a Pi/Li session (server-derived actor; no hard delete)",
+  }),
+  validator("json", agentDocumentCreateBody),
+  workspaceAccess.fromProjectId(),
+  requireTaskUpdate,
+  async (c) => {
+    const body = c.req.valid("json");
+    const actor = await resolveDocumentAgentActor(getUserId(c), body.sessionId);
+    const document = await createDocument(
+      body.projectId,
+      body.title,
+      body.content ?? "",
+      getUserId(c),
+      actor,
+    );
+    return c.json(documentMetadataDto(document));
+  },
+);
+
+app.put(
+  "/documents/:documentId",
+  describeRoute({
+    operationId: "updateAgentSessionDocument",
+    tags: ["Agent Sessions"],
+    description:
+      "Full-replace a Vault document with revision CAS and server-derived editor attribution",
+  }),
+  validator("json", agentDocumentUpdateBody),
+  workspaceAccess.fromDocument("documentId"),
+  requireTaskUpdate,
+  async (c) => {
+    const body = c.req.valid("json");
+    const actor = await resolveDocumentAgentActor(getUserId(c), body.sessionId);
+    const updated = await updateDocument(
+      c.req.param("documentId") ?? "",
+      body.title,
+      body.content,
+      body.expectedRevision,
+      actor,
+    );
+    return c.json(documentMetadataDto(updated));
+  },
+);
+
+app.post(
+  "/documents/:documentId/comments",
+  describeRoute({
+    operationId: "createAgentSessionDocumentComment",
+    tags: ["Agent Sessions"],
+    description:
+      "Comment on a Vault document as a Pi/Li session; idempotent per clientActionKey",
+  }),
+  validator("json", agentDocumentCommentBody),
+  workspaceAccess.fromDocument("documentId"),
+  requireTaskUpdate,
+  async (c) => {
+    const body = c.req.valid("json");
+    const actor = await resolveDocumentAgentActor(getUserId(c), body.sessionId);
+    const comment = await createDocumentComment(
+      c.req.param("documentId") ?? "",
+      getUserId(c),
+      body.content,
+      { agentActor: actor, clientActionKey: body.clientActionKey },
+    );
+    return c.json({
+      id: comment.id,
+      documentId: comment.documentId,
+      createdAt: comment.createdAt,
+      updatedAt: comment.updatedAt,
+      agentActor: comment.agentActor,
+    });
+  },
+);
+
+app.get(
+  "/documents/:documentId/assets/:assetId",
+  describeRoute({
+    operationId: "getAgentSessionDocumentAsset",
+    tags: ["Agent Sessions"],
+    description:
+      "Read one Vault document asset after ACL + exact document ownership checks",
+  }),
+  validator(
+    "query",
+    v.object({
+      sessionId: v.pipe(v.string(), v.minLength(1), v.maxLength(200)),
+    }),
+  ),
+  workspaceAccess.fromDocument("documentId"),
+  requireTaskRead,
+  async (c) => {
+    const { sessionId } = c.req.valid("query");
+    await resolveDocumentAgentActor(getUserId(c), sessionId);
+    const [asset] = await db
+      .select({
+        id: schema.assetTable.id,
+        objectKey: schema.assetTable.objectKey,
+        filename: schema.assetTable.filename,
+        mimeType: schema.assetTable.mimeType,
+      })
+      .from(schema.assetTable)
+      .where(
+        and(
+          eq(schema.assetTable.id, c.req.param("assetId") ?? ""),
+          eq(schema.assetTable.documentId, c.req.param("documentId") ?? ""),
+        ),
+      )
+      .limit(1);
+    if (!asset) {
+      throw new HTTPException(404, { message: "Not found" });
+    }
+    try {
+      const object = await getPrivateObject(asset.objectKey);
+      return buildAssetResponse(asset, object, "private, no-store");
+    } catch {
+      throw new HTTPException(404, { message: "Not found" });
+    }
+  },
+);
+
+// --- SPEC-2026-12-06 scoped delegation + session messages ------------------
+
+function getDelegationCtx(c: Context): DelegationCapabilityContext | undefined {
+  return (c as unknown as { get: (k: string) => unknown }).get(
+    "delegation",
+  ) as DelegationCapabilityContext | undefined;
+}
+
+function requireDelegation(c: Context): DelegationCapabilityContext {
+  const ctx = getDelegationCtx(c);
+  if (!ctx) {
+    throw new HTTPException(409, { message: STALE_DELEGATION_CODE });
+  }
+  return ctx;
+}
+
+function requirePiSessionId(c: Context): string {
+  const header =
+    c.req.header("X-Kaneo-Pi-Session-Id")?.trim() ||
+    ((c as unknown as { get: (k: string) => unknown }).get("piSessionId") as
+      | string
+      | null
+      | undefined) ||
+    null;
+  if (!header) {
+    throw new HTTPException(400, {
+      message: "X-Kaneo-Pi-Session-Id header is required",
+    });
+  }
+  return header;
+}
+
+// Parent lifecycle routes are Pi-parent only: the runtime session header
+// must be present and equal the bound parent session in the body. A
+// delegated capability is already denied by the central guard on these
+// paths; this binds owner-key calls to the exact parent session too.
+function assertParentRuntimeSession(c: Context, parentSessionId: string) {
+  const header = c.req.header("X-Kaneo-Pi-Session-Id")?.trim();
+  if (!header || header !== parentSessionId) {
+    throw new HTTPException(403, {
+      message:
+        "parent delegation lifecycle requires the bound parent runtime session header",
+    });
+  }
+}
+
+const parentDelegationBody = v.object({
+  grantId: v.pipe(v.string(), v.minLength(1)),
+  parentBindingId: v.pipe(v.string(), v.minLength(1)),
+  parentSessionId: v.pipe(v.string(), v.minLength(1), v.maxLength(200)),
+  parentGeneration: v.pipe(v.number(), v.integer(), v.minValue(1)),
+});
+
+app.post(
+  "/delegations/prepare",
+  describeRoute({ operationId: "prepareSubtaskDelegation", tags: ["Agent Sessions"] }),
+  validator(
+    "json",
+    v.object({
+      rootTaskId: v.pipe(v.string(), v.minLength(1)),
+      parentBindingId: v.pipe(v.string(), v.minLength(1)),
+      parentSessionId: v.pipe(v.string(), v.minLength(1), v.maxLength(200)),
+      parentGeneration: v.pipe(v.number(), v.integer(), v.minValue(1)),
+      targetSessionId: v.optional(
+        v.pipe(v.string(), v.minLength(1), v.maxLength(200)),
+      ),
+      targetPrincipalId: v.optional(v.pipe(v.string(), v.minLength(1))),
+      vaultDocIds: v.optional(v.pipe(v.array(v.pipe(v.string(), v.minLength(1))), v.maxLength(50))),
+      vaultWriteDocIds: v.optional(v.pipe(v.array(v.pipe(v.string(), v.minLength(1))), v.maxLength(50))),
+      vaultCreateProjectId: v.optional(v.pipe(v.string(), v.minLength(1))),
+    }),
+  ),
+  async (c) => {
+    const body = c.req.valid("json");
+    assertParentRuntimeSession(c, body.parentSessionId);
+    return c.json(
+      await prepareDelegation({ userId: getUserId(c), ...body }),
+    );
+  },
+);
+
+app.get(
+  "/delegations",
+  describeRoute({ operationId: "listDelegations", tags: ["Agent Sessions"] }),
+  validator(
+    "query",
+    v.object({ parentBindingId: v.pipe(v.string(), v.minLength(1)) }),
+  ),
+  async (c) => {
+    const { parentBindingId } = c.req.valid("query");
+    return c.json({
+      delegations: await listDelegationsForParent({
+        userId: getUserId(c),
+        parentBindingId,
+      }),
+    });
+  },
+);
+
+app.get(
+  "/delegations/status",
+  describeRoute({ operationId: "getDelegationStatus", tags: ["Agent Sessions"] }),
+  validator(
+    "query",
+    v.object({ grantId: v.pipe(v.string(), v.minLength(1)) }),
+  ),
+  async (c) => {
+    const { grantId } = c.req.valid("query");
+    return c.json(
+      await delegationStatus({ userId: getUserId(c), grantId }),
+    );
+  },
+);
+
+for (const [path, operationId, fn] of [
+  ["/delegations/revoke", "revokeDelegation", revokeDelegation],
+  ["/delegations/renew", "renewDelegation", renewDelegation],
+  ["/delegations/accept", "acceptDelegation", acceptDelegation],
+  ["/delegations/request-changes", "requestDelegationChanges", requestDelegationChanges],
+] as const) {
+  app.post(
+    path,
+    describeRoute({ operationId, tags: ["Agent Sessions"] }),
+    validator("json", parentDelegationBody),
+    async (c) => {
+      const body = c.req.valid("json");
+      assertParentRuntimeSession(c, body.parentSessionId);
+      return c.json(await fn({ userId: getUserId(c), ...body }));
+    },
+  );
+}
+
+app.post(
+  "/delegations/release",
+  describeRoute({ operationId: "releaseDelegationSession", tags: ["Agent Sessions"] }),
+  validator(
+    "json",
+    v.object({
+      grantId: v.pipe(v.string(), v.minLength(1)),
+      parentBindingId: v.pipe(v.string(), v.minLength(1)),
+    }),
+  ),
+  async (c) => {
+    const body = c.req.valid("json");
+    const [bindingRow] = await db
+      .select({ sessionId: schema.agentSessionBindingTable.sessionId })
+      .from(schema.agentSessionBindingTable)
+      .where(eq(schema.agentSessionBindingTable.id, body.parentBindingId))
+      .limit(1);
+    if (bindingRow) {
+      assertParentRuntimeSession(c, bindingRow.sessionId);
+    }
+    return c.json(
+      await releaseDelegationSession({ userId: getUserId(c), ...body }),
+    );
+  },
+);
+
+app.post(
+  "/delegations/claim",
+  describeRoute({ operationId: "claimDelegation", tags: ["Agent Sessions"] }),
+  validator(
+    "json",
+    v.object({
+      inviteToken: v.pipe(v.string(), v.minLength(1)),
+      agentPrincipalId: v.optional(v.pipe(v.string(), v.minLength(1))),
+    }),
+  ),
+  async (c) => {
+    const body = c.req.valid("json");
+    return c.json(
+      await claimDelegation({
+        userId: getUserId(c),
+        inviteToken: body.inviteToken,
+        sessionId: requirePiSessionId(c),
+        agentPrincipalId: body.agentPrincipalId,
+        credentialFingerprint: c.get("apiKey")?.id
+          ? `apikey:${c.get("apiKey")!.id}`
+          : undefined,
+      }),
+    );
+  },
+);
+
+app.post(
+  "/delegations/resume",
+  describeRoute({ operationId: "resumeDelegation", tags: ["Agent Sessions"] }),
+  validator(
+    "json",
+    v.object({ agentPrincipalId: v.optional(v.pipe(v.string(), v.minLength(1))) }),
+  ),
+  async (c) => {
+    const body = c.req.valid("json");
+    return c.json(
+      await resumeDelegation({
+        userId: getUserId(c),
+        sessionId: requirePiSessionId(c),
+        agentPrincipalId: body.agentPrincipalId,
+      }),
+    );
+  },
+);
+
+app.post(
+  "/delegations/session-state",
+  describeRoute({ operationId: "getDelegationSessionState", tags: ["Agent Sessions"] }),
+  validator("json", v.object({})),
+  async (c) =>
+    c.json(
+      await sessionDelegationState({
+        userId: getUserId(c),
+        sessionId: requirePiSessionId(c),
+      }),
+    ),
+);
+
+app.get(
+  "/delegations/me/context",
+  describeRoute({ operationId: "getDelegatedContext", tags: ["Agent Sessions"] }),
+  async (c) => c.json(await delegatedContext(requireDelegation(c))),
+);
+
+app.post(
+  "/delegations/me/checkpoint",
+  describeRoute({ operationId: "checkpointDelegation", tags: ["Agent Sessions"] }),
+  validator("json", v.object({ summary: v.pipe(v.string(), v.minLength(1), v.maxLength(4000)) })),
+  async (c) =>
+    c.json(await checkpointDelegation(requireDelegation(c), c.req.valid("json").summary)),
+);
+
+app.post(
+  "/delegations/me/update",
+  describeRoute({ operationId: "updateDelegatedTask", tags: ["Agent Sessions"] }),
+  validator(
+    "json",
+    v.object({
+      taskId: v.pipe(v.string(), v.minLength(1)),
+      expectedContentRevision: v.pipe(v.number(), v.integer(), v.minValue(1)),
+      title: v.optional(v.pipe(v.string(), v.minLength(1))),
+      description: v.optional(v.nullable(v.string())),
+      status: v.optional(v.pipe(v.string(), v.minLength(1))),
+      priority: v.optional(v.pipe(v.string(), v.minLength(1))),
+      startDate: v.optional(v.nullable(v.string())),
+      dueDate: v.optional(v.nullable(v.string())),
+      workMarkerCounts: v.optional(v.unknown()),
+    }),
+  ),
+  async (c) => c.json(await delegatedUpdateTask(requireDelegation(c), c.req.valid("json"))),
+);
+
+app.post(
+  "/delegations/me/create-subtask",
+  describeRoute({ operationId: "createDelegatedSubtask", tags: ["Agent Sessions"] }),
+  validator(
+    "json",
+    v.object({
+      parentTaskId: v.pipe(v.string(), v.minLength(1)),
+      title: v.pipe(v.string(), v.minLength(1)),
+      description: v.optional(v.string()),
+      status: v.optional(v.pipe(v.string(), v.minLength(1))),
+      priority: v.optional(v.pipe(v.string(), v.minLength(1))),
+      expectedParentContentRevision: v.pipe(v.number(), v.integer(), v.minValue(1)),
+    }),
+  ),
+  async (c) =>
+    c.json(await delegatedCreateSubtask(requireDelegation(c), c.req.valid("json"))),
+);
+
+app.post(
+  "/delegations/me/delete-descendant",
+  describeRoute({ operationId: "deleteDelegatedDescendant", tags: ["Agent Sessions"] }),
+  validator(
+    "json",
+    v.object({
+      taskId: v.pipe(v.string(), v.minLength(1)),
+      expectedContentRevision: v.pipe(v.number(), v.integer(), v.minValue(1)),
+    }),
+  ),
+  async (c) =>
+    c.json(await delegatedDeleteDescendant(requireDelegation(c), c.req.valid("json"))),
+);
+
+app.post(
+  "/delegations/me/comment",
+  describeRoute({ operationId: "createDelegatedComment", tags: ["Agent Sessions"] }),
+  validator(
+    "json",
+    v.object({
+      taskId: v.pipe(v.string(), v.minLength(1)),
+      content: v.pipe(v.string(), v.minLength(1)),
+      mentionSessionIds: v.optional(
+        v.pipe(v.array(v.pipe(v.string(), v.minLength(1), v.maxLength(200))), v.maxLength(20)),
+      ),
+      clientActionKey: v.optional(v.pipe(v.string(), v.maxLength(128))),
+      agentHidden: v.optional(v.boolean()),
+    }),
+  ),
+  async (c) => {
+    const body = c.req.valid("json");
+    if (body.agentHidden === true) {
+      throw new HTTPException(403, {
+        message: "hidden comments cannot be created by a delegated session",
+      });
+    }
+    return c.json(await createDelegatedSessionComment(requireDelegation(c), body));
+  },
+);
+
+app.get(
+  "/session-messages/claim",
+  describeRoute({ operationId: "claimSessionMessage", tags: ["Agent Sessions"] }),
+  validator(
+    "query",
+    v.object({
+      waitMs: v.optional(
+        v.pipe(v.string(), v.transform(Number), v.integer(), v.minValue(0), v.maxValue(25_000)),
+      ),
+    }),
+  ),
+  async (c) => {
+    const query = c.req.valid("query");
+    const delegation = getDelegationCtx(c);
+    const sessionId = delegation?.sessionId ?? requirePiSessionId(c);
+    return c.json(
+      await claimNextSessionMessage({
+        userId: getUserId(c),
+        sessionId,
+        waitMs: query.waitMs,
+        apiKey: c.get("apiKey"),
+        delegation,
+      }),
+    );
+  },
+);
+
+app.post(
+  "/session-messages/ack",
+  describeRoute({ operationId: "ackSessionMessage", tags: ["Agent Sessions"] }),
+  validator(
+    "json",
+    v.object({
+      messageId: v.pipe(v.string(), v.minLength(1)),
+      outcome: v.picklist(["enqueued", "failed_before_send"]),
+    }),
+  ),
+  async (c) => {
+    const delegation = getDelegationCtx(c);
+    const sessionId = delegation?.sessionId ?? requirePiSessionId(c);
+    const body = c.req.valid("json");
+    return c.json(
+      await acknowledgeSessionMessage({
+        userId: getUserId(c),
+        sessionId,
+        messageId: body.messageId,
+        outcome: body.outcome,
+      }),
+    );
+  },
+);
+
+app.post(
+  "/session-messages/resend",
+  describeRoute({ operationId: "resendSessionMessage", tags: ["Agent Sessions"] }),
+  validator(
+    "json",
+    v.object({
+      commentId: v.pipe(v.string(), v.minLength(1)),
+      recipientSessionId: v.pipe(v.string(), v.minLength(1), v.maxLength(200)),
+      resendActionKey: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
+    }),
+  ),
+  async (c) => {
+    const body = c.req.valid("json");
+    return c.json(
+      await resendSessionMessage({
+        userId: getUserId(c),
+        commentId: body.commentId,
+        recipientSessionId: body.recipientSessionId,
+        resendActionKey: body.resendActionKey,
+        senderSessionId:
+          ((c as unknown as { get: (k: string) => unknown }).get("piSessionId") as string | null) ??
+          getDelegationCtx(c)?.sessionId ??
+          null,
+      }),
+    );
+  },
+);
+
+app.get(
+  "/session-messages/by-comment/:commentId",
+  describeRoute({ operationId: "getSessionMessageHistory", tags: ["Agent Sessions"] }),
+  async (c) =>
+    c.json(
+      await getSessionMessageReceiptHistory({
+        userId: getUserId(c),
+        commentId: c.req.param("commentId") ?? "",
+        apiKey: c.get("apiKey"),
+      }),
+    ),
+);
+
+app.get(
+  "/tasks/:taskId/delegations",
+  describeRoute({ operationId: "listTaskDelegations", tags: ["Agent Sessions"] }),
+  validator("param", v.object({ taskId: v.pipe(v.string(), v.minLength(1)) })),
+  workspaceAccess.fromTask("taskId"),
+  async (c) => {
+    const { taskId } = c.req.valid("param");
+    return c.json({ delegations: await listGrantsForExactTask(taskId) });
+  },
+);
+
+app.get(
+  "/tasks/:taskId/delegations/children",
+  describeRoute({ operationId: "listChildTaskDelegations", tags: ["Agent Sessions"] }),
+  validator("param", v.object({ taskId: v.pipe(v.string(), v.minLength(1)) })),
+  workspaceAccess.fromTask("taskId"),
+  async (c) => {
+    const { taskId } = c.req.valid("param");
+    return c.json({ delegations: await listDelegationsForChildRoots(taskId) });
+  },
+);
+
+app.get(
+  "/tasks/:taskId/session-mention-candidates",
+  describeRoute({
+    operationId: "listSessionMentionCandidates",
+    tags: ["Agent Sessions"],
+  }),
+  validator("param", v.object({ taskId: v.pipe(v.string(), v.minLength(1)) })),
+  workspaceAccess.fromTask("taskId"),
+  async (c) => {
+    const { taskId } = c.req.valid("param");
+    const userId = getUserId(c);
+    const now = Date.now();
+    const onlineCutoff = new Date(now - 90_000);
+    const ttlCutoff = new Date(now - 5 * 60_000);
+    const [task] = await db
+      .select({ projectId: schema.taskTable.projectId })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.id, taskId))
+      .limit(1);
+    if (!task) throw new HTTPException(404, { message: "Not found" });
+
+    type Candidate = {
+      sessionId: string;
+      title: string;
+      host: string;
+      cwd: string;
+      online: boolean;
+      commentDeliveryVersion: number;
+      source: string;
+    };
+    const bySession = new Map<string, Candidate>();
+    const presenceRows = await db
+      .select({
+        sessionId: schema.agentSessionPresenceTable.sessionId,
+        title: schema.agentSessionPresenceTable.title,
+        host: schema.agentSessionPresenceTable.host,
+        cwd: schema.agentSessionPresenceTable.cwd,
+        lastSeenAt: schema.agentSessionPresenceTable.lastSeenAt,
+        commentDeliveryVersion:
+          schema.agentSessionPresenceTable.commentDeliveryVersion,
+      })
+      .from(schema.agentSessionPresenceTable)
+      .innerJoin(
+        schema.agentPrincipalTable,
+        and(
+          eq(
+            schema.agentPrincipalTable.id,
+            schema.agentSessionPresenceTable.agentPrincipalId,
+          ),
+          eq(schema.agentPrincipalTable.userId, userId),
+          eq(schema.agentPrincipalTable.isActive, true),
+        ),
+      )
+      .where(gte(schema.agentSessionPresenceTable.lastSeenAt, ttlCutoff));
+    for (const row of presenceRows) {
+      if (row.commentDeliveryVersion < 2) continue;
+      bySession.set(row.sessionId, {
+        sessionId: row.sessionId,
+        title: row.title,
+        host: row.host,
+        cwd: row.cwd,
+        online: row.lastSeenAt >= onlineCutoff,
+        commentDeliveryVersion: row.commentDeliveryVersion,
+        source: "presence",
+      });
+    }
+
+    let subtreeIds = new Set<string>();
+    try {
+      const scope = await resolveTaskSubtreeScope(taskId, task.projectId);
+      subtreeIds = new Set(scope.tasks.map((t) => t.id));
+    } catch {
+      subtreeIds = new Set([taskId]);
+    }
+
+    const extraSessions = new Map<string, string>();
+    const binding = await findActiveBindingForTask(taskId).catch(() => null);
+    if (binding) {
+      extraSessions.set(binding.sessionId, "binding");
+      if (
+        binding.lastHeartbeatAt &&
+        binding.lastHeartbeatAt >= onlineCutoff &&
+        !bySession.has(binding.sessionId)
+      ) {
+        bySession.set(binding.sessionId, {
+          sessionId: binding.sessionId,
+          title: "",
+          host: binding.hostId,
+          cwd: "",
+          online: true,
+          commentDeliveryVersion: 2,
+          source: "binding",
+        });
+      }
+    }
+    const grants = await db
+      .select()
+      .from(schema.agentDelegationGrantTable)
+      .where(
+        and(
+          eq(schema.agentDelegationGrantTable.userId, userId),
+          or(
+            eq(schema.agentDelegationGrantTable.status, "active"),
+            eq(schema.agentDelegationGrantTable.status, "ready_for_review"),
+          ),
+        ),
+      );
+    for (const grant of grants) {
+      const sessionId = grant.claimedSessionId ?? grant.targetSessionId;
+      if (!sessionId) continue;
+      if (!subtreeIds.has(grant.rootTaskId) && grant.parentTaskId !== taskId) {
+        continue;
+      }
+      extraSessions.set(sessionId, "delegation");
+    }
+    for (const [sessionId, source] of extraSessions) {
+      if (bySession.has(sessionId)) continue;
+      const [presence] = await db
+        .select({
+          title: schema.agentSessionPresenceTable.title,
+          host: schema.agentSessionPresenceTable.host,
+          cwd: schema.agentSessionPresenceTable.cwd,
+          lastSeenAt: schema.agentSessionPresenceTable.lastSeenAt,
+          commentDeliveryVersion:
+            schema.agentSessionPresenceTable.commentDeliveryVersion,
+        })
+        .from(schema.agentSessionPresenceTable)
+        .where(eq(schema.agentSessionPresenceTable.sessionId, sessionId))
+        .limit(1);
+      bySession.set(sessionId, {
+        sessionId,
+        title: presence?.title ?? "",
+        host: presence?.host ?? "",
+        cwd: presence?.cwd ?? "",
+        online: Boolean(presence && presence.lastSeenAt >= onlineCutoff),
+        commentDeliveryVersion: presence?.commentDeliveryVersion ?? 2,
+        source,
+      });
+    }
+    return c.json({ candidates: [...bySession.values()] });
   },
 );
 
