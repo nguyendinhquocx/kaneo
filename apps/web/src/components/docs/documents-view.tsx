@@ -171,35 +171,37 @@ export default function DocumentsView({
             <li key={document.id}>
               <div
                 className={cn(
-                  "flex items-center gap-3 rounded-lg border border-border/80 bg-card px-3 py-2.5 transition-colors hover:bg-accent",
+                  "flex items-start gap-3 rounded-lg border border-border/80 bg-card px-3 py-2.5 transition-colors hover:bg-accent",
                   document.archivedAt && "opacity-70",
                 )}
               >
-                <button
-                  type="button"
-                  onClick={() => onOpen(document.id)}
-                  className="flex min-w-0 flex-1 items-center gap-3 text-left"
-                >
-                  <FileText className="size-4 shrink-0 text-muted-foreground" />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm text-foreground">
-                      {document.title}
-                    </span>
-                    <span className="block text-[11px] text-muted-foreground">
-                      {new Date(document.updatedAt).toLocaleString(undefined, {
-                        dateStyle: "medium",
-                        timeStyle: "short",
-                      })}
-                      {document.archivedAt ? ` · ${t("archivedBadge")}` : ""}
-                    </span>
-                    {createdByActor ? (
-                      <span className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-[11px] text-muted-foreground">
-                        <span>{t("agentCreated")}</span>
-                        <AgentActorIdentity actor={createdByActor} />
+                <div className="min-w-0 flex-1">
+                  <button
+                    type="button"
+                    onClick={() => onOpen(document.id)}
+                    className="flex w-full min-w-0 items-center gap-3 text-left"
+                  >
+                    <FileText className="size-4 shrink-0 text-muted-foreground" />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm text-foreground">
+                        {document.title}
                       </span>
-                    ) : null}
-                  </span>
-                </button>
+                      <span className="block text-[11px] text-muted-foreground">
+                        {new Date(document.updatedAt).toLocaleString(undefined, {
+                          dateStyle: "medium",
+                          timeStyle: "short",
+                        })}
+                        {document.archivedAt ? ` · ${t("archivedBadge")}` : ""}
+                      </span>
+                    </span>
+                  </button>
+                  {createdByActor ? (
+                    <span className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 pl-7 text-[11px] text-muted-foreground">
+                      <span className="italic">{t("agentCreated")}</span>
+                      <AgentActorIdentity actor={createdByActor} compact />
+                    </span>
+                  ) : null}
+                </div>
                 {canWrite ? (
                   <Button
                     variant="ghost"

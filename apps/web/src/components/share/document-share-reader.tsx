@@ -109,6 +109,16 @@ export default function DocumentShareReader({
           {isEditing ? title : data.title}
         </h1>
         <ShareScopeBadge scope={canEdit ? "edit" : "view"} />
+        {data.updatedAt ? (
+          <span className="text-xs text-muted-foreground">
+            {t("document.updated", {
+              date: new Date(String(data.updatedAt)).toLocaleString(undefined, {
+                dateStyle: "medium",
+                timeStyle: "short",
+              }),
+            })}
+          </span>
+        ) : null}
         <div className="flex-1" />
         {canEdit && !isEditing ? (
           <Button
@@ -153,23 +163,6 @@ export default function DocumentShareReader({
           </>
         ) : null}
       </div>
-
-      <p className="text-xs text-muted-foreground">
-        {data.updatedAt
-          ? t("document.updated", {
-              date: new Date(String(data.updatedAt)).toLocaleString(undefined, {
-                dateStyle: "medium",
-                timeStyle: "short",
-              }),
-            })
-          : null}
-      </p>
-
-      {canEdit ? null : (
-        <p className="text-xs text-muted-foreground">
-          {t("document.viewHint")}
-        </p>
-      )}
 
       {conflict ? (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2">

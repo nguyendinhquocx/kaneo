@@ -188,7 +188,7 @@ function DocumentComments({ documentId }: { documentId: string }) {
       )}
 
       <div
-        className="rounded-lg border border-border/80 bg-card p-2"
+        className="rounded-xl border border-border/80 bg-card/70 transition-colors focus-within:border-ring/60 focus-within:shadow-[0_0_0_2px_color-mix(in_srgb,var(--ring)_20%,transparent)]"
         aria-busy={submitting || undefined}
       >
         <CommentEditor
@@ -199,21 +199,22 @@ function DocumentComments({ documentId }: { documentId: string }) {
           onUploadPendingChange={setUploadPending}
           disabled={submitting || uncertain}
           uploadOwner={{ ownerType: "document_comment", ownerId: documentId }}
+          className="[&_.kaneo-comment-editor-content_.ProseMirror]:min-h-[3rem] [&_.kaneo-comment-editor-content_.ProseMirror]:max-h-none [&_.kaneo-comment-editor-content_.ProseMirror]:overflow-visible [&_.kaneo-comment-editor-content_.ProseMirror]:px-3 [&_.kaneo-comment-editor-content_.ProseMirror]:pt-3 [&_.kaneo-comment-editor-content_.ProseMirror]:pb-2"
         />
         {uncertain ? (
-          <p role="status" className="mt-2 text-xs text-warning-foreground">
+          <p role="status" className="px-3 pb-2 text-xs text-warning-foreground">
             {t("comments.uncertain")}
           </p>
         ) : null}
         {uploadPending ? (
-          <p role="status" className="mt-2 text-xs text-muted-foreground">
+          <p role="status" className="px-3 pb-2 text-xs text-muted-foreground">
             {t("comments.pendingUpload")}
           </p>
         ) : null}
         <span role="status" aria-live="polite" className="sr-only">
           {submitting ? t("comments.submitting") : ""}
         </span>
-        <div className="mt-2 flex items-center justify-end gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2 border-border/70 border-t px-2 py-2">
           {uncertain ? (
             <Button
               size="xs"
@@ -569,17 +570,20 @@ export default function DocumentWorkspace({
               only; share readers never reach this workspace). */}
           {!getShareCapability() &&
           (createdByActorView || lastEditedByActorView) ? (
-            <div className="mb-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+            <div className="mb-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
               {createdByActorView ? (
                 <span className="flex min-w-0 items-center gap-1.5">
-                  <span>{t("agentCreated")}</span>
-                  <AgentActorIdentity actor={createdByActorView} />
+                  <span className="italic">{t("agentCreated")}</span>
+                  <AgentActorIdentity actor={createdByActorView} compact />
                 </span>
+              ) : null}
+              {createdByActorView && lastEditedByActorView ? (
+                <span aria-hidden="true">·</span>
               ) : null}
               {lastEditedByActorView ? (
                 <span className="flex min-w-0 items-center gap-1.5">
-                  <span>{t("agentEdited")}</span>
-                  <AgentActorIdentity actor={lastEditedByActorView} />
+                  <span className="italic">{t("agentEdited")}</span>
+                  <AgentActorIdentity actor={lastEditedByActorView} compact />
                 </span>
               ) : null}
             </div>

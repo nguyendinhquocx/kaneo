@@ -45,9 +45,11 @@ function sessionDisplayName(actor: AgentActorView, fallbackName: string) {
 function AgentSessionPopover({
   actor,
   displayName,
+  compact = false,
 }: {
   actor: AgentActorView;
   displayName: { name: string; host: string };
+  compact?: boolean;
 }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
@@ -73,14 +75,24 @@ function AgentSessionPopover({
     <Popover>
       <PopoverTrigger
         aria-label={`${displayName.name}${displayName.host ? ` · ${displayName.host}` : ""} — ${t("activity:comment.agentSessionDetails")}`}
-        className="flex min-h-[44px] w-full max-w-full min-w-0 cursor-pointer flex-wrap items-center gap-x-1 rounded-sm text-left text-sm font-medium text-foreground/92 outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background sm:w-auto"
+        className={
+          compact
+            ? "flex min-h-7 min-w-0 max-w-full cursor-pointer items-center gap-x-1 rounded-sm text-left text-[11px] leading-4 font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70"
+            : "flex min-h-[44px] w-full max-w-full min-w-0 cursor-pointer flex-wrap items-center gap-x-1 rounded-sm text-left text-sm font-medium text-foreground/92 outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background sm:w-auto"
+        }
       >
         {/* Title truncates first; the host keeps its own visible spot so a
         long session title can never push the host out of the identity row.
         The full host also lives in the popover and the accessible name. */}
         <span className="min-w-0 max-w-full truncate">{displayName.name}</span>
         {displayName.host ? (
-          <span className="min-w-0 max-w-full shrink-0 basis-full break-all whitespace-normal text-muted-foreground/62 sm:max-w-[14rem] sm:basis-auto sm:truncate sm:whitespace-nowrap">
+          <span
+            className={
+              compact
+                ? "min-w-0 shrink-0 truncate text-muted-foreground/70"
+                : "min-w-0 max-w-full shrink-0 basis-full break-all whitespace-normal text-muted-foreground/62 sm:max-w-[14rem] sm:basis-auto sm:truncate sm:whitespace-nowrap"
+            }
+          >
             · {displayName.host}
           </span>
         ) : null}
@@ -134,7 +146,13 @@ function AgentSessionPopover({
   );
 }
 
-function SnapshotCardChip({ actor }: { actor: AgentActorView }) {
+function SnapshotCardChip({
+  actor,
+  compact = false,
+}: {
+  actor: AgentActorView;
+  compact?: boolean;
+}) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const snapshot = actor.bindingAtCreation;
@@ -172,7 +190,11 @@ function SnapshotCardChip({ actor }: { actor: AgentActorView }) {
           type="button"
           onClick={openSnapshot}
           aria-label={label}
-          className="flex min-h-[44px] max-w-[16rem] min-w-0 cursor-pointer items-center truncate rounded-sm text-left outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+          className={
+            compact
+              ? "flex min-h-7 max-w-[16rem] min-w-0 cursor-pointer items-center truncate rounded-sm text-left text-[11px] outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70"
+              : "flex min-h-[44px] max-w-[16rem] min-w-0 cursor-pointer items-center truncate rounded-sm text-left outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+          }
           title={label}
         >
           {label}
@@ -189,9 +211,11 @@ function SnapshotCardChip({ actor }: { actor: AgentActorView }) {
 export default function AgentActorIdentity({
   actor,
   className,
+  compact = false,
 }: {
   actor: AgentActorView;
   className?: string;
+  compact?: boolean;
 }) {
   const { t } = useTranslation();
   if (actor.actorType === "execution_run") {
@@ -206,7 +230,12 @@ export default function AgentActorIdentity({
           className,
         )}
       >
-        <span className="inline-flex min-w-0 items-center gap-1 text-sm font-medium text-foreground/92">
+        <span
+          className={cn(
+            "inline-flex min-w-0 items-center gap-1 font-medium",
+            compact ? "text-[11px] text-muted-foreground" : "text-sm text-foreground/92",
+          )}
+        >
           <GitBranch
             className="size-3.5 shrink-0 text-muted-foreground/70"
             aria-hidden
@@ -241,8 +270,8 @@ export default function AgentActorIdentity({
         className,
       )}
     >
-      <AgentSessionPopover actor={actor} displayName={displayName} />
-      <SnapshotCardChip actor={actor} />
+      <AgentSessionPopover actor={actor} displayName={displayName} compact={compact} />
+      <SnapshotCardChip actor={actor} compact={compact} />
     </span>
   );
 }
