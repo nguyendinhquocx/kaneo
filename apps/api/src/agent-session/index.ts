@@ -1899,6 +1899,7 @@ app.post(
       commentId: v.pipe(v.string(), v.minLength(1)),
       recipientSessionId: v.pipe(v.string(), v.minLength(1), v.maxLength(200)),
       resendActionKey: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
+      expectedLatestAttemptId: v.optional(v.pipe(v.string(), v.minLength(1), v.maxLength(200))),
     }),
   ),
   async (c) => {
@@ -1909,6 +1910,7 @@ app.post(
         commentId: body.commentId,
         recipientSessionId: body.recipientSessionId,
         resendActionKey: body.resendActionKey,
+        expectedLatestAttemptId: body.expectedLatestAttemptId ?? null,
         senderSessionId:
           ((c as unknown as { get: (k: string) => unknown }).get("piSessionId") as string | null) ??
           getDelegationCtx(c)?.sessionId ??

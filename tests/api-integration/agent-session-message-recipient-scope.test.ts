@@ -491,6 +491,57 @@ describe("API integration: session message recipient scope", () => {
     expect(history.attempts.some((a) => a.clientActionKey === "hist-1")).toBe(false);
   });
 
+  // Terra gate-12: resend carries the attempt the caller saw; a stale
+  // expected id (another tab already resent) is refused instead of
+  // silently duplicating.
+  it("resend with a superseded expected attempt is refused", async () => {
+    const setup = await setupScope();
+    await seedRecipient(setup, "recipient-1", 2);
+    const sent = await commentWithMention(setup, {
+      taskId: setup.childA.id,
+      key: "resend-occ-1",
+      recipients: ["recipient-1"],
+      content: "occ mention",
+    });
+    expect(sent.status).toBe(200);
+    const [first] = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .where(eq(schema.agentSessionMessageTable.recipientSessionId, "recipient-1"));
+    await db
+      .update(schema.agentSessionMessageTable)
+      .set({ state: "expired" })
+      .where(eq(schema.agentSessionMessageTable.id, first!.id));
+    const resend = (key: string, expected: string) =>
+      setup.app.request("/api/agent-session/session-messages/resend", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${setup.world.apiKey}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          commentId: first!.commentId,
+          recipientSessionId: "recipient-1",
+          resendActionKey: key,
+          expectedLatestAttemptId: expected,
+        }),
+      });
+    const okRes = await resend("occ-2", first!.id);
+    expect(okRes.status).toBe(200);
+    const okBody = (await okRes.json()) as { receipt: { messageId: string } };
+    const staleRes = await resend("occ-3", first!.id);
+    expect(staleRes.status).toBe(409);
+    // B is still queued (in flight) — resend refuses until it settles.
+    const inFlightRes = await resend("occ-4", okBody.receipt.messageId);
+    expect(inFlightRes.status).toBe(409);
+    await db
+      .update(schema.agentSessionMessageTable)
+      .set({ state: "expired" })
+      .where(eq(schema.agentSessionMessageTable.id, okBody.receipt.messageId));
+    const freshRes = await resend("occ-5", okBody.receipt.messageId);
+    expect(freshRes.status).toBe(200);
+  });
+
   it("legacy queued row carrying a sender fingerprint still claims", async () => {
     const setup = await setupScope();
     await seedRecipient(setup, "recipient-1", 2);

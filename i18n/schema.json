@@ -9471,6 +9471,9 @@
 				"backToDocs": {
 					"type": "string"
 				},
+				"deletedMessage": {
+					"type": "string"
+				},
 				"titlePlaceholder": {
 					"type": "string"
 				},
@@ -9626,6 +9629,7 @@
 				"archive",
 				"unarchive",
 				"backToDocs",
+				"deletedMessage",
 				"titlePlaceholder",
 				"contentPlaceholder",
 				"saveState",

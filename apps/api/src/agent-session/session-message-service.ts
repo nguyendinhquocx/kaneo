@@ -676,6 +676,11 @@ export async function resendSessionMessage(input: {
   recipientSessionId: string;
   resendActionKey: string;
   senderSessionId?: string | null;
+  // Optimistic concurrency (Terra gate-12): the attempt the caller
+  // based its retry decision on. If a newer attempt has landed since
+  // (e.g. another tab already resent), refuse instead of silently
+  // duplicating — the client must refresh and re-decide.
+  expectedLatestAttemptId?: string | null;
 }) {
   const key = input.resendActionKey.trim();
   if (!key || key.length > 128) {
@@ -761,6 +766,14 @@ export async function resendSessionMessage(input: {
       .from(schema.agentSessionMessageTable)
       .where(eq(schema.agentSessionMessageTable.id, latest.id))
       .limit(1);
+    if (
+      input.expectedLatestAttemptId &&
+      input.expectedLatestAttemptId !== latest.id
+    ) {
+      throw new HTTPException(409, {
+        message: "session message attempt superseded; refresh receipts",
+      });
+    }
     const latestState = latestFresh?.state ?? latest.state;
     if (latestState === "stale") {
       throw new HTTPException(409, {

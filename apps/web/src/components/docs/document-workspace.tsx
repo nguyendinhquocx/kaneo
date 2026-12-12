@@ -442,6 +442,44 @@ export default function DocumentWorkspace({
     document?.lastEditedByAgentActor,
   );
 
+  // Deleted remotely while open (Terra gate-12): the query data is gone
+  // (cache removed on DOCUMENT_DELETED) but the local draft in refs/
+  // state must stay reachable for copy-out instead of a blank skeleton.
+  if (!isLoading && !document && loadedDocId.current === documentId) {
+    return (
+      <div className="flex h-full min-h-0 flex-col">
+        <div className="flex flex-wrap items-center gap-2 border-b border-destructive/40 bg-destructive/10 px-4 py-2">
+          <FileText className="size-4 text-warning-foreground" />
+          <p className="text-xs text-foreground">{t("deletedMessage")}</p>
+          <div className="flex-1" />
+          <Button size="xs" variant="secondary" onClick={() => void handleCopyDraft()}>
+            {t("conflict.copyDraft")}
+          </Button>
+          <Button size="xs" variant="secondary" onClick={onBack}>
+            {t("backToDocs")}
+          </Button>
+        </div>
+        <div className="scrollbar-none min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto flex w-full max-w-3xl flex-col px-4 py-4">
+            <Input
+              value={title}
+              onChange={(event) => handleTitleChange(event.target.value)}
+              placeholder={t("titlePlaceholder")}
+              aria-label={t("titlePlaceholder")}
+              className="border-none bg-transparent px-0 text-xl font-semibold shadow-none focus-visible:ring-0 [&_[data-slot=input]]:truncate"
+            />
+            <CommentEditor
+              value={content}
+              onChange={handleContentChange}
+              placeholder={t("contentPlaceholder")}
+              contentClassName="kaneo-comment-editor-fill"
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (isLoading || !document) {
     return (
       <div className="mx-auto w-full max-w-3xl space-y-3 px-4 py-6">

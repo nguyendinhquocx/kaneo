@@ -87,6 +87,7 @@ function ReceiptsPanel({ commentId }: { commentId: string }) {
         commentId,
         recipientSessionId: attempt.recipientSessionId,
         resendActionKey: key,
+        expectedLatestAttemptId: attempt.messageId,
       },
       {
         onSuccess: () => {

@@ -2415,6 +2415,7 @@
     "archive": "Archive",
     "archivedBadge": "archived",
     "backToDocs": "All documents",
+    "deletedMessage": "This document was deleted by someone else. Your unsaved draft is still here — copy it before leaving.",
     "comments": {
       "delete": "Delete",
       "empty": "No comments yet.",

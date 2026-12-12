@@ -18,6 +18,7 @@ const state = vi.hoisted(() => ({
   updateDocument: vi.fn(),
   editorProps: null as Record<string, unknown> | null,
   bodyEditorProps: null as Record<string, unknown> | null,
+  documentDeleted: false,
 }));
 
 vi.mock("react-i18next", () => ({
@@ -25,19 +26,21 @@ vi.mock("react-i18next", () => ({
 }));
 vi.mock("@/hooks/queries/document/use-documents", () => ({
   useGetDocument: () => ({
-    data: {
-      id: "doc-1",
-      projectId: "proj-1",
-      title: "Lifecycle doc",
-      content: "body",
-      revision: 3,
-      archivedAt: null,
-      createdByUserId: "user-1",
-      createdByAgentActor: null,
-      lastEditedByAgentActor: null,
-      createdAt: "2026-01-01T00:00:00.000Z",
-      updatedAt: "2026-01-01T00:00:00.000Z",
-    },
+    data: state.documentDeleted
+      ? undefined
+      : {
+          id: "doc-1",
+          projectId: "proj-1",
+          title: "Lifecycle doc",
+          content: "body",
+          revision: 3,
+          archivedAt: null,
+          createdByUserId: "user-1",
+          createdByAgentActor: null,
+          lastEditedByAgentActor: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
     isLoading: false,
     refetch: vi.fn(),
   }),
@@ -122,6 +125,7 @@ afterEach(() => {
   state.updateDocument.mockReset();
   state.editorProps = null;
   state.bodyEditorProps = null;
+  state.documentDeleted = false;
 });
 
 function renderWorkspace() {
@@ -159,6 +163,31 @@ describe("DocumentWorkspace conflict draft (Terra gate-10)", () => {
     const copied = String(writeText.mock.calls[0]?.[0] ?? "");
     expect(copied).toContain("My Draft Title v2");
     expect(copied).toContain("draft v2 after conflict");
+  });
+});
+
+describe("DocumentWorkspace remote delete (Terra gate-12)", () => {
+  it("keeps the draft copyable when the document is deleted elsewhere", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const { rerender } = renderWorkspace();
+    const titleInput = screen.getByPlaceholderText("titlePlaceholder");
+    fireEvent.change(titleInput, { target: { value: "Draft Title" } });
+    const onBodyChange = state.bodyEditorProps?.onChange as (
+      value: string,
+    ) => void;
+    act(() => onBodyChange("unsaved remote-delete draft"));
+    state.documentDeleted = true;
+    rerender(<DocumentWorkspace documentId="doc-1" onBack={vi.fn()} />);
+    expect(screen.getByText("deletedMessage")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("conflict.copyDraft"));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const copied = String(writeText.mock.calls[0]?.[0] ?? "");
+    expect(copied).toContain("Draft Title");
+    expect(copied).toContain("unsaved remote-delete draft");
   });
 });
 

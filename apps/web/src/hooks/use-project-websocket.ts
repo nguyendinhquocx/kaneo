@@ -1,6 +1,5 @@
 import { windowId } from "@kaneo/libs";
 import { useQueryClient } from "@tanstack/react-query";
-import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 import { getApiUrl } from "@/fetchers/get-api-url";
 import { authClient } from "@/lib/auth-client";
@@ -21,13 +20,6 @@ const WS_PING_INTERVAL_MS = 30_000;
 
 export function useProjectWebSocket(projectId: string) {
   const queryClient = useQueryClient();
-  const navigate = useNavigate();
-  const location = useLocation();
-  // The socket effect intentionally does not re-run on navigation; the
-  // message handler must read the LATEST location via ref, not the
-  // search params captured when the socket was created (Terra gate).
-  const locationRef = useRef(location);
-  locationRef.current = location;
   const { data: session } = authClient.useSession();
   const wsRef = useRef<WebSocket | null>(null);
   const retriesRef = useRef(0);
@@ -79,16 +71,9 @@ export function useProjectWebSocket(projectId: string) {
               queryClient.removeQueries({
                 queryKey: ["document-comments", message.documentId],
               });
-              const search = locationRef.current.search as Record<string, unknown>;
-              if (search.doc === message.documentId) {
-                void navigate({
-                  search: (prev) => ({
-                    ...(prev as Record<string, unknown>),
-                    doc: undefined,
-                  }),
-                  replace: true,
-                });
-              }
+              // No navigation here (Terra gate-12): an open editor may
+              // hold an unsaved draft — the workspace itself detects the
+              // missing document and offers copy-draft before leaving.
             }
             if (message.projectId) {
               queryClient.invalidateQueries({

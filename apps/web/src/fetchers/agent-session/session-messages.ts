@@ -92,6 +92,7 @@ export async function resendSessionMessage(input: {
   commentId: string;
   recipientSessionId: string;
   resendActionKey: string;
+  expectedLatestAttemptId?: string;
 }): Promise<{ duplicate: boolean; receipt: SessionMessageAttempt }> {
   return request<{
     duplicate: boolean;

@@ -152,8 +152,7 @@ describe("getWsUrl", () => {
     unmount();
   });
 
-  it("drops caches and navigates away when the open document is deleted", () => {
-    mocks.location.search = { doc: "doc-1" };
+  it("drops document caches without navigating on delete (workspace keeps the draft)", () => {
     const { unmount } = render(createElement(WebSocketHarness));
     const ws = FakeWebSocket.instances[0];
 
@@ -171,37 +170,10 @@ describe("getWsUrl", () => {
     expect(mocks.removeQueries).toHaveBeenCalledWith({
       queryKey: ["document-comments", "doc-1"],
     });
-    expect(mocks.navigate).toHaveBeenCalledTimes(1);
+    expect(mocks.navigate).not.toHaveBeenCalled();
     expect(mocks.invalidateQueries).toHaveBeenCalledWith({
       queryKey: ["documents", "project-1"],
     });
-    unmount();
-  });
-
-  it("reads the latest location after navigation for delete handling", () => {
-    const { unmount, rerender } = render(createElement(WebSocketHarness));
-    const ws = FakeWebSocket.instances[0];
-    // Socket connected while on the list (no doc param); user then
-    // navigates INTO the document — handler must see the NEW location
-    // object (replace the whole object, as the router would).
-    mocks.location = { search: { doc: "doc-9" } };
-    rerender(createElement(WebSocketHarness));
-    expect(FakeWebSocket.instances).toHaveLength(1);
-    ws.onmessage?.({
-      data: JSON.stringify({
-        type: "DOCUMENT_DELETED",
-        projectId: "project-1",
-        documentId: "doc-9",
-      }),
-    });
-    expect(mocks.navigate).toHaveBeenCalledTimes(1);
-    const navArg = mocks.navigate.mock.calls[0]?.[0] as {
-      replace?: boolean;
-      search?: (prev: Record<string, unknown>) => Record<string, unknown>;
-    };
-    expect(navArg.replace).toBe(true);
-    expect(navArg.search?.({ doc: "doc-9", other: 1 }).doc).toBeUndefined();
-    expect(navArg.search?.({ doc: "doc-9", other: 1 }).other).toBe(1);
     unmount();
   });
 

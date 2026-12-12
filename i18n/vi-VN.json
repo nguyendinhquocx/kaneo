@@ -2359,6 +2359,7 @@
     "archive": "Lưu trữ",
     "unarchive": "Khôi phục",
     "backToDocs": "Tất cả tài liệu",
+    "deletedMessage": "Tài liệu này đã bị người khác xóa. Bản nháp chưa lưu vẫn còn ở đây — hãy sao chép trước khi rời đi.",
     "titlePlaceholder": "Tiêu đề tài liệu",
     "contentPlaceholder": "Viết bằng Markdown…",
     "saveState": {
