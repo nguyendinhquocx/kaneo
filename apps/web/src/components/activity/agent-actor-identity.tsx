@@ -78,7 +78,7 @@ function AgentSessionPopover({
         className={
           compact
             ? "flex min-h-7 min-w-0 max-w-full cursor-pointer items-center gap-x-1 rounded-sm text-left text-[11px] leading-4 font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70"
-            : "flex min-h-[44px] w-full max-w-full min-w-0 cursor-pointer flex-wrap items-center gap-x-1 rounded-sm text-left text-sm font-medium text-foreground/92 outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background sm:w-auto"
+            : "flex min-h-[44px] w-full max-w-full min-w-0 cursor-pointer items-center gap-x-1 rounded-sm text-left text-sm font-medium text-foreground/92 outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background sm:w-auto"
         }
       >
         {/* Title truncates first; the host keeps its own visible spot so a
@@ -90,7 +90,7 @@ function AgentSessionPopover({
             className={
               compact
                 ? "min-w-0 shrink-0 truncate text-muted-foreground/70"
-                : "min-w-0 max-w-full shrink-0 basis-full break-all whitespace-normal text-muted-foreground/62 sm:max-w-[14rem] sm:basis-auto sm:truncate sm:whitespace-nowrap"
+                : "shrink-0 truncate text-muted-foreground/62"
             }
           >
             · {displayName.host}
@@ -192,15 +192,15 @@ function SnapshotCardChip({
           aria-label={label}
           className={
             compact
-              ? "flex min-h-7 max-w-[16rem] min-w-0 cursor-pointer items-center truncate rounded-sm text-left text-[11px] outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70"
-              : "flex min-h-[44px] max-w-[16rem] min-w-0 cursor-pointer items-center truncate rounded-sm text-left outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+              ? "flex min-h-7 max-w-[16rem] min-w-0 cursor-pointer items-center rounded-sm text-left text-[11px] outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70"
+              : "flex min-h-[44px] max-w-[16rem] min-w-0 cursor-pointer items-center rounded-sm text-left outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
           }
           title={label}
         >
-          {label}
+          <span className="block min-w-0 truncate">{label}</span>
         </button>
       ) : (
-        <span className="max-w-[16rem] truncate" title={label}>
+        <span className="block min-w-0 max-w-[16rem] truncate" title={label}>
           {label}
         </span>
       )}
@@ -225,14 +225,11 @@ export default function AgentActorIdentity({
     const verifiedTitle = (actor.sessionTitle ?? "").trim();
     return (
       <span
-        className={cn(
-          "flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5",
-          className,
-        )}
+        className={cn("flex min-w-0 items-center gap-x-1.5", className)}
       >
         <span
           className={cn(
-            "inline-flex min-w-0 items-center gap-1 font-medium",
+            "inline-flex min-w-0 max-w-full items-center gap-1 font-medium",
             compact ? "text-[11px] text-muted-foreground" : "text-sm text-foreground/92",
           )}
         >
@@ -240,7 +237,7 @@ export default function AgentActorIdentity({
             className="size-3.5 shrink-0 text-muted-foreground/70"
             aria-hidden
           />
-          <span className="truncate">
+          <span className="block min-w-0 truncate">
             {t("activity:comment.executionRunLabel", { id: shortRunId })}
             {verifiedTitle ? (
               <span className="text-muted-foreground"> — {verifiedTitle}</span>
@@ -264,12 +261,7 @@ export default function AgentActorIdentity({
     }),
   );
   return (
-    <span
-      className={cn(
-        "flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5",
-        className,
-      )}
-    >
+    <span className={cn("flex min-w-0 items-center gap-x-1.5", className)}>
       <AgentSessionPopover actor={actor} displayName={displayName} compact={compact} />
       <SnapshotCardChip actor={actor} compact={compact} />
     </span>

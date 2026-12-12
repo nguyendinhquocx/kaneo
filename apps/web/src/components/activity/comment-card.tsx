@@ -151,7 +151,7 @@ export default function CommentCard({
         {/* Reserve inline-end space so the absolute share/edit/delete
         cluster can never overlap the identity/chip/timestamp row on narrow
         viewports (320/375px reflow). */}
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pr-16 pl-3 pt-2.5">
+        <div className="flex items-center gap-x-2 pr-16 pl-3 pt-2.5">
           {isAgentRendered && agentActor ? (
             <>
               <Avatar className="h-6 w-6 shrink-0">
@@ -231,7 +231,7 @@ export default function CommentCard({
             <TooltipTrigger asChild>
               <button
                 type="button"
-                className="cursor-default text-xs text-muted-foreground/62 outline-none focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+                className="ml-auto shrink-0 cursor-default text-xs whitespace-nowrap text-muted-foreground/62 outline-none focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                 aria-label={fullTimestamp}
                 title={fullTimestamp}
               >
@@ -329,7 +329,9 @@ export default function CommentCard({
           />
         </div>
 
-        {!shareCapability ? (
+        {/* Delivery receipts only exist on comments that mentioned a
+            session; showing the button everywhere is pure noise. */}
+        {!shareCapability && content.includes("kaneo-session-mention") ? (
           <CommentSessionReceipts commentId={commentId} />
         ) : null}
 

@@ -161,19 +161,23 @@ describe("AgentActorIdentity review hardening (R1/F5)", () => {
     expect(popoverHost.className).not.toContain("truncate");
   });
 
-  it("shows the host after the title and truncates the title, not the host", () => {
+  it("keeps identity on one row: title truncates with ellipsis, host stays inline", () => {
     const { container } = renderIdentity();
     const trigger = container.querySelector("button");
     expect(trigger).not.toBeNull();
     const spans = trigger?.querySelectorAll("span") ?? [];
-    // First span truncates the long title; the host span keeps its own
-    // visible slot (shrink-0) so the title can never push it out.
+    // UAT 2026-12-12: one-row header — no flex-wrap/basis-full host drop;
+    // the title span truncates (ellipsis) and the host keeps an inline
+    // shrink-0 slot on the same row. Full text lives in the popover.
+    expect(spans[0]?.className).toContain("min-w-0");
     expect(spans[0]?.className).toContain("truncate");
     const hostSpan = [...spans].find((span) =>
       span.textContent?.includes(HOST),
     );
     expect(hostSpan?.className).toContain("shrink-0");
-    expect(hostSpan?.className).toContain("basis-full");
+    expect(hostSpan?.className).toContain("truncate");
+    expect(hostSpan?.className).not.toContain("basis-full");
+    expect(trigger?.className).not.toContain("flex-wrap");
     expect(trigger?.className).toContain("w-full");
     expect(trigger?.className).toContain("sm:w-auto");
   });

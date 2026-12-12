@@ -158,36 +158,81 @@ type TaskAgentBindingPanelProps = {
 // SPEC-2026-12-06 T5: full grant state for THIS exact task (prepared/
 // active/ready_for_review/accepted/revoked/expired/stale), host and last
 // explicit checkpoint. Renders nothing when the task has no grants.
+const LIVE_DELEGATION_STATES = new Set([
+  "prepared",
+  "active",
+  "ready_for_review",
+  "accepted",
+]);
+
 function TaskDelegationSection({ taskId }: { taskId: string }) {
   const { t } = useTranslation();
   const { data } = useGetTaskDelegations(taskId);
   const grants = data?.delegations ?? [];
   if (grants.length === 0) return null;
+  // UAT 2026-12-12: terminal grants (revoked/expired/stale) collapse into
+  // one muted summary line — a wall of identical "Đã thu hồi" rows is
+  // pure noise. Live grants keep one truncated line each (full text in
+  // the title tooltip).
+  const visible = grants.filter((grant) =>
+    LIVE_DELEGATION_STATES.has(grant.status),
+  );
+  const collapsed = grants.filter(
+    (grant) => !LIVE_DELEGATION_STATES.has(grant.status),
+  );
+  const collapsedLabel =
+    collapsed.length > 0 &&
+    collapsed.every((grant) => grant.status === "revoked")
+      ? t("tasks:detail.delegation.state.revoked", {
+          defaultValue: "revoked",
+        })
+      : null;
   return (
     <div className="px-1.5 py-1">
       <p className="text-xs font-medium text-muted-foreground">
         {t("tasks:detail.delegation.heading")}
       </p>
-      {grants.map((grant) => (
-        <div key={grant.grantId} className="mt-1 text-xs text-muted-foreground">
-          <span className="font-medium text-foreground">
-            {t(`tasks:detail.delegation.state.${grant.status}`, {
-              defaultValue: grant.status,
-            })}
-          </span>
-          {grant.sessionTitle || grant.claimedSessionId || grant.targetSessionId
-            ? ` · ${grant.sessionTitle || grant.claimedSessionId || grant.targetSessionId}`
-            : ""}
-          {grant.sessionHost ? ` · ${grant.sessionHost}` : ""}
-          {grant.checkpointAt ? (
-            <>
-              <br />
-              {t("tasks:detail.delegation.lastCheckpoint")}:{" "}
-              {grant.checkpointSummary ?? ""}
-            </>
-          ) : null}
-        </div>
-      ))}
+      {visible.map((grant) => {
+        const who =
+          grant.sessionTitle || grant.claimedSessionId || grant.targetSessionId;
+        const fullLine = [
+          t(`tasks:detail.delegation.state.${grant.status}`, {
+            defaultValue: grant.status,
+          }),
+          ...(who ? [who] : []),
+          ...(grant.sessionHost ? [grant.sessionHost] : []),
+          ...(grant.checkpointAt && grant.checkpointSummary
+            ? [`${t("tasks:detail.delegation.lastCheckpoint")}: ${grant.checkpointSummary}`]
+            : []),
+        ].join(" · ");
+        return (
+          <p
+            key={grant.grantId}
+            className="mt-1 truncate text-xs text-muted-foreground"
+            title={fullLine}
+          >
+            <span className="font-medium text-foreground">
+              {t(`tasks:detail.delegation.state.${grant.status}`, {
+                defaultValue: grant.status,
+              })}
+            </span>
+            {who ? ` · ${who}` : ""}
+            {grant.sessionHost ? ` · ${grant.sessionHost}` : ""}
+            {grant.checkpointAt && grant.checkpointSummary
+              ? ` · ${grant.checkpointSummary}`
+              : ""}
+          </p>
+        );
+      })}
+      {collapsed.length > 0 ? (
+        <p
+          className="mt-1 truncate text-xs text-muted-foreground/60"
+          title={collapsed.map((grant) => grant.grantId).join(", ")}
+        >
+          +{collapsed.length}
+          {collapsedLabel ? ` ${collapsedLabel}` : ""}
+        </p>
+      ) : null}
     </div>
   );
 }
