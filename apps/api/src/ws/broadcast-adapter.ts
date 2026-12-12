@@ -5,6 +5,7 @@ export type ProjectBroadcastMessage = {
   runId?: string;
   sourceTaskId?: string;
   targetTaskId?: string;
+  documentId?: string;
 };
 
 export type BroadcastMessage = {

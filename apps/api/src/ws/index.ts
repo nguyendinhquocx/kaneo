@@ -317,6 +317,28 @@ subscribeToEvent<{
   );
 });
 
+// Vault realtime (owner UAT 2026-12-12): document mutations broadcast
+// coordinates only; clients refetch through their own authorized reads.
+for (const [eventName, wsType] of [
+  ["document.created", "DOCUMENT_CREATED"],
+  ["document.updated", "DOCUMENT_UPDATED"],
+  ["document.deleted", "DOCUMENT_DELETED"],
+  ["document.comment.created", "DOCUMENT_COMMENT_UPDATED"],
+  ["document.comment.deleted", "DOCUMENT_COMMENT_UPDATED"],
+] as const) {
+  subscribeToEvent<{ projectId: string; documentId: string; initiatorId?: string }>(
+    eventName,
+    async (data) => {
+      if (!data.projectId || !data.documentId) return;
+      broadcastToProject(
+        data.projectId,
+        { type: wsType, projectId: data.projectId, documentId: data.documentId },
+        data.initiatorId,
+      );
+    },
+  );
+}
+
 subscribeToEvent<{ notificationId: string; userId: string }>(
   "notification.created",
   async (data) => {

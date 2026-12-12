@@ -2,6 +2,7 @@ import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import type { AgentActor } from "../../agent-session/agent-actor";
 import db, { schema } from "../../database";
+import { publishEvent } from "../../events";
 import {
   assertContentAssetReferencesAvailable,
   assertNoAssetReferencesOnNewOwner,
@@ -84,6 +85,10 @@ export async function createDocument(
   if (!document) {
     throw new HTTPException(500, { message: "Failed to create document" });
   }
+  await publishEvent("document.created", {
+    projectId: document.projectId,
+    documentId: document.id,
+  });
   return document;
 }
 
@@ -192,6 +197,10 @@ export async function updateDocument(
   void deleteOrphanedAssets(result.oldContent, content, {
     documentId,
   }).catch(() => {});
+  await publishEvent("document.updated", {
+    projectId: result.updated.projectId,
+    documentId: result.updated.id,
+  });
   return result.updated;
 }
 
@@ -205,6 +214,10 @@ export async function archiveDocument(documentId: string) {
   if (!archived) {
     throw new HTTPException(404, { message: "Document not found" });
   }
+  await publishEvent("document.updated", {
+    projectId: archived.projectId,
+    documentId: archived.id,
+  });
   return archived;
 }
 
@@ -218,6 +231,10 @@ export async function unarchiveDocument(documentId: string) {
   if (!unarchived) {
     throw new HTTPException(404, { message: "Document not found" });
   }
+  await publishEvent("document.updated", {
+    projectId: unarchived.projectId,
+    documentId: unarchived.id,
+  });
   return unarchived;
 }
 
@@ -282,5 +299,9 @@ export async function deleteDocument(
   });
 
   void deleteS3Keys(result.assetKeys).catch(() => {});
+  await publishEvent("document.deleted", {
+    projectId: result.deleted.projectId,
+    documentId: result.deleted.id,
+  });
   return result.deleted;
 }

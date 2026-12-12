@@ -3,6 +3,7 @@ import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import type { AgentActor } from "../../agent-session/agent-actor";
 import db, { schema } from "../../database";
+import { publishEvent } from "../../events";
 import {
   assertContentAssetReferencesAvailable,
   assertNoNewCrossSurfaceReferences,
@@ -48,7 +49,7 @@ export async function createDocumentComment(
     ? documentCommentFingerprint(documentId, content)
     : null;
 
-  return db.transaction(async (tx) => {
+  const created = await db.transaction(async (tx) => {
     await lockBindingProjectScope(tx, [snapshot.projectId]);
     const [document] = await tx
       .select({ projectId: schema.documentTable.projectId })
@@ -126,6 +127,11 @@ export async function createDocumentComment(
     }
     return comment;
   });
+  await publishEvent("document.comment.created", {
+    projectId: snapshot.projectId,
+    documentId,
+  });
+  return created;
 }
 
 const commentSelect = {
@@ -339,6 +345,10 @@ export async function deleteDocumentComment(
   void deleteOrphanedAssets(deletedContent, null, {
     documentId: comment.documentId,
   }).catch(() => {});
+  await publishEvent("document.comment.deleted", {
+    projectId: snapshot.projectId,
+    documentId: comment.documentId,
+  });
 
   return { success: true };
 }

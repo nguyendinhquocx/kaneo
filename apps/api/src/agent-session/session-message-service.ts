@@ -309,7 +309,7 @@ function boundContent(content: string): { text: string; truncated: boolean } {
   const bytes = Buffer.from(content, "utf8");
   if (bytes.length <= MAX_PAYLOAD_BYTES) return { text: content, truncated: false };
   let end = MAX_PAYLOAD_BYTES;
-  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end -= 1;
+  while (end > 0 && ((bytes[end] ?? 0) & 0xc0) === 0x80) end -= 1;
   return { text: bytes.subarray(0, end).toString("utf8"), truncated: true };
 }
 

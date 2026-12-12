@@ -398,8 +398,8 @@ const task = new Hono<{
         description: v.string(),
         startDate: v.optional(v.string()),
         dueDate: v.optional(v.string()),
-        priority: v.picklist(VALID_PRIORITIES),
-        status: v.string(),
+        priority: v.optional(v.picklist(VALID_PRIORITIES)),
+        status: v.optional(v.string()),
         userId: v.optional(v.string()),
       }),
     ),
@@ -435,8 +435,8 @@ const task = new Hono<{
         description,
         startDate: startDate ? new Date(startDate) : undefined,
         dueDate: dueDate ? new Date(dueDate) : undefined,
-        priority,
-        status,
+        priority: priority ?? "",
+        status: status ?? "",
       });
 
       return c.json(task);

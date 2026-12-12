@@ -57,6 +57,43 @@ export function useProjectWebSocket(projectId: string) {
       ws.onmessage = (event) => {
         try {
           const message = JSON.parse(event.data);
+          // Vault realtime: another session/member changed a document
+          // or its comments; refetch through authorized queries. A dirty
+          // editor keeps its draft and surfaces the existing conflict
+          // banner from the revision check instead of losing keystrokes.
+          if (
+            message.type === "DOCUMENT_CREATED" ||
+            message.type === "DOCUMENT_UPDATED" ||
+            message.type === "DOCUMENT_DELETED"
+          ) {
+            if (message.documentId) {
+              queryClient.invalidateQueries({
+                queryKey: ["document", message.documentId],
+              });
+              queryClient.invalidateQueries({
+                queryKey: ["document-comments", message.documentId],
+              });
+            }
+            if (message.projectId) {
+              queryClient.invalidateQueries({
+                queryKey: ["documents", message.projectId],
+              });
+            }
+            return;
+          }
+
+          if (message.type === "DOCUMENT_COMMENT_UPDATED") {
+            if (message.documentId) {
+              queryClient.invalidateQueries({
+                queryKey: ["document-comments", message.documentId],
+              });
+              queryClient.invalidateQueries({
+                queryKey: ["document", message.documentId],
+              });
+            }
+            return;
+          }
+
           if (message.type === "TASK_RUN_UPDATED") {
             queryClient.invalidateQueries({
               queryKey: ["execution-runs", message.taskId],
