@@ -12,10 +12,10 @@ async function createTask(
   description: string,
   projectId: string,
   userId: string,
-  status: string,
+  status: string | undefined,
   startDate: Date | undefined,
   dueDate: Date | undefined,
-  priority: string,
+  priority: string | undefined,
 ) {
   if (!projectId) {
     throw new Error("No project selected for task creation");

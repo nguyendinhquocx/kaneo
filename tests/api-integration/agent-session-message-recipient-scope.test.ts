@@ -542,6 +542,71 @@ describe("API integration: session message recipient scope", () => {
     expect(freshRes.status).toBe(200);
   });
 
+  // Terra gate-13: a task:update parent replaying its own resend key
+  // (lost response) gets the duplicate receipt, not a sender 409.
+  it("non-sender parent replaying a resend key gets the duplicate receipt", async () => {
+    const setup = await setupScope();
+    await seedRecipient(setup, "recipient-1", 2);
+    const sent = await commentWithMention(setup, {
+      taskId: setup.childA.id,
+      key: "replay-orig-1",
+      recipients: ["recipient-1"],
+      content: "replay mention",
+    });
+    expect(sent.status).toBe(200);
+    const [first] = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .where(eq(schema.agentSessionMessageTable.recipientSessionId, "recipient-1"));
+    await db
+      .update(schema.agentSessionMessageTable)
+      .set({ state: "expired" })
+      .where(eq(schema.agentSessionMessageTable.id, first!.id));
+    const parentUserId = `user-${Math.random().toString(36).slice(2, 10)}`;
+    const [parentUser] = await db
+      .insert(schema.userTable)
+      .values({
+        id: parentUserId,
+        email: `${parentUserId}@example.com`,
+        emailVerified: true,
+        name: "Parent User",
+      })
+      .returning();
+    await db.insert(schema.workspaceUserTable).values({
+      workspaceId: setup.world.workspace.id,
+      userId: parentUser!.id,
+      role: "admin",
+      joinedAt: new Date(),
+    });
+    mockAuthenticatedSession(parentUser!);
+    const resendAsParent = () =>
+      setup.app.request("/api/agent-session/session-messages/resend", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          commentId: first!.commentId,
+          recipientSessionId: "recipient-1",
+          resendActionKey: "parent-replay-key",
+          expectedLatestAttemptId: first!.id,
+        }),
+      });
+    const firstRes = await resendAsParent();
+    expect(firstRes.status).toBe(200);
+    const firstBody = (await firstRes.json()) as {
+      duplicate: boolean;
+      receipt: { messageId: string };
+    };
+    expect(firstBody.duplicate).toBe(false);
+    const replayRes = await resendAsParent();
+    expect(replayRes.status).toBe(200);
+    const replayBody = (await replayRes.json()) as {
+      duplicate: boolean;
+      receipt: { messageId: string };
+    };
+    expect(replayBody.duplicate).toBe(true);
+    expect(replayBody.receipt.messageId).toBe(firstBody.receipt.messageId);
+  });
+
   it("legacy queued row carrying a sender fingerprint still claims", async () => {
     const setup = await setupScope();
     await seedRecipient(setup, "recipient-1", 2);

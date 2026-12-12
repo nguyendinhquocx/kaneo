@@ -695,14 +695,25 @@ export async function resendSessionMessage(input: {
       .where(eq(schema.agentSessionMessageTable.resendActionKey, key))
       .limit(1);
     if (existingByKey) {
-      if (
-        existingByKey.commentId !== input.commentId ||
-        existingByKey.recipientSessionId !== input.recipientSessionId ||
-        existingByKey.senderUserId !== input.userId
-      ) {
+      const samePayload =
+        existingByKey.commentId === input.commentId &&
+        existingByKey.recipientSessionId === input.recipientSessionId;
+      if (!samePayload) {
         throw new HTTPException(409, {
           message: "resendActionKey was already used with a different payload",
         });
+      }
+      // Replay by an authorized non-sender (task:update parent whose
+      // first resend response was lost) must return the duplicate
+      // receipt, not a sender-mismatch 409 (Terra gate-13).
+      if (existingByKey.senderUserId !== input.userId) {
+        const { workspaceId } = await loadTaskContext(tx, existingByKey.taskId);
+        await assertUserWorkspacePermission(
+          input.userId,
+          workspaceId,
+          { task: ["update"] },
+          tx,
+        );
       }
       return { duplicate: true, receipt: presentSessionMessageReceipt(existingByKey) };
     }

@@ -68,6 +68,7 @@ function ReceiptsPanel({ commentId }: { commentId: string }) {
       commentId: string;
       recipientSessionId: string;
       resendActionKey: string;
+      expectedLatestAttemptId?: string;
     }) => resendSessionMessage(input),
     onSuccess: async () => {
       await queryClient.invalidateQueries({
