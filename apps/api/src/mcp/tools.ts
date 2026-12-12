@@ -389,6 +389,12 @@ const CREDENTIAL_FIELD_NAMES = new Set([
   "accessToken",
   "refreshToken",
   "idToken",
+  "password",
+  "secret",
+  "apiKey",
+  "api_key",
+  "authorization",
+  "cookie",
 ]);
 
 export function stripCredentialFields<T>(value: T): T {

@@ -146,6 +146,8 @@ function renderCommentCard(
     externalSource?: string | null;
     agentHidden?: boolean;
     effectiveAgentHidden?: boolean;
+    content?: string;
+    agentActor?: Parameters<typeof CommentCard>[0]["agentActor"];
   } = {},
 ) {
   uiState.canShare = options.canShare ?? false;
@@ -165,8 +167,9 @@ function renderCommentCard(
       <CommentCard
         commentId="comment-1"
         taskId="task-1"
-        content="Test comment"
+        content={options.content ?? "Test comment"}
         createdAt="2026-04-05T09:38:50.000Z"
+        agentActor={options.agentActor}
         externalSource={options.externalSource}
         agentHidden={options.agentHidden}
         effectiveAgentHidden={options.effectiveAgentHidden}
@@ -184,6 +187,33 @@ function renderCommentCard(
 afterEach(() => cleanup());
 
 describe("CommentCard", () => {
+  // Terra pre-deploy review: the delivery-status button must appear for
+  // agent-authored comments even without inline mention markup (attempts
+  // can exist from explicit mentionSessionIds), and stay hidden on plain
+  // human comments.
+  it("shows delivery status on agent comments, hides it on plain human comments", () => {
+    const agentView = renderCommentCard({
+      agentActor: {
+        actorType: "agent_session",
+        sessionId: "child-session",
+        sessionTitle: "Doc Worker",
+        hostId: "pi-laptop",
+      },
+    });
+    expect(screen.getByRole("button", { name: /deliveryStatus/ })).toBeTruthy();
+    agentView.unmount();
+    renderCommentCard();
+    expect(screen.queryByRole("button", { name: /deliveryStatus/ })).toBeNull();
+  });
+
+  it("shows delivery status on human comments containing a session mention", () => {
+    renderCommentCard({
+      content:
+        '<kaneo-session-mention sessionId="s1" label="Worker"></kaneo-session-mention> hello',
+    });
+    expect(screen.getByRole("button", { name: /deliveryStatus/ })).toBeTruthy();
+  });
+
   it("shows a static hidden marker and hides direct bearer share for hidden comments", () => {
     renderCommentCard({ canShare: true, agentHidden: true, effectiveAgentHidden: true });
     const hiddenMarker = screen.getByRole("img", {

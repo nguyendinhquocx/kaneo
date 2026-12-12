@@ -24,10 +24,17 @@ describe("MCP whoami credential redaction", () => {
               id: "sess-1",
               token: "raw-session-token",
               accessToken: "raw-access-token",
+              secret: "raw-secret",
               userId: "user-1",
               expiresAt: "2026-12-12T00:00:00.000Z",
             },
-            user: { id: "user-1", email: "owner@example.com", name: "Owner" },
+            user: {
+              id: "user-1",
+              email: "owner@example.com",
+              name: "Owner",
+              password: "raw-password",
+              apiKey: "raw-api-key",
+            },
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         ),
@@ -43,6 +50,9 @@ describe("MCP whoami credential redaction", () => {
     const text = result.content[0].text;
     expect(text).not.toContain("raw-session-token");
     expect(text).not.toContain("raw-access-token");
+    expect(text).not.toContain("raw-secret");
+    expect(text).not.toContain("raw-password");
+    expect(text).not.toContain("raw-api-key");
     const payload = JSON.parse(text) as {
       session: Record<string, unknown>;
       user: Record<string, unknown>;

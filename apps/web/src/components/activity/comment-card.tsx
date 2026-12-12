@@ -329,8 +329,11 @@ export default function CommentCard({
         </div>
 
         {/* Delivery receipts only exist on comments that mentioned a
-            session; showing the button everywhere is pure noise. */}
-        {!shareCapability && content.includes("kaneo-session-mention") ? (
+            session; showing the button everywhere is pure noise. Gate on
+            the mention tag OR agent authorship (API-posted mentions may
+            carry recipients without inline tag markup). */}
+        {!shareCapability &&
+        (content.includes("kaneo-session-mention") || isAgentRendered) ? (
           <CommentSessionReceipts commentId={commentId} />
         ) : null}
 
