@@ -224,13 +224,13 @@ export default function AgentActorIdentity({
     const shortRunId = (actor.executionContext?.runId ?? "").slice(0, 8);
     const verifiedTitle = (actor.sessionTitle ?? "").trim();
     return (
-      <span
-        className={cn("flex min-w-0 items-center gap-x-1.5", className)}
-      >
+      <span className={cn("flex min-w-0 items-center gap-x-1.5", className)}>
         <span
           className={cn(
             "inline-flex min-w-0 max-w-full items-center gap-1 font-medium",
-            compact ? "text-[11px] text-muted-foreground" : "text-sm text-foreground/92",
+            compact
+              ? "text-[11px] text-muted-foreground"
+              : "text-sm text-foreground/92",
           )}
         >
           <GitBranch
@@ -262,7 +262,11 @@ export default function AgentActorIdentity({
   );
   return (
     <span className={cn("flex min-w-0 items-center gap-x-1.5", className)}>
-      <AgentSessionPopover actor={actor} displayName={displayName} compact={compact} />
+      <AgentSessionPopover
+        actor={actor}
+        displayName={displayName}
+        compact={compact}
+      />
       <SnapshotCardChip actor={actor} compact={compact} />
     </span>
   );

@@ -182,10 +182,13 @@ export default function DocumentsView({
                         {document.title}
                       </span>
                       <span className="block text-[11px] text-muted-foreground">
-                        {new Date(document.updatedAt).toLocaleString(undefined, {
-                          dateStyle: "medium",
-                          timeStyle: "short",
-                        })}
+                        {new Date(document.updatedAt).toLocaleString(
+                          undefined,
+                          {
+                            dateStyle: "medium",
+                            timeStyle: "short",
+                          },
+                        )}
                         {document.archivedAt ? ` · ${t("archivedBadge")}` : ""}
                       </span>
                     </span>

@@ -190,7 +190,9 @@ function TaskDelegationSection({ taskId }: { taskId: string }) {
           ...(who ? [who] : []),
           ...(grant.sessionHost ? [grant.sessionHost] : []),
           ...(grant.checkpointAt && grant.checkpointSummary
-            ? [`${t("tasks:detail.delegation.lastCheckpoint")}: ${grant.checkpointSummary}`]
+            ? [
+                `${t("tasks:detail.delegation.lastCheckpoint")}: ${grant.checkpointSummary}`,
+              ]
             : []),
         ].join(" · ");
         return (

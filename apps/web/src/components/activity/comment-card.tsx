@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { EyeOff, ExternalLink, Github, Pencil, Trash2 } from "lucide-react";
+import { ExternalLink, EyeOff, Github, Pencil, Trash2 } from "lucide-react";
 import { useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 import AgentActorIdentity, {
@@ -27,8 +27,8 @@ import { useWorkspacePermission } from "@/hooks/use-workspace-permission";
 import { formatDateTime, formatRelativeTime } from "@/lib/format";
 import { getInitials } from "@/lib/get-initials";
 import { toast } from "@/lib/toast";
-import SendCommentToPiAction from "./send-comment-to-pi-action";
 import CommentSessionReceipts from "./comment-session-receipts";
+import SendCommentToPiAction from "./send-comment-to-pi-action";
 
 type CommentCardProps = {
   commentId: string;
@@ -68,9 +68,10 @@ export default function CommentCard({
   // SPEC-2026-11-30: sendability is actor-type aware. execution_run markers
   // are never sendable; an agent_session comment without a trusted session
   // id is hidden too. Human/GitHub/legacy keep the old rule.
-  const agentSessionId = agentActor?.actorType === "agent_session"
-    ? (agentActor.sessionId ?? null)
-    : null;
+  const agentSessionId =
+    agentActor?.actorType === "agent_session"
+      ? (agentActor.sessionId ?? null)
+      : null;
   const canSendToPi = Boolean(
     currentUser?.id &&
       !shareCapability &&
@@ -158,14 +159,20 @@ export default function CommentCard({
                   {agentActor.actorType === "execution_run" ? "⟳" : "⌘"}
                 </AvatarFallback>
               </Avatar>
-              <AgentActorIdentity actor={agentActor} className="min-w-0 flex-1" />
+              <AgentActorIdentity
+                actor={agentActor}
+                className="min-w-0 flex-1"
+              />
             </>
           ) : (
             <HoverCard>
               <HoverCardTrigger>
                 <div className="flex cursor-pointer items-center gap-2">
                   <Avatar className="h-6 w-6">
-                    <AvatarImage src={user?.image ?? ""} alt={user?.name || ""} />
+                    <AvatarImage
+                      src={user?.image ?? ""}
+                      alt={user?.name || ""}
+                    />
                     <AvatarFallback className="bg-muted text-xs font-medium">
                       {getInitials(user?.name)}
                     </AvatarFallback>
@@ -175,46 +182,49 @@ export default function CommentCard({
                   </span>
                 </div>
               </HoverCardTrigger>
-            <HoverCardContent className="w-64 p-3">
-              <div className="flex items-center gap-3">
-                <Avatar className="h-10 w-10">
-                  <AvatarImage src={user?.image ?? ""} alt={user?.name || ""} />
-                  <AvatarFallback className="bg-muted text-xs font-medium">
-                    {getInitials(user?.name)}
-                  </AvatarFallback>
-                </Avatar>
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-medium text-foreground leading-none">
-                    {user?.name}
-                  </p>
-                  {user?.email && (
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {user.email}
+              <HoverCardContent className="w-64 p-3">
+                <div className="flex items-center gap-3">
+                  <Avatar className="h-10 w-10">
+                    <AvatarImage
+                      src={user?.image ?? ""}
+                      alt={user?.name || ""}
+                    />
+                    <AvatarFallback className="bg-muted text-xs font-medium">
+                      {getInitials(user?.name)}
+                    </AvatarFallback>
+                  </Avatar>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium text-foreground leading-none">
+                      {user?.name}
                     </p>
-                  )}
-                  {isFromGitHub && (
-                    <div className="mt-1.5 flex items-center gap-1">
-                      <Github className="size-3 text-muted-foreground" />
-                      <span className="text-xs text-muted-foreground">
-                        {t("activity:comment.github")}
-                      </span>
-                    </div>
-                  )}
+                    {user?.email && (
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        {user.email}
+                      </p>
+                    )}
+                    {isFromGitHub && (
+                      <div className="mt-1.5 flex items-center gap-1">
+                        <Github className="size-3 text-muted-foreground" />
+                        <span className="text-xs text-muted-foreground">
+                          {t("activity:comment.github")}
+                        </span>
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
-              {githubProfileUrl && (
-                <a
-                  href={githubProfileUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="mt-3 flex items-center gap-1.5 border-t border-border pt-3 text-xs text-muted-foreground transition-colors hover:text-foreground"
-                >
-                  <ExternalLink className="size-3" />
-                  {t("activity:comment.viewGithubProfile")}
-                </a>
-              )}
-            </HoverCardContent>
-          </HoverCard>
+                {githubProfileUrl && (
+                  <a
+                    href={githubProfileUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-3 flex items-center gap-1.5 border-t border-border pt-3 text-xs text-muted-foreground transition-colors hover:text-foreground"
+                  >
+                    <ExternalLink className="size-3" />
+                    {t("activity:comment.viewGithubProfile")}
+                  </a>
+                )}
+              </HoverCardContent>
+            </HoverCard>
           )}
 
           {effectiveAgentHidden ? (
@@ -265,39 +275,37 @@ export default function CommentCard({
             noise; share links remain available from task-level actions. */}
         {canEdit && !isEditing ? (
           <div className="absolute top-2 right-2 flex items-center gap-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
-            <>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={handleEdit}
-                      className="h-6 w-6 rounded-md p-0 text-muted-foreground hover:text-foreground"
-                    >
-                      <Pencil className="size-3.5" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    <p className="text-xs">{t("activity:comment.edit")}</p>
-                  </TooltipContent>
-                </Tooltip>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => deleteComment({ activityId: commentId })}
-                      disabled={isDeleting}
-                      className="h-6 w-6 rounded-md p-0 text-muted-foreground hover:text-destructive"
-                    >
-                      <Trash2 className="size-3.5" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    <p className="text-xs">{t("common:actions.delete")}</p>
-                  </TooltipContent>
-                </Tooltip>
-            </>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={handleEdit}
+                  className="h-6 w-6 rounded-md p-0 text-muted-foreground hover:text-foreground"
+                >
+                  <Pencil className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                <p className="text-xs">{t("activity:comment.edit")}</p>
+              </TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => deleteComment({ activityId: commentId })}
+                  disabled={isDeleting}
+                  className="h-6 w-6 rounded-md p-0 text-muted-foreground hover:text-destructive"
+                >
+                  <Trash2 className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                <p className="text-xs">{t("common:actions.delete")}</p>
+              </TooltipContent>
+            </Tooltip>
           </div>
         ) : null}
 

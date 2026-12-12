@@ -3,12 +3,12 @@ import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { getShareCapability } from "@/components/share/share-capability";
 import { Button } from "@/components/ui/button";
-import { toast } from "@/lib/toast";
 import {
   resendSessionMessage,
   type SessionMessageAttempt,
 } from "@/fetchers/agent-session/session-messages";
 import { useGetSessionMessageHistory } from "@/hooks/queries/agent-session/use-session-messages";
+import { toast } from "@/lib/toast";
 
 // SPEC-2026-12-06 T5: reloadable attempt history by comment ID. Every
 // receipt state carries an explicit next action; fetch failure shows a
@@ -38,8 +38,10 @@ function ReceiptsPanel({ commentId }: { commentId: string }) {
   const [confirmingKey, setConfirmingKey] = useState<string | null>(null);
   const [resendKeys, setResendKeys] = useState<Record<string, string>>({});
   const queryClient = useQueryClient();
-  const { data, isError, isFetching, refetch } =
-    useGetSessionMessageHistory(commentId, true);
+  const { data, isError, isFetching, refetch } = useGetSessionMessageHistory(
+    commentId,
+    true,
+  );
 
   const attempts = useMemo(() => data?.attempts ?? [], [data]);
 
@@ -76,51 +78,65 @@ function ReceiptsPanel({ commentId }: { commentId: string }) {
 
   return (
     <div className="mt-1 space-y-2">
-
-          {isError && attempts.length === 0 ? (
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <span role="status">{t("sessionMention.loadFailed")}</span>
-              <Button
-                size="xs"
-                variant="ghost"
-                className="min-h-11 sm:min-h-8"
-                disabled={isFetching}
-                onClick={() => {
-                  void refetch();
-                }}
-              >
-                {t("sessionMention.retry")}
-              </Button>
-            </div>
-          ) : attempts.length === 0 && !isFetching ? (
-            // Empty state renders inline beside the toggle button in the
-            // parent (owner UAT 2026-12-12) — nothing to show here.
-            null
-          ) : (
-            attempts.map((attempt) => {
-              const stateKey = STATE_KEYS[attempt.state] ?? "sessionMention.receiptUnknown";
-              const safeRetry =
-                attempt.state === "failed_before_send" ||
-                attempt.state === "expired";
-              const warnResend =
-                attempt.state === "enqueued" || attempt.state === "unknown";
-              return (
-                <div
-                  key={attempt.messageId}
-                  className="space-y-1 text-xs text-muted-foreground"
+      {isError && attempts.length === 0 ? (
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <span role="status">{t("sessionMention.loadFailed")}</span>
+          <Button
+            size="xs"
+            variant="ghost"
+            className="min-h-11 sm:min-h-8"
+            disabled={isFetching}
+            onClick={() => {
+              void refetch();
+            }}
+          >
+            {t("sessionMention.retry")}
+          </Button>
+        </div>
+      ) : attempts.length === 0 &&
+        !isFetching ? // Empty state renders inline beside the toggle button in the
+      // parent (owner UAT 2026-12-12) — nothing to show here.
+      null : (
+        attempts.map((attempt) => {
+          const stateKey =
+            STATE_KEYS[attempt.state] ?? "sessionMention.receiptUnknown";
+          const safeRetry =
+            attempt.state === "failed_before_send" ||
+            attempt.state === "expired";
+          const warnResend =
+            attempt.state === "enqueued" || attempt.state === "unknown";
+          return (
+            <div
+              key={attempt.messageId}
+              className="space-y-1 text-xs text-muted-foreground"
+            >
+              <p>
+                <span className="font-medium text-foreground">
+                  {attempt.recipientTitle ||
+                    attempt.recipientSessionId.slice(0, 8)}
+                </span>
+                {attempt.recipientHost ? ` · ${attempt.recipientHost}` : ""}
+                {" — "}
+                {t(stateKey)}
+              </p>
+              <p>{t(`${stateKey}Next`)}</p>
+              {safeRetry ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  className="min-h-11 sm:min-h-8"
+                  disabled={resendMutation.isPending}
+                  onClick={() => doResend(attempt)}
                 >
-                  <p>
-                    <span className="font-medium text-foreground">
-                      {attempt.recipientTitle || attempt.recipientSessionId.slice(0, 8)}
+                  {t("sessionMention.retrySend")}
+                </Button>
+              ) : null}
+              {warnResend ? (
+                confirmingKey === attempt.messageId ? (
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span role="alert">
+                      {t("sessionMention.resendWarning")}
                     </span>
-                    {attempt.recipientHost
-                      ? ` · ${attempt.recipientHost}`
-                      : ""}
-                    {" — "}
-                    {t(stateKey)}
-                  </p>
-                  <p>{t(`${stateKey}Next`)}</p>
-                  {safeRetry ? (
                     <Button
                       size="xs"
                       variant="ghost"
@@ -128,56 +144,40 @@ function ReceiptsPanel({ commentId }: { commentId: string }) {
                       disabled={resendMutation.isPending}
                       onClick={() => doResend(attempt)}
                     >
-                      {t("sessionMention.retrySend")}
+                      {t("sessionMention.resendConfirmed")}
                     </Button>
-                  ) : null}
-                  {warnResend ? (
-                    confirmingKey === attempt.messageId ? (
-                      <span className="flex flex-wrap items-center gap-2">
-                        <span role="alert">
-                          {t("sessionMention.resendWarning")}
-                        </span>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          className="min-h-11 sm:min-h-8"
-                          disabled={resendMutation.isPending}
-                          onClick={() => doResend(attempt)}
-                        >
-                          {t("sessionMention.resendConfirmed")}
-                        </Button>
-                      </span>
-                    ) : (
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        className="min-h-11 sm:min-h-8"
-                        onClick={() => setConfirmingKey(attempt.messageId)}
-                      >
-                        {t("sessionMention.resend")}
-                      </Button>
-                    )
-                  ) : null}
-                </div>
-              );
-            })
-          )}
-          {isError && attempts.length > 0 ? (
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <span role="status">{t("sessionMention.loadFailed")}</span>
-              <Button
-                size="xs"
-                variant="ghost"
-                className="min-h-11 sm:min-h-8"
-                disabled={isFetching}
-                onClick={() => {
-                  void refetch();
-                }}
-              >
-                {t("sessionMention.retry")}
-              </Button>
+                  </span>
+                ) : (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="min-h-11 sm:min-h-8"
+                    onClick={() => setConfirmingKey(attempt.messageId)}
+                  >
+                    {t("sessionMention.resend")}
+                  </Button>
+                )
+              ) : null}
             </div>
-          ) : null}
+          );
+        })
+      )}
+      {isError && attempts.length > 0 ? (
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <span role="status">{t("sessionMention.loadFailed")}</span>
+          <Button
+            size="xs"
+            variant="ghost"
+            className="min-h-11 sm:min-h-8"
+            disabled={isFetching}
+            onClick={() => {
+              void refetch();
+            }}
+          >
+            {t("sessionMention.retry")}
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }
