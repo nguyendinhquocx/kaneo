@@ -10,12 +10,14 @@ const mocks = vi.hoisted(() => ({
   location: { search: {} as Record<string, unknown> },
 }));
 
+const queryClientStub = {
+  invalidateQueries: mocks.invalidateQueries,
+  removeQueries: mocks.removeQueries,
+  isMutating: mocks.isMutating,
+};
+
 vi.mock("@tanstack/react-query", () => ({
-  useQueryClient: () => ({
-    invalidateQueries: mocks.invalidateQueries,
-    removeQueries: mocks.removeQueries,
-    isMutating: mocks.isMutating,
-  }),
+  useQueryClient: () => queryClientStub,
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -180,9 +182,11 @@ describe("getWsUrl", () => {
     const { unmount, rerender } = render(createElement(WebSocketHarness));
     const ws = FakeWebSocket.instances[0];
     // Socket connected while on the list (no doc param); user then
-    // navigates INTO the document — handler must see the new location.
-    mocks.location.search = { doc: "doc-9" };
+    // navigates INTO the document — handler must see the NEW location
+    // object (replace the whole object, as the router would).
+    mocks.location = { search: { doc: "doc-9" } };
     rerender(createElement(WebSocketHarness));
+    expect(FakeWebSocket.instances).toHaveLength(1);
     ws.onmessage?.({
       data: JSON.stringify({
         type: "DOCUMENT_DELETED",
@@ -191,6 +195,13 @@ describe("getWsUrl", () => {
       }),
     });
     expect(mocks.navigate).toHaveBeenCalledTimes(1);
+    const navArg = mocks.navigate.mock.calls[0]?.[0] as {
+      replace?: boolean;
+      search?: (prev: Record<string, unknown>) => Record<string, unknown>;
+    };
+    expect(navArg.replace).toBe(true);
+    expect(navArg.search?.({ doc: "doc-9", other: 1 }).doc).toBeUndefined();
+    expect(navArg.search?.({ doc: "doc-9", other: 1 }).other).toBe(1);
     unmount();
   });
 
