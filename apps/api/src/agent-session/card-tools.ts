@@ -73,6 +73,7 @@ import {
   getOwnedAgentPrincipal,
   loadScopedBinding,
 } from "./binding-service";
+import { enqueueSessionMentions } from "./session-message-service";
 
 const notFound = () => new HTTPException(404, { message: "Not found" });
 
@@ -1136,6 +1137,7 @@ export async function bindingCardCreateSubtaskComment(
   ctx: BindingContext,
   subtaskId: string,
   content: string,
+  mentionSessionIds?: string[],
 ) {
   const { binding, scope } = await loadScopedBinding(ctx);
   const task = assertSubtaskInScope(scope, subtaskId);
@@ -1173,6 +1175,18 @@ export async function bindingCardCreateSubtaskComment(
     if (!inserted) {
       throw new HTTPException(500, { message: "Failed to create comment" });
     }
+    // UAT 2026-12-12: bound-card comments must enqueue session mentions
+    // in the same transaction (recipients are explicit tool params, never
+    // derived from content tags server-side).
+    if (mentionSessionIds && mentionSessionIds.length > 0) {
+      await enqueueSessionMentions(tx, {
+        commentId: inserted.id,
+        taskId: scopedTask.id,
+        senderUserId: ctx.userId,
+        senderSessionId: ctx.sessionId,
+        recipientSessionIds: mentionSessionIds,
+      });
+    }
     return inserted;
   });
   await publishEvent("comment.created", {
@@ -1199,6 +1213,7 @@ export async function bindingCardCreateSubtaskComment(
 export async function bindingCardCreateComment(
   ctx: BindingContext,
   content: string,
+  mentionSessionIds?: string[],
 ) {
   const { binding, scope } = await loadScopedBinding(ctx);
   assertInScope(scope, scope.rootTaskId);
@@ -1234,6 +1249,15 @@ export async function bindingCardCreateComment(
       .returning();
     if (!inserted) {
       throw new HTTPException(500, { message: "Failed to create comment" });
+    }
+    if (mentionSessionIds && mentionSessionIds.length > 0) {
+      await enqueueSessionMentions(tx, {
+        commentId: inserted.id,
+        taskId: scope.rootTaskId,
+        senderUserId: ctx.userId,
+        senderSessionId: ctx.sessionId,
+        recipientSessionIds: mentionSessionIds,
+      });
     }
     return inserted;
   });

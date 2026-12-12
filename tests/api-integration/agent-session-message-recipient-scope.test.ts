@@ -496,4 +496,56 @@ describe("API integration: session message recipient scope", () => {
     expect(data.attempts[0]?.state).toBe("queued");
     expect(data.attempts[0]?.recipientSessionId).toBe("recipient-1");
   });
+
+  // UAT 2026-12-12 regression: bound-card scoped comment routes silently
+  // dropped session mentions (no mentionSessionIds accepted), so a parent
+  // session could never wake a delegated child from its own comment tools
+  // even with a <kaneo-session-mention> tag in the content.
+  it("bound-card scoped comments enqueue mentions from explicit mentionSessionIds", async () => {
+    const setup = await setupScope();
+    await seedRecipient(setup, "recipient-card", 2);
+    mockAuthenticatedSession(setup.world.user);
+    const ctx = {
+      bindingId: setup.parent.bindingId,
+      sessionId: setup.parent.sessionId,
+      generation: setup.parent.bindingGeneration,
+    };
+    const res = await setup.app.request(
+      `/api/agent-session/card/subtasks/${setup.childA.id}/comments/create`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...ctx,
+          content: "wake please",
+          mentionSessionIds: ["recipient-card"],
+        }),
+      },
+    );
+    expect(res.status).toBe(200);
+    const rows = await db.select().from(schema.agentSessionMessageTable);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.recipientSessionId).toBe("recipient-card");
+    expect(rows[0]?.taskId).toBe(setup.childA.id);
+    expect(rows[0]?.state).toBe("queued");
+
+    const rootRes = await setup.app.request(
+      "/api/agent-session/card/comments/create",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...ctx,
+          content: "root wake please",
+          mentionSessionIds: ["recipient-card"],
+        }),
+      },
+    );
+    expect(rootRes.status).toBe(200);
+    const rowsAfterRoot = await db
+      .select()
+      .from(schema.agentSessionMessageTable);
+    expect(rowsAfterRoot).toHaveLength(2);
+    expect(rowsAfterRoot[1]?.taskId).toBe(setup.parentTask.id);
+  });
 });

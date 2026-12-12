@@ -890,6 +890,12 @@ app.post(
     v.object({
       ...bindingCtxEntries,
       content: v.pipe(v.string(), v.minLength(1)),
+      mentionSessionIds: v.optional(
+        v.pipe(
+          v.array(v.pipe(v.string(), v.minLength(1), v.maxLength(200))),
+          v.maxLength(20),
+        ),
+      ),
     }),
   ),
   async (c) => {
@@ -905,6 +911,7 @@ app.post(
       ctx,
       c.req.param("subtaskId"),
       body.content,
+      body.mentionSessionIds,
     );
     return c.json(result);
   },
@@ -1020,6 +1027,12 @@ app.post(
     v.object({
       ...bindingCtxEntries,
       content: v.pipe(v.string(), v.minLength(1)),
+      mentionSessionIds: v.optional(
+        v.pipe(
+          v.array(v.pipe(v.string(), v.minLength(1), v.maxLength(200))),
+          v.maxLength(20),
+        ),
+      ),
     }),
   ),
   async (c) => {
@@ -1031,7 +1044,11 @@ app.post(
       generation: body.generation,
       apiKey: c.get("apiKey"),
     };
-    const result = await bindingCardCreateComment(ctx, body.content);
+    const result = await bindingCardCreateComment(
+      ctx,
+      body.content,
+      body.mentionSessionIds,
+    );
     return c.json(result);
   },
 );
