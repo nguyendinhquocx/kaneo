@@ -1447,7 +1447,31 @@ export async function fenceBindingForRunClaim(
     );
   // SPEC-2026-12-06 H2: fence delegation grants and session messages tied
   // to the revoked bindings, or zombie grants would poison the scope.
+  // Owner UAT 2026-12-12: the session-message fence is RECIPIENT-scoped —
+  // only mail addressed to the revoked binding's own session or to a
+  // claimed child session of its grants dies here. Mentions addressed to
+  // independent sessions survive a binding revoke (claim-time hidden /
+  // scope / permission re-checks still apply); the old sourceBinding-wide
+  // fence killed them collaterally.
   for (const binding of bindings) {
+    const childGrantSessions = (
+      await tx
+        .select({ sessionId: schema.agentDelegationGrantTable.claimedSessionId })
+        .from(schema.agentDelegationGrantTable)
+        .where(
+          and(
+            eq(schema.agentDelegationGrantTable.parentBindingId, binding.id),
+            inArray(schema.agentDelegationGrantTable.status, [
+              "prepared",
+              "active",
+              "ready_for_review",
+            ]),
+          ),
+        )
+    )
+      .map((row) => row.sessionId)
+      .filter((sessionId): sessionId is string => Boolean(sessionId));
+    const fencedRecipientIds = [...new Set([binding.sessionId, ...childGrantSessions])];
     await tx
       .update(schema.agentDelegationGrantTable)
       .set({
@@ -1473,7 +1497,7 @@ export async function fenceBindingForRunClaim(
       .set({ state: "stale", updatedAt: new Date() })
       .where(
         and(
-          eq(schema.agentSessionMessageTable.sourceBindingId, binding.id),
+          inArray(schema.agentSessionMessageTable.recipientSessionId, fencedRecipientIds),
           eq(schema.agentSessionMessageTable.state, "queued"),
         ),
       );
@@ -1482,7 +1506,7 @@ export async function fenceBindingForRunClaim(
       .set({ state: "unknown", updatedAt: new Date() })
       .where(
         and(
-          eq(schema.agentSessionMessageTable.sourceBindingId, binding.id),
+          inArray(schema.agentSessionMessageTable.recipientSessionId, fencedRecipientIds),
           eq(schema.agentSessionMessageTable.state, "claimed"),
         ),
       );

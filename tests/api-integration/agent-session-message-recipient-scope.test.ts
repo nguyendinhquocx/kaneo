@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import db, { schema } from "../../apps/api/src/database";
+import { fenceSessionMessagesForSourceBinding } from "../../apps/api/src/agent-session/delegation-service";
 import { createApp } from "../../apps/api/src/index";
 import { mockAuthenticatedSession } from "./helpers/auth";
 import { resetTestDatabase } from "./helpers/database";
@@ -389,6 +390,67 @@ describe("API integration: session message recipient scope", () => {
       message: { content: string } | null;
     };
     expect(claimBody.message?.content).toContain("legacy fingerprint row");
+  });
+
+  // Owner UAT 2026-12-12: revoking a binding must fence only mail to
+  // that binding's own session and its grant children — mentions
+  // addressed to independent sessions survive and stay claimable.
+  it("source-binding fence spares independent recipients but fences grant children", async () => {
+    const setup = await setupScope();
+    await seedRecipient(setup, "recipient-1", 2);
+    const childPrincipal = await seedDelegationPrincipal(setup.world.user.id);
+    await seedDelegationPresence({
+      sessionId: "delegated-child",
+      agentPrincipalId: childPrincipal.id,
+      commentDeliveryVersion: 2,
+    });
+    const prepared = await prepareDelegationGrant({
+      app: setup.app,
+      world: setup.world,
+      parent: setup.parent,
+      rootTaskId: setup.childA.id,
+      targetSessionId: "delegated-child",
+    });
+    const { inviteToken } = (await prepared.json()) as { inviteToken: string };
+    await claimDelegationGrant({
+      app: setup.app,
+      world: setup.world,
+      inviteToken,
+      sessionId: "delegated-child",
+    });
+    const sent = await commentWithMention(setup, {
+      taskId: setup.childA.id,
+      key: "fence-scope-1",
+      recipients: ["recipient-1", "delegated-child"],
+      content: "fence scope mention",
+    });
+    expect(sent.status).toBe(200);
+    const before = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .orderBy(schema.agentSessionMessageTable.createdAt);
+    expect(before).toHaveLength(2);
+    await db.transaction(async (tx) => {
+      await fenceSessionMessagesForSourceBinding(tx, setup.parent.bindingId);
+    });
+    const after = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .orderBy(schema.agentSessionMessageTable.createdAt);
+    const byRecipient = new Map(after.map((row) => [row.recipientSessionId, row.state]));
+    expect(byRecipient.get("recipient-1")).toBe("queued");
+    expect(byRecipient.get("delegated-child")).toBe("stale");
+    const claim = await setup.app.request("/api/agent-session/session-messages/claim", {
+      headers: {
+        authorization: `Bearer ${setup.world.apiKey}`,
+        "X-Kaneo-Pi-Session-Id": "recipient-1",
+      },
+    });
+    expect(claim.status).toBe(200);
+    const claimBody = (await claim.json()) as {
+      message: { content: string } | null;
+    };
+    expect(claimBody.message?.content).toContain("fence scope mention");
   });
 
   it("ancestor hidden before claim returns no payload and marks stale", async () => {

@@ -436,18 +436,48 @@ export async function fenceSessionMessagesForRecipient(
     );
 }
 
-/** Same fence keyed by the source binding (parent unbind/rebind bulk path). */
+/**
+ * Same fence keyed by the source binding (parent unbind/rebind bulk path),
+ * recipient-scoped per owner UAT 2026-12-12: only mail addressed to the
+ * binding's own session or to claimed child sessions of its live grants
+ * is fenced. Mentions to independent sessions survive; claim-time
+ * hidden/scope/permission re-checks remain the safety boundary.
+ */
 export async function fenceSessionMessagesForSourceBinding(
   tx: DelegationTransaction,
   bindingId: string,
   now = new Date(),
 ) {
+  const [binding] = await tx
+    .select({ sessionId: schema.agentSessionBindingTable.sessionId })
+    .from(schema.agentSessionBindingTable)
+    .where(eq(schema.agentSessionBindingTable.id, bindingId))
+    .limit(1);
+  if (!binding) return;
+  const childGrantSessions = (
+    await tx
+      .select({ sessionId: schema.agentDelegationGrantTable.claimedSessionId })
+      .from(schema.agentDelegationGrantTable)
+      .where(
+        and(
+          eq(schema.agentDelegationGrantTable.parentBindingId, bindingId),
+          inArray(schema.agentDelegationGrantTable.status, [
+            "prepared",
+            "active",
+            "ready_for_review",
+          ]),
+        ),
+      )
+  )
+    .map((row) => row.sessionId)
+    .filter((sessionId): sessionId is string => Boolean(sessionId));
+  const recipientIds = [...new Set([binding.sessionId, ...childGrantSessions])];
   await tx
     .update(schema.agentSessionMessageTable)
     .set({ state: "stale", updatedAt: now })
     .where(
       and(
-        eq(schema.agentSessionMessageTable.sourceBindingId, bindingId),
+        inArray(schema.agentSessionMessageTable.recipientSessionId, recipientIds),
         eq(schema.agentSessionMessageTable.state, "queued"),
       ),
     );
@@ -456,7 +486,7 @@ export async function fenceSessionMessagesForSourceBinding(
     .set({ state: "unknown", updatedAt: now })
     .where(
       and(
-        eq(schema.agentSessionMessageTable.sourceBindingId, bindingId),
+        inArray(schema.agentSessionMessageTable.recipientSessionId, recipientIds),
         eq(schema.agentSessionMessageTable.state, "claimed"),
       ),
     );
