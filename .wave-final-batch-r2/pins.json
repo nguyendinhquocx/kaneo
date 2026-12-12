@@ -1,0 +1,10 @@
+{
+  "CURRENT_IMAGE": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-ac814b3f-backlog-vault-delegation-r1@sha256:ff2ac5dd16221d774f059fd84d4e8e07fe9e9720aceb9833866d97387d6001f1",
+  "NEW_IMAGE": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-336e4259-final-r2@sha256:df00ec745e177115e882c97ab71f044f3848f34646f83a3a22e2e7c80db1fc6e",
+  "SOURCE_REVISION": "336e4259ac65865d87f0a03a097e75c85c025c91",
+  "SOURCE_ARCHIVE_SHA256": "1cfcb8b1c6c158de30e68257cdc334bfc405aa0415f95a58bef4020f40305d2d",
+  "NEW_COMPOSE_SHA256": "d7b8d7ee2369c78cbdf2bb93578cf7f1b6f6a2c340ce375c556cbdb4f496041a",
+  "NEW_WRAPPER_SHA256": "bd829003bc5c7258d8b6f353ecdd245987c439775a63a45cb2de53bb5cfd1c90",
+  "NEW_SYNC_SHA256": "0b0151bf593f7f7268ba68ab7bec1eff2c9421e197ad276ae08e88fed285b346",
+  "NEW_MIGRATION_SHA256": "1aa5b635ba5d5c4277638597f882be422be36ab5522fe47c799a805abbccaba2"
+}
