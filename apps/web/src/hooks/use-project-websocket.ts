@@ -63,14 +63,19 @@ export function useProjectWebSocket(projectId: string) {
           // banner from the revision check instead of losing keystrokes.
           if (message.type === "DOCUMENT_DELETED") {
             if (message.documentId) {
-              // Drop cached copies entirely: invalidating would refetch
-              // into a 404 and React Query keeps serving the stale doc.
-              queryClient.removeQueries({
-                queryKey: ["document", message.documentId],
-              });
-              queryClient.removeQueries({
-                queryKey: ["document-comments", message.documentId],
-              });
+              // setQueryData(undefined) NOT removeQueries (Terra gate-13):
+              // removal does not notify active observers in TanStack
+              // Query 5, so an open editor would keep serving the stale
+              // deleted document. Setting undefined notifies observers,
+              // and the workspace switches to its keep-draft branch.
+              queryClient.setQueryData(
+                ["document", message.documentId],
+                undefined,
+              );
+              queryClient.setQueryData(
+                ["document-comments", message.documentId],
+                undefined,
+              );
               // No navigation here (Terra gate-12): an open editor may
               // hold an unsaved draft — the workspace itself detects the
               // missing document and offers copy-draft before leaving.

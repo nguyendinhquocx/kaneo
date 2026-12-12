@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   invalidateQueries: vi.fn(),
   removeQueries: vi.fn(),
+  setQueryData: vi.fn(),
   isMutating: vi.fn((_filters?: unknown) => 0),
   navigate: vi.fn(),
   location: { search: {} as Record<string, unknown> },
@@ -13,6 +14,7 @@ const mocks = vi.hoisted(() => ({
 const queryClientStub = {
   invalidateQueries: mocks.invalidateQueries,
   removeQueries: mocks.removeQueries,
+  setQueryData: mocks.setQueryData,
   isMutating: mocks.isMutating,
 };
 
@@ -67,6 +69,7 @@ describe("getWsUrl", () => {
     FakeWebSocket.instances = [];
     mocks.invalidateQueries.mockReset();
     mocks.removeQueries.mockReset();
+    mocks.setQueryData.mockReset();
     mocks.navigate.mockReset();
     mocks.location.search = {};
     mocks.isMutating.mockReset();
@@ -164,12 +167,15 @@ describe("getWsUrl", () => {
       }),
     });
 
-    expect(mocks.removeQueries).toHaveBeenCalledWith({
-      queryKey: ["document", "doc-1"],
-    });
-    expect(mocks.removeQueries).toHaveBeenCalledWith({
-      queryKey: ["document-comments", "doc-1"],
-    });
+    expect(mocks.setQueryData).toHaveBeenCalledWith(
+      ["document", "doc-1"],
+      undefined,
+    );
+    expect(mocks.setQueryData).toHaveBeenCalledWith(
+      ["document-comments", "doc-1"],
+      undefined,
+    );
+    expect(mocks.removeQueries).not.toHaveBeenCalled();
     expect(mocks.navigate).not.toHaveBeenCalled();
     expect(mocks.invalidateQueries).toHaveBeenCalledWith({
       queryKey: ["documents", "project-1"],
