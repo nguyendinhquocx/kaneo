@@ -883,11 +883,13 @@ export async function getSessionMessageReceiptHistory(input: {
       ),
     )
     .where(eq(schema.agentSessionMessageTable.commentId, input.commentId))
-    .orderBy(asc(schema.agentSessionMessageTable.createdAt))
+    // Newest 50 attempts (resend decisions and UI act on the latest per
+    // recipient; returning the OLDEST 50 hid current state entirely).
+    .orderBy(desc(schema.agentSessionMessageTable.createdAt))
     .limit(50);
   return {
     commentId: input.commentId,
-    attempts: rows.map((row) => {
+    attempts: [...rows].reverse().map((row) => {
       // Receipt expiry is transitioned lazily at claim/resend time; a
       // recipient that never polls would otherwise show queued/claimed
       // forever. Present the effective state by the clock (Terra audit).

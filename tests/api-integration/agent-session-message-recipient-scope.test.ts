@@ -437,6 +437,60 @@ describe("API integration: session message recipient scope", () => {
     expect(after[1]?.state).toBe("claimed");
   });
 
+  // Terra gate-11: history must return the NEWEST 50 attempts, not the
+  // oldest 50 — otherwise current state vanishes behind stale rows.
+  it("receipt history returns the newest 50 attempts", async () => {
+    const setup = await setupScope();
+    await seedRecipient(setup, "recipient-1", 2);
+    const sent = await commentWithMention(setup, {
+      taskId: setup.childA.id,
+      key: "hist-1",
+      recipients: ["recipient-1"],
+      content: "history window mention",
+    });
+    expect(sent.status).toBe(200);
+    const [original] = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .where(eq(schema.agentSessionMessageTable.recipientSessionId, "recipient-1"));
+    const base = original!.createdAt.getTime();
+    for (let i = 1; i <= 54; i += 1) {
+      await db.insert(schema.agentSessionMessageTable).values({
+        commentId: original!.commentId,
+        taskId: original!.taskId,
+        recipientSessionId: original!.recipientSessionId,
+        recipientPrincipalId: original!.recipientPrincipalId,
+        senderUserId: original!.senderUserId,
+        senderSessionId: original!.senderSessionId,
+        attemptId: `clone-${i}`,
+        clientActionKey: `clone-${i}`,
+        resendActionKey: null,
+        credentialFingerprint: null,
+        authMode: null,
+        sourceBindingId: null,
+        sourceBindingGeneration: null,
+        commentUpdatedAt: original!.commentUpdatedAt,
+        commentContentHash: original!.commentContentHash,
+        state: "expired",
+        createdAt: new Date(base + i * 60_000),
+        expiresAt: new Date(base - 60_000),
+        updatedAt: new Date(base + i * 60_000),
+      });
+    }
+    const historyRes = await setup.app.request(
+      `/api/agent-session/session-messages/by-comment/${original!.commentId}`,
+      { headers: { authorization: `Bearer ${setup.world.apiKey}` } },
+    );
+    expect(historyRes.status).toBe(200);
+    const history = (await historyRes.json()) as {
+      attempts: Array<{ clientActionKey: string | null }>;
+    };
+    expect(history.attempts).toHaveLength(50);
+    expect(history.attempts[0]?.clientActionKey).toBe("clone-5");
+    expect(history.attempts.at(-1)?.clientActionKey).toBe("clone-54");
+    expect(history.attempts.some((a) => a.clientActionKey === "hist-1")).toBe(false);
+  });
+
   it("legacy queued row carrying a sender fingerprint still claims", async () => {
     const setup = await setupScope();
     await seedRecipient(setup, "recipient-1", 2);

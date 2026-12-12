@@ -27,6 +27,20 @@ const STATE_KEYS: Record<string, string> = {
   unknown: "sessionMention.receiptUnknown",
 };
 
+// Retry controls belong on the LATEST attempt per recipient only
+// (Terra gate-11): an older expired attempt showing one-click retry
+// would bypass the duplicate warning that the current enqueued/
+// unknown attempt requires — the server decides on the latest row.
+export function latestAttemptIdsByRecipient(
+  attempts: SessionMessageAttempt[],
+): Set<string> {
+  const latest = new Map<string, string>();
+  for (const attempt of attempts) {
+    latest.set(attempt.recipientSessionId, attempt.messageId);
+  }
+  return new Set(latest.values());
+}
+
 function newActionKey(): string {
   return typeof crypto !== "undefined" && "randomUUID" in crypto
     ? crypto.randomUUID()
@@ -44,6 +58,10 @@ function ReceiptsPanel({ commentId }: { commentId: string }) {
   );
 
   const attempts = useMemo(() => data?.attempts ?? [], [data]);
+  const latestAttemptIds = useMemo(
+    () => latestAttemptIdsByRecipient(attempts),
+    [attempts],
+  );
 
   const resendMutation = useMutation({
     mutationFn: (input: {
@@ -111,11 +129,14 @@ function ReceiptsPanel({ commentId }: { commentId: string }) {
         attempts.map((attempt) => {
           const stateKey =
             STATE_KEYS[attempt.state] ?? "sessionMention.receiptUnknown";
+          const isLatestForRecipient = latestAttemptIds.has(attempt.messageId);
           const safeRetry =
-            attempt.state === "failed_before_send" ||
-            attempt.state === "expired";
+            isLatestForRecipient &&
+            (attempt.state === "failed_before_send" ||
+              attempt.state === "expired");
           const warnResend =
-            attempt.state === "enqueued" || attempt.state === "unknown";
+            isLatestForRecipient &&
+            (attempt.state === "enqueued" || attempt.state === "unknown");
           return (
             <div
               key={attempt.messageId}
