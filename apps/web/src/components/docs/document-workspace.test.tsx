@@ -15,7 +15,9 @@ const state = vi.hoisted(() => ({
   commentsError: false,
   refetchComments: vi.fn(),
   mutateComment: vi.fn(),
+  updateDocument: vi.fn(),
   editorProps: null as Record<string, unknown> | null,
+  bodyEditorProps: null as Record<string, unknown> | null,
 }));
 
 vi.mock("react-i18next", () => ({
@@ -50,7 +52,7 @@ vi.mock("@/hooks/queries/document/use-documents", () => ({
     isPending: false,
   }),
   useDeleteDocumentComment: () => ({ mutate: vi.fn(), isPending: false }),
-  useUpdateDocument: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useUpdateDocument: () => ({ mutateAsync: state.updateDocument, isPending: false }),
   useArchiveDocument: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useDeleteDocument: () => ({ mutate: vi.fn(), isPending: false }),
 }));
@@ -65,6 +67,8 @@ vi.mock("@/components/activity/comment-editor", () => ({
     const owner = props.uploadOwner as { ownerType?: string } | undefined;
     if (owner?.ownerType === "document_comment") {
       state.editorProps = props;
+    } else {
+      state.bodyEditorProps = props;
     }
     return (
       <div
@@ -115,7 +119,9 @@ afterEach(() => {
   state.commentsError = false;
   state.refetchComments.mockClear();
   state.mutateComment.mockReset();
+  state.updateDocument.mockReset();
   state.editorProps = null;
+  state.bodyEditorProps = null;
 });
 
 function renderWorkspace() {
@@ -127,6 +133,34 @@ function typeDraft(text: string) {
   const onChange = state.editorProps?.onChange as (value: string) => void;
   act(() => onChange(text));
 }
+
+describe("DocumentWorkspace conflict draft (Terra gate-10)", () => {
+  it("copy draft uses current title+content, including edits after conflict", async () => {
+    state.updateDocument.mockResolvedValue({ conflict: true });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    renderWorkspace();
+    const titleInput = screen.getByPlaceholderText("titlePlaceholder");
+    fireEvent.change(titleInput, { target: { value: "My Draft Title" } });
+    await waitFor(
+      () => expect(screen.getByText("conflict.message")).toBeInTheDocument(),
+      { timeout: 4000 },
+    );
+    const onBodyChange = state.bodyEditorProps?.onChange as (
+      value: string,
+    ) => void;
+    act(() => onBodyChange("draft v2 after conflict"));
+    fireEvent.change(titleInput, { target: { value: "My Draft Title v2" } });
+    fireEvent.click(screen.getByText("conflict.copyDraft"));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const copied = String(writeText.mock.calls[0]?.[0] ?? "");
+    expect(copied).toContain("My Draft Title v2");
+    expect(copied).toContain("draft v2 after conflict");
+  });
+});
 
 describe("DocumentComments states (SPEC-2026-12-06 T4)", () => {
   it("distinguishes loading, load error with retry, and true empty", () => {

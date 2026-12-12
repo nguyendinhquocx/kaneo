@@ -259,7 +259,7 @@ export default function DocumentWorkspace({
   const [content, setContent] = useState("");
   const [revision, setRevision] = useState(0);
   const [saveState, setSaveState] = useState<SaveState>("saved");
-  const [draftSnapshot, setDraftSnapshot] = useState<string | null>(null);
+
   const loadedDocId = useRef<string | null>(null);
   const dirtyRef = useRef(false);
   const saveInFlightRef = useRef(false);
@@ -291,7 +291,6 @@ export default function DocumentWorkspace({
       setContent(document.content);
       setRevision(document.revision);
       setSaveState("saved");
-      setDraftSnapshot(null);
       dirtyRef.current = false;
     }
   }, [document, revision, saveState]);
@@ -318,7 +317,6 @@ export default function DocumentWorkspace({
           });
           if ("conflict" in result) {
             setSaveState("conflict");
-            setDraftSnapshot(contentRef.current);
             pendingSaveRef.current = null;
             return;
           }
@@ -406,7 +404,6 @@ export default function DocumentWorkspace({
     setContent(result.data.content);
     setRevision(result.data.revision);
     setSaveState("saved");
-    setDraftSnapshot(null);
     dirtyRef.current = false;
   }, [document, refetch, t]);
 
@@ -425,9 +422,13 @@ export default function DocumentWorkspace({
   };
 
   const handleCopyDraft = async () => {
-    if (draftSnapshot === null) return;
+    // Copy the CURRENT draft from refs (title + latest content), never a
+    // snapshot frozen at conflict time: the user may keep editing after
+    // the conflict, and those edits must not be lost on reload.
     try {
-      await navigator.clipboard.writeText(draftSnapshot);
+      await navigator.clipboard.writeText(
+        `${titleRef.current}\n\n${contentRef.current}`,
+      );
       toast.success(t("conflict.copied"));
     } catch {
       toast.error(t("conflict.copyFailed"));
