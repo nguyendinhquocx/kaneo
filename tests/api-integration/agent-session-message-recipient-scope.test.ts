@@ -331,6 +331,112 @@ describe("API integration: session message recipient scope", () => {
     expect(after?.state).toBe("claimed");
   });
 
+  // Terra final review (blocker): a claim presenting an apiKey without
+  // task:read is a credential-global denial — the row must stay queued
+  // for a properly scoped key, not be terminalized by the bad claim.
+  it("claim with scope-less apiKey is refused without staling the row", async () => {
+    const setup = await setupScope();
+    await seedRecipient(setup, "recipient-1", 2);
+    const sent = await commentWithMention(setup, {
+      taskId: setup.childA.id,
+      key: "scope-1",
+      recipients: ["recipient-1"],
+      content: "scope guard mention",
+    });
+    expect(sent.status).toBe(200);
+    const rawKey = "recipient-noscope-key";
+    const hashed = createHash("sha256")
+      .update(rawKey)
+      .digest("base64")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+    await db.insert(schema.apikeyTable).values({
+      id: "recipient-noscope-key-1",
+      key: hashed,
+      referenceId: setup.world.user.id,
+      userId: setup.world.user.id,
+      enabled: true,
+      permissions: JSON.stringify({ task: ["update"] }),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const refused = await setup.app.request("/api/agent-session/session-messages/claim", {
+      headers: {
+        authorization: `Bearer ${rawKey}`,
+        "X-Kaneo-Pi-Session-Id": "recipient-1",
+      },
+    });
+    expect(refused.status).toBe(403);
+    const [row] = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .where(eq(schema.agentSessionMessageTable.recipientSessionId, "recipient-1"));
+    expect(row?.state).toBe("queued");
+    const claim = await setup.app.request("/api/agent-session/session-messages/claim", {
+      headers: {
+        authorization: `Bearer ${setup.world.apiKey}`,
+        "X-Kaneo-Pi-Session-Id": "recipient-1",
+      },
+    });
+    expect(claim.status).toBe(200);
+    const claimBody = (await claim.json()) as {
+      message: { content: string } | null;
+    };
+    expect(claimBody.message?.content).toContain("scope guard mention");
+  });
+
+  // Terra gate review: with waitMs=0 the claim must still drain a
+  // poisoned head (comment edited after enqueue → integrity stale) and
+  // deliver the next valid row in the SAME request.
+  it("waitMs=0 claim drains an integrity-stale head and delivers the next row", async () => {
+    const setup = await setupScope();
+    await seedRecipient(setup, "recipient-1", 2);
+    const first = await commentWithMention(setup, {
+      taskId: setup.childA.id,
+      key: "drain-1",
+      recipients: ["recipient-1"],
+      content: "first mention will be edited",
+    });
+    expect(first.status).toBe(200);
+    const second = await commentWithMention(setup, {
+      taskId: setup.childA.id,
+      key: "drain-2",
+      recipients: ["recipient-1"],
+      content: "second mention survives",
+    });
+    expect(second.status).toBe(200);
+    const rows = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .orderBy(schema.agentSessionMessageTable.createdAt);
+    expect(rows).toHaveLength(2);
+    await db
+      .update(schema.activityTable)
+      .set({ content: "edited after enqueue" })
+      .where(eq(schema.activityTable.id, rows[0]!.commentId));
+    const claim = await setup.app.request(
+      "/api/agent-session/session-messages/claim?waitMs=0",
+      {
+        headers: {
+          authorization: `Bearer ${setup.world.apiKey}`,
+          "X-Kaneo-Pi-Session-Id": "recipient-1",
+        },
+      },
+    );
+    expect(claim.status).toBe(200);
+    const claimBody = (await claim.json()) as {
+      message: { content: string } | null;
+    };
+    expect(claimBody.message?.content).toContain("second mention survives");
+    const after = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .orderBy(schema.agentSessionMessageTable.createdAt);
+    expect(after[0]?.state).toBe("stale");
+    expect(after[1]?.state).toBe("claimed");
+  });
+
   it("legacy queued row carrying a sender fingerprint still claims", async () => {
     const setup = await setupScope();
     await seedRecipient(setup, "recipient-1", 2);

@@ -23,6 +23,11 @@ export function useProjectWebSocket(projectId: string) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const location = useLocation();
+  // The socket effect intentionally does not re-run on navigation; the
+  // message handler must read the LATEST location via ref, not the
+  // search params captured when the socket was created (Terra gate).
+  const locationRef = useRef(location);
+  locationRef.current = location;
   const { data: session } = authClient.useSession();
   const wsRef = useRef<WebSocket | null>(null);
   const retriesRef = useRef(0);
@@ -74,7 +79,7 @@ export function useProjectWebSocket(projectId: string) {
               queryClient.removeQueries({
                 queryKey: ["document-comments", message.documentId],
               });
-              const search = location.search as Record<string, unknown>;
+              const search = locationRef.current.search as Record<string, unknown>;
               if (search.doc === message.documentId) {
                 void navigate({
                   search: (prev) => ({

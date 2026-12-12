@@ -456,7 +456,10 @@ export async function fenceSessionMessagesForSourceBinding(
   if (!binding) return;
   const childGrantSessions = (
     await tx
-      .select({ sessionId: schema.agentDelegationGrantTable.claimedSessionId })
+      .select({
+        claimedSessionId: schema.agentDelegationGrantTable.claimedSessionId,
+        targetSessionId: schema.agentDelegationGrantTable.targetSessionId,
+      })
       .from(schema.agentDelegationGrantTable)
       .where(
         and(
@@ -469,7 +472,7 @@ export async function fenceSessionMessagesForSourceBinding(
         ),
       )
   )
-    .map((row) => row.sessionId)
+    .map((row) => row.claimedSessionId ?? row.targetSessionId)
     .filter((sessionId): sessionId is string => Boolean(sessionId));
   const recipientIds = [...new Set([binding.sessionId, ...childGrantSessions])];
   await tx

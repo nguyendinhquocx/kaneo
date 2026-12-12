@@ -104,6 +104,33 @@ async function fenceDelegationsForBinding(
   binding: AgentSessionBinding,
 ) {
   const now = new Date();
+  // Recipient-scoped fence (owner UAT 2026-12-12): collect mail
+  // recipients BEFORE staling grants — the binding's own session plus
+  // each live grant's claimed (or prepared-target) session. Mentions
+  // addressed to independent sessions survive a binding revoke;
+  // claim-time hidden/scope/permission re-checks remain the boundary.
+  const grantSessions = await tx
+    .select({
+      claimedSessionId: schema.agentDelegationGrantTable.claimedSessionId,
+      targetSessionId: schema.agentDelegationGrantTable.targetSessionId,
+    })
+    .from(schema.agentDelegationGrantTable)
+    .where(
+      and(
+        eq(schema.agentDelegationGrantTable.parentBindingId, binding.id),
+        or(
+          eq(schema.agentDelegationGrantTable.status, "prepared"),
+          eq(schema.agentDelegationGrantTable.status, "active"),
+          eq(schema.agentDelegationGrantTable.status, "ready_for_review"),
+        ),
+      ),
+    );
+  const fencedRecipientIds = [
+    ...new Set([
+      binding.sessionId,
+      ...grantSessions.map((row) => row.claimedSessionId ?? row.targetSessionId),
+    ]),
+  ].filter((sessionId): sessionId is string => Boolean(sessionId));
   const staleGrants = await tx
     .update(schema.agentDelegationGrantTable)
     .set({
@@ -130,7 +157,7 @@ async function fenceDelegationsForBinding(
     .set({ state: "stale", updatedAt: now })
     .where(
       and(
-        eq(schema.agentSessionMessageTable.sourceBindingId, binding.id),
+        inArray(schema.agentSessionMessageTable.recipientSessionId, fencedRecipientIds),
         eq(schema.agentSessionMessageTable.state, "queued"),
       ),
     );
@@ -139,7 +166,10 @@ async function fenceDelegationsForBinding(
     .set({ state: "unknown", updatedAt: now })
     .where(
       and(
-        eq(schema.agentSessionMessageTable.sourceBindingId, binding.id),
+        inArray(
+          schema.agentSessionMessageTable.recipientSessionId,
+          fencedRecipientIds,
+        ),
         eq(schema.agentSessionMessageTable.state, "claimed"),
       ),
     );

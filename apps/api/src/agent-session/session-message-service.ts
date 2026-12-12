@@ -388,7 +388,11 @@ async function claimOnce(input: {
         .where(eq(schema.agentSessionMessageTable.id, row.id));
       return null;
     }
-    if (row.senderUserId !== input.userId) return markStale();
+    // Wrong-account claim (forged session header): never terminalize —
+    // that would let another account stale the recipient's queue by
+    // guessing session IDs (Terra final review). Just skip this row;
+    // the rightful account claim still sees it queued.
+    if (row.senderUserId !== input.userId) return null;
 
     const [comment] = await tx
       .select()
@@ -616,10 +620,11 @@ export async function claimNextSessionMessage(input: {
       await transitionExpiredForRecipient(tx, input.sessionId, new Date());
     }).then(() => claimOnce(input));
     if (result === "staled") {
-      // A row-specific denial was terminalized; keep draining so a
-      // poisoned head cannot block deliverable attempts behind it.
+      // A row was terminalized; keep draining EXISTING rows in this same
+      // request regardless of the wait deadline (the deadline bounds
+      // waiting for NEW mail, not examining the current queue).
       drained += 1;
-      if (drained >= 100 || Date.now() >= deadline) return { message: null };
+      if (drained >= 100) return { message: null };
       continue;
     }
     if (result) return result;

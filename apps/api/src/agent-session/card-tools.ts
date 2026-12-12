@@ -1456,7 +1456,10 @@ export async function fenceBindingForRunClaim(
   for (const binding of bindings) {
     const childGrantSessions = (
       await tx
-        .select({ sessionId: schema.agentDelegationGrantTable.claimedSessionId })
+        .select({
+          claimedSessionId: schema.agentDelegationGrantTable.claimedSessionId,
+          targetSessionId: schema.agentDelegationGrantTable.targetSessionId,
+        })
         .from(schema.agentDelegationGrantTable)
         .where(
           and(
@@ -1469,7 +1472,7 @@ export async function fenceBindingForRunClaim(
           ),
         )
     )
-      .map((row) => row.sessionId)
+      .map((row) => row.claimedSessionId ?? row.targetSessionId)
       .filter((sessionId): sessionId is string => Boolean(sessionId));
     const fencedRecipientIds = [...new Set([binding.sessionId, ...childGrantSessions])];
     await tx

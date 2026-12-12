@@ -176,6 +176,24 @@ describe("getWsUrl", () => {
     unmount();
   });
 
+  it("reads the latest location after navigation for delete handling", () => {
+    const { unmount, rerender } = render(createElement(WebSocketHarness));
+    const ws = FakeWebSocket.instances[0];
+    // Socket connected while on the list (no doc param); user then
+    // navigates INTO the document — handler must see the new location.
+    mocks.location.search = { doc: "doc-9" };
+    rerender(createElement(WebSocketHarness));
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: "DOCUMENT_DELETED",
+        projectId: "project-1",
+        documentId: "doc-9",
+      }),
+    });
+    expect(mocks.navigate).toHaveBeenCalledTimes(1);
+    unmount();
+  });
+
   it("invalidates document caches on document update broadcasts", () => {
     const { unmount } = render(createElement(WebSocketHarness));
     const ws = FakeWebSocket.instances[0];
