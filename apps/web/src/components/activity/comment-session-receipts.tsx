@@ -71,7 +71,18 @@ function ReceiptsPanel({ commentId }: { commentId: string }) {
         resendActionKey: key,
       },
       {
-        onSuccess: () => setConfirmingKey(null),
+        onSuccess: () => {
+          setConfirmingKey(null);
+          // Terra wake audit: a successful resend consumed this key;
+          // keeping it makes the next explicit resend replay as a
+          // duplicate instead of creating a fresh attempt. Transport
+          // errors keep the key so retries stay idempotent.
+          setResendKeys((prev) => {
+            const next = { ...prev };
+            delete next[attempt.messageId];
+            return next;
+          });
+        },
       },
     );
   };

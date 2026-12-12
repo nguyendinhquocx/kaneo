@@ -247,7 +247,11 @@ describe("API integration: session message recipient scope", () => {
     expect(body.message?.content).toContain("parent note");
   });
 
-  it("claim with a different credential fingerprint than enqueue fails without payload", async () => {
+  // Terra fp review 2026-12-12: sender-vs-claimant fingerprint equality
+  // blocked every cross-credential delivery (delegated sender fingerprint
+  // != ordinary recipient apikey). Claim authorization is recipient
+  // session + account + permission re-checks under lock instead.
+  it("delegated sender mention claims by ordinary recipient with a different credential", async () => {
     const setup = await setupScope();
     await seedRecipient(setup, "recipient-1", 2);
     const childPrincipal = await seedDelegationPrincipal(setup.world.user.id);
@@ -280,9 +284,9 @@ describe("API integration: session message recipient scope", () => {
       method: "POST",
       body: {
         taskId: setup.childA.id,
-        content: "fingerprint-bound mention",
+        content: "cross-credential mention",
         mentionSessionIds: ["recipient-1"],
-        clientActionKey: "fp-1",
+        clientActionKey: "xcred-1",
       },
     });
     expect(sent.status).toBe(200);
@@ -290,7 +294,7 @@ describe("API integration: session message recipient scope", () => {
       .select()
       .from(schema.agentSessionMessageTable)
       .where(eq(schema.agentSessionMessageTable.recipientSessionId, "recipient-1"));
-    expect(row?.credentialFingerprint).toContain("delegated:");
+    expect(row?.credentialFingerprint).toBeNull();
     const rawKey = "recipient-claim-key";
     const hashed = createHash("sha256")
       .update(rawKey)
@@ -314,12 +318,77 @@ describe("API integration: session message recipient scope", () => {
         "X-Kaneo-Pi-Session-Id": "recipient-1",
       },
     });
-    expect(claim.status).toBe(403);
+    expect(claim.status).toBe(200);
+    const claimBody = (await claim.json()) as {
+      message: { content: string } | null;
+    };
+    expect(claimBody.message?.content).toContain("cross-credential mention");
     const [after] = await db
       .select()
       .from(schema.agentSessionMessageTable)
       .where(eq(schema.agentSessionMessageTable.id, row!.id));
-    expect(after?.state).toBe("queued");
+    expect(after?.state).toBe("claimed");
+  });
+
+  it("legacy queued row carrying a sender fingerprint still claims", async () => {
+    const setup = await setupScope();
+    await seedRecipient(setup, "recipient-1", 2);
+    const childPrincipal = await seedDelegationPrincipal(setup.world.user.id);
+    await seedDelegationPresence({
+      sessionId: "delegated-child",
+      agentPrincipalId: childPrincipal.id,
+      commentDeliveryVersion: 2,
+    });
+    const prepared = await prepareDelegationGrant({
+      app: setup.app,
+      world: setup.world,
+      parent: setup.parent,
+      rootTaskId: setup.childA.id,
+      targetSessionId: "delegated-child",
+    });
+    const { inviteToken } = (await prepared.json()) as { inviteToken: string };
+    const claimedRes = await claimDelegationGrant({
+      app: setup.app,
+      world: setup.world,
+      inviteToken,
+      sessionId: "delegated-child",
+    });
+    const claimed = (await claimedRes.json()) as { capabilityToken: string };
+    const sent = await delegatedRequest({
+      app: setup.app,
+      world: setup.world,
+      path: "/api/agent-session/delegations/me/comment",
+      token: claimed.capabilityToken,
+      sessionId: "delegated-child",
+      method: "POST",
+      body: {
+        taskId: setup.childA.id,
+        content: "legacy fingerprint row mention",
+        mentionSessionIds: ["recipient-1"],
+        clientActionKey: "xcred-legacy-1",
+      },
+    });
+    expect(sent.status).toBe(200);
+    const [row] = await db
+      .select()
+      .from(schema.agentSessionMessageTable)
+      .where(eq(schema.agentSessionMessageTable.recipientSessionId, "recipient-1"));
+    // Simulate a pre-fix production row carrying the SENDER fingerprint.
+    await db
+      .update(schema.agentSessionMessageTable)
+      .set({ credentialFingerprint: "delegated:legacy-grant:0123456789abcdef" })
+      .where(eq(schema.agentSessionMessageTable.id, row!.id));
+    const claim = await setup.app.request("/api/agent-session/session-messages/claim", {
+      headers: {
+        authorization: `Bearer ${setup.world.apiKey}`,
+        "X-Kaneo-Pi-Session-Id": "recipient-1",
+      },
+    });
+    expect(claim.status).toBe(200);
+    const claimBody = (await claim.json()) as {
+      message: { content: string } | null;
+    };
+    expect(claimBody.message?.content).toContain("legacy fingerprint row");
   });
 
   it("ancestor hidden before claim returns no payload and marks stale", async () => {

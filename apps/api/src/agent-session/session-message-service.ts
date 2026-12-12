@@ -236,7 +236,13 @@ export async function enqueueSessionMentions(
         senderSessionId: input.senderSessionId ?? null,
         attemptId: "initial",
         clientActionKey: input.clientActionKey ?? null,
-        credentialFingerprint: input.credentialFingerprint ?? null,
+        // Fingerprint is no longer an authorization input (Terra
+        // pre-deploy review 2026-12-12): the sender credential differs
+        // from the recipient credential by design, so equality here
+        // blocked every cross-credential delivery. Recipient binding is
+        // enforced at claim by sessionId + senderUserId + permission /
+        // grant scope re-checks under lock. Column kept for audit.
+        credentialFingerprint: null,
         authMode: input.authMode ?? null,
         sourceBindingId: sourceBinding?.id ?? null,
         sourceBindingGeneration: sourceBinding?.bindingGeneration ?? null,
@@ -455,9 +461,10 @@ async function claimOnce(input: {
         input.delegation.projectId,
       );
       if (!assigned.has(row.taskId) && row.taskId !== input.delegation.parentTaskId) {
-        throw new HTTPException(403, {
-          message: "delegated recipient cannot receive this task",
-        });
+        // Row-specific denial: terminalize instead of throwing, or this
+        // queued head blocks every later attempt (Terra wake audit).
+        await markStale();
+        return "staled" as const;
       }
     } else {
       // A live claimed grant means this session must use its capability.
@@ -477,40 +484,35 @@ async function claimOnce(input: {
             "stale_delegation: delegated session must claim with its capability",
         });
       }
-      await assertUserWorkspacePermission(
-        input.userId,
-        workspaceId,
-        { task: ["read"] },
-        tx,
-      );
+      try {
+        await assertUserWorkspacePermission(
+          input.userId,
+          workspaceId,
+          { task: ["read"] },
+          tx,
+        );
+      } catch {
+        // Recipient lost task access after enqueue: row-specific denial,
+        // terminalize so it cannot head-of-line block the queue.
+        await markStale();
+        return "staled" as const;
+      }
       if (
         input.apiKey &&
         !apiKeySatisfiesPermissions(input.apiKey, { task: ["read"] })
       ) {
-        throw new HTTPException(403, {
-          message: "credential scope does not allow task read",
-        });
+        await markStale();
+        return "staled" as const;
       }
     }
 
-    // Credential fingerprint binding (T4): when the attempt was enqueued
-    // with a resolved credential identity and this claim presents one,
-    // they must match. Null (browser session / unresolved offline key)
-    // cannot be compared and relies on scope re-authorization above.
-    const claimFingerprint = input.delegation
-      ? input.delegation.credentialFingerprint
-      : input.apiKey?.id
-        ? 'apikey:' + input.apiKey.id
-        : null;
-    if (
-      row.credentialFingerprint &&
-      claimFingerprint &&
-      row.credentialFingerprint !== claimFingerprint
-    ) {
-      throw new HTTPException(403, {
-        message: 'credential does not match the enqueued session message',
-      });
-    }
+    // NOTE (Terra fp review 2026-12-12): the former sender-vs-claimant
+    // credential fingerprint equality was removed — sender and recipient
+    // credentials differ by design (capability vs apikey vs browser), so
+    // equality blocked all cross-credential delivery and head-of-line
+    // queued the recipient forever. Disclosure safety comes from the
+    // re-authorization above (same account, comment integrity, grant /
+    // permission scope under lock), not fingerprint equality.
 
     const content = boundContent(comment.content ?? "");
     const referencedIds = [...extractAssetIds(comment.content ?? "")];
@@ -597,11 +599,19 @@ export async function claimNextSessionMessage(input: {
   delegation?: DelegationCapabilityContext;
 }) {
   const deadline = Date.now() + Math.min(Math.max(input.waitMs ?? 0, 0), 25_000);
+  let drained = 0;
   for (;;) {
     const result = await db.transaction(async (tx) => {
       await lockDelegationSessionIdentity(tx, input.sessionId);
       await transitionExpiredForRecipient(tx, input.sessionId, new Date());
     }).then(() => claimOnce(input));
+    if (result === "staled") {
+      // A row-specific denial was terminalized; keep draining so a
+      // poisoned head cannot block deliverable attempts behind it.
+      drained += 1;
+      if (drained > 100 || Date.now() >= deadline) return { message: null };
+      continue;
+    }
     if (result) return result;
     if (Date.now() >= deadline) return { message: null };
     await new Promise((resolve) => setTimeout(resolve, 500));
@@ -862,12 +872,28 @@ export async function getSessionMessageReceiptHistory(input: {
     .limit(50);
   return {
     commentId: input.commentId,
-    attempts: rows.map((row) => ({
-      ...presentSessionMessageReceipt(row.message),
-      recipientTitle: row.title ?? "",
-      recipientHost: row.host ?? "",
-      recipientCwd: row.cwd ?? "",
-    })),
+    attempts: rows.map((row) => {
+      // Receipt expiry is transitioned lazily at claim/resend time; a
+      // recipient that never polls would otherwise show queued/claimed
+      // forever. Present the effective state by the clock (Terra audit).
+      const presented = presentSessionMessageReceipt(row.message);
+      const now = new Date();
+      const effectiveState =
+        presented.state === "queued" && row.message.expiresAt <= now
+          ? "expired"
+          : presented.state === "claimed" &&
+              row.message.claimedLeaseExpiresAt &&
+              row.message.claimedLeaseExpiresAt <= now
+            ? "unknown"
+            : presented.state;
+      return {
+        ...presented,
+        state: effectiveState,
+        recipientTitle: row.title ?? "",
+        recipientHost: row.host ?? "",
+        recipientCwd: row.cwd ?? "",
+      };
+    }),
   };
 }
 
