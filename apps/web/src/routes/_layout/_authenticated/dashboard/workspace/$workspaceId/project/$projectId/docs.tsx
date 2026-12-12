@@ -62,7 +62,9 @@ function RouteComponent() {
       activeView="docs"
     >
       <PageTitle title={`${project?.name ?? ""} — ${t("title")}`} hideAppName />
-      <div className="flex h-full min-h-0 flex-col overflow-hidden">
+      {/* [contain:paint]: stop the workspace scroller's overflow from
+          inflating the layout MAIN scroll height (phantom void scroll). */}
+      <div className="flex h-full min-h-0 flex-col overflow-hidden [contain:paint]">
         {documentId ? (
           <DocumentWorkspace documentId={documentId} onBack={backToList} />
         ) : (
