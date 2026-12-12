@@ -83,15 +83,16 @@ function doc(overrides: Record<string, unknown> = {}) {
 }
 
 describe("DocumentsView agent attribution (SPEC-2026-12-06 T4)", () => {
-  it("shows the agent creator only when the document has an agent actor", () => {
+  // Owner UAT 2026-12-12: the document LIST no longer shows agent
+  // attribution at all (attribution stays inside the document header).
+  it("never shows agent attribution in the document list", () => {
     state.documents = [doc()];
     render(
       <DocumentsView projectId="proj-1" onOpen={vi.fn()} onCreate={vi.fn()} />,
     );
-    expect(screen.getByText("agentCreated")).toBeInTheDocument();
-    expect(screen.getByTestId("agent-actor")).toHaveTextContent(
-      "Doc Worker · pi-laptop",
-    );
+    expect(screen.queryByText("agentCreated")).toBeNull();
+    expect(screen.queryByTestId("agent-actor")).toBeNull();
+    expect(screen.getByText("Agent-written doc")).toBeInTheDocument();
   });
 
   it("keeps human documents free of agent identity", () => {

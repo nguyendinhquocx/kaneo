@@ -1,14 +1,12 @@
 import { Archive, ChevronRight, FileText, Plus } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import AgentActorIdentity from "@/components/activity/agent-actor-identity";
 import { Button } from "@/components/ui/button";
 import {
   Collapsible,
   CollapsiblePanel,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
-import { toDocumentAgentActorView } from "@/fetchers/document/document-api";
 import {
   type DocumentSummaryType,
   useArchiveDocument,
@@ -164,9 +162,6 @@ export default function DocumentsView({
       </div>
       <ul className="space-y-1.5">
         {documents.map((document: DocumentSummaryType) => {
-          const createdByActor = toDocumentAgentActorView(
-            document.createdByAgentActor,
-          );
           return (
             <li key={document.id}>
               <div
@@ -195,12 +190,6 @@ export default function DocumentsView({
                       </span>
                     </span>
                   </button>
-                  {createdByActor ? (
-                    <span className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 pl-7 text-[11px] text-muted-foreground">
-                      <span className="italic">{t("agentCreated")}</span>
-                      <AgentActorIdentity actor={createdByActor} compact />
-                    </span>
-                  ) : null}
                 </div>
                 {canWrite ? (
                   <Button

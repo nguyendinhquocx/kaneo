@@ -93,9 +93,9 @@ function ReceiptsPanel({ commentId }: { commentId: string }) {
               </Button>
             </div>
           ) : attempts.length === 0 && !isFetching ? (
-            <p className="text-xs text-muted-foreground">
-              {t("sessionMention.noAttempts")}
-            </p>
+            // Empty state renders inline beside the toggle button in the
+            // parent (owner UAT 2026-12-12) — nothing to show here.
+            null
           ) : (
             attempts.map((attempt) => {
               const stateKey = STATE_KEYS[attempt.state] ?? "sessionMention.receiptUnknown";
@@ -190,19 +190,36 @@ export default function CommentSessionReceipts({
   const { t } = useTranslation("activity");
   const [open, setOpen] = useState(false);
   const shareCapability = getShareCapability();
+  // Same query key as the panel below — react-query dedupes the fetch.
+  const { data, isError, isFetching } = useGetSessionMessageHistory(
+    commentId,
+    open,
+  );
   if (shareCapability) return null;
+  const attempts = data?.attempts ?? [];
+  const showEmptyInline =
+    open && !isFetching && !isError && attempts.length === 0;
   return (
     <div className="px-3 pb-2">
-      <Button
-        size="xs"
-        variant="ghost"
-        aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
-        className="min-h-11 text-muted-foreground sm:min-h-8"
-      >
-        {t("sessionMention.deliveryStatus")}
-      </Button>
-      {open ? <ReceiptsPanel commentId={commentId} /> : null}
+      <div className="flex items-center gap-2">
+        {showEmptyInline ? (
+          <span className="truncate text-xs text-muted-foreground">
+            {t("sessionMention.noAttempts")}
+          </span>
+        ) : null}
+        <Button
+          size="xs"
+          variant="ghost"
+          aria-expanded={open}
+          onClick={() => setOpen((value) => !value)}
+          className="min-h-11 shrink-0 text-muted-foreground sm:min-h-8"
+        >
+          {t("sessionMention.deliveryStatus")}
+        </Button>
+      </div>
+      {open && (attempts.length > 0 || isError) ? (
+        <ReceiptsPanel commentId={commentId} />
+      ) : null}
     </div>
   );
 }

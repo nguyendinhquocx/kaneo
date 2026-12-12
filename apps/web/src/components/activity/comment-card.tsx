@@ -7,7 +7,6 @@ import AgentActorIdentity, {
 } from "@/components/activity/agent-actor-identity";
 import CommentEditor from "@/components/activity/comment-editor";
 import { useAuth } from "@/components/providers/auth-provider/hooks/use-auth";
-import { CopyShareLinkButton } from "@/components/share/copy-share-link-button";
 import { getShareCapability } from "@/components/share/share-capability";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
@@ -63,7 +62,7 @@ export default function CommentCard({
 }: CommentCardProps) {
   const { t } = useTranslation();
   const { user: currentUser } = useAuth();
-  const { canManageShareLinks, canManageTasks } = useWorkspacePermission();
+  const { canManageTasks } = useWorkspacePermission();
   const shareCapability = getShareCapability();
   const [isEditing, setIsEditing] = useState(false);
   // SPEC-2026-11-30: sendability is actor-type aware. execution_run markers
@@ -261,19 +260,12 @@ export default function CommentCard({
           )}
         </div>
 
-        {((canManageShareLinks() && !effectiveAgentHidden) ||
-          (canEdit && !isEditing)) && (
+        {/* Owner UAT 2026-12-12: owner comments keep only edit/delete —
+            the copy-share-link icon overlapped the timestamp and added
+            noise; share links remain available from task-level actions. */}
+        {canEdit && !isEditing ? (
           <div className="absolute top-2 right-2 flex items-center gap-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
-            {canManageShareLinks() && !effectiveAgentHidden ? (
-              <CopyShareLinkButton
-                resourceType="activity_comment"
-                resourceId={commentId}
-                canShare
-                label={t("share:copy")}
-              />
-            ) : null}
-            {canEdit && !isEditing ? (
-              <>
+            <>
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Button
@@ -305,10 +297,9 @@ export default function CommentCard({
                     <p className="text-xs">{t("common:actions.delete")}</p>
                   </TooltipContent>
                 </Tooltip>
-              </>
-            ) : null}
+            </>
           </div>
-        )}
+        ) : null}
 
         <div className="pt-0.5">
           <CommentEditor

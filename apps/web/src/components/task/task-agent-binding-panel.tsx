@@ -170,28 +170,16 @@ function TaskDelegationSection({ taskId }: { taskId: string }) {
   const { data } = useGetTaskDelegations(taskId);
   const grants = data?.delegations ?? [];
   if (grants.length === 0) return null;
-  // UAT 2026-12-12: terminal grants (revoked/expired/stale) collapse into
-  // one muted summary line — a wall of identical "Đã thu hồi" rows is
-  // pure noise. Live grants keep one truncated line each (full text in
-  // the title tooltip).
+  // UAT 2026-12-12: only live grants render (one truncated line each,
+  // full text in the title tooltip). Terminal grants and the heading
+  // are pure noise in the sidebar — when nothing is live the whole
+  // section disappears.
   const visible = grants.filter((grant) =>
     LIVE_DELEGATION_STATES.has(grant.status),
   );
-  const collapsed = grants.filter(
-    (grant) => !LIVE_DELEGATION_STATES.has(grant.status),
-  );
-  const collapsedLabel =
-    collapsed.length > 0 &&
-    collapsed.every((grant) => grant.status === "revoked")
-      ? t("tasks:detail.delegation.state.revoked", {
-          defaultValue: "revoked",
-        })
-      : null;
+  if (visible.length === 0) return null;
   return (
     <div className="px-1.5 py-1">
-      <p className="text-xs font-medium text-muted-foreground">
-        {t("tasks:detail.delegation.heading")}
-      </p>
       {visible.map((grant) => {
         const who =
           grant.sessionTitle || grant.claimedSessionId || grant.targetSessionId;
@@ -224,15 +212,6 @@ function TaskDelegationSection({ taskId }: { taskId: string }) {
           </p>
         );
       })}
-      {collapsed.length > 0 ? (
-        <p
-          className="mt-1 truncate text-xs text-muted-foreground/60"
-          title={collapsed.map((grant) => grant.grantId).join(", ")}
-        >
-          +{collapsed.length}
-          {collapsedLabel ? ` ${collapsedLabel}` : ""}
-        </p>
-      ) : null}
     </div>
   );
 }
