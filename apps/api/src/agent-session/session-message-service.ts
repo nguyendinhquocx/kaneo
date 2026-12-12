@@ -375,7 +375,10 @@ async function claimOnce(input: {
         .update(schema.agentSessionMessageTable)
         .set({ state: "stale", updatedAt: now })
         .where(eq(schema.agentSessionMessageTable.id, row.id));
-      return null;
+      // Sentinel (not null) so claimNext drains to the next row in the
+      // same request instead of sleeping on a poisoned head (Terra
+      // behavior review). Callers `return markStale()` propagate it.
+      return "staled" as const;
     };
 
     if (row.expiresAt <= now) {
@@ -491,9 +494,11 @@ async function claimOnce(input: {
           { task: ["read"] },
           tx,
         );
-      } catch {
-        // Recipient lost task access after enqueue: row-specific denial,
-        // terminalize so it cannot head-of-line block the queue.
+      } catch (error) {
+        // Deterministic permission denial = row-specific (recipient lost
+        // task access): terminalize so it cannot head-of-line block.
+        // Any other failure propagates (no silent stale on infra errors).
+        if (!(error instanceof HTTPException)) throw error;
         await markStale();
         return "staled" as const;
       }
@@ -501,8 +506,13 @@ async function claimOnce(input: {
         input.apiKey &&
         !apiKeySatisfiesPermissions(input.apiKey, { task: ["read"] })
       ) {
-        await markStale();
-        return "staled" as const;
+        // Credential-global denial (Terra final review): the CALLING key
+        // lacks scope — that is not a property of the message. Keep the
+        // row queued and refuse this credential; a properly scoped key
+        // for the same session must still be able to claim it.
+        throw new HTTPException(403, {
+          message: "credential scope does not allow task read",
+        });
       }
     }
 
@@ -609,7 +619,7 @@ export async function claimNextSessionMessage(input: {
       // A row-specific denial was terminalized; keep draining so a
       // poisoned head cannot block deliverable attempts behind it.
       drained += 1;
-      if (drained > 100 || Date.now() >= deadline) return { message: null };
+      if (drained >= 100 || Date.now() >= deadline) return { message: null };
       continue;
     }
     if (result) return result;

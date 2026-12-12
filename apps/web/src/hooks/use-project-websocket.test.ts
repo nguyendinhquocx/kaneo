@@ -4,14 +4,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   invalidateQueries: vi.fn(),
+  removeQueries: vi.fn(),
   isMutating: vi.fn((_filters?: unknown) => 0),
+  navigate: vi.fn(),
+  location: { search: {} as Record<string, unknown> },
 }));
 
 vi.mock("@tanstack/react-query", () => ({
   useQueryClient: () => ({
     invalidateQueries: mocks.invalidateQueries,
+    removeQueries: mocks.removeQueries,
     isMutating: mocks.isMutating,
   }),
+}));
+
+vi.mock("@tanstack/react-router", () => ({
+  useNavigate: () => mocks.navigate,
+  useLocation: () => mocks.location,
 }));
 
 vi.mock("@/lib/auth-client", () => ({
@@ -55,6 +64,9 @@ describe("getWsUrl", () => {
     vi.stubGlobal("WebSocket", FakeWebSocket);
     FakeWebSocket.instances = [];
     mocks.invalidateQueries.mockReset();
+    mocks.removeQueries.mockReset();
+    mocks.navigate.mockReset();
+    mocks.location.search = {};
     mocks.isMutating.mockReset();
     mocks.isMutating.mockReturnValue(0);
   });
@@ -135,6 +147,51 @@ describe("getWsUrl", () => {
     expect(queryKeys).toContainEqual(["task", "task-2"]);
     expect(queryKeys).toContainEqual(["task-relations", "task-2"]);
 
+    unmount();
+  });
+
+  it("drops caches and navigates away when the open document is deleted", () => {
+    mocks.location.search = { doc: "doc-1" };
+    const { unmount } = render(createElement(WebSocketHarness));
+    const ws = FakeWebSocket.instances[0];
+
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: "DOCUMENT_DELETED",
+        projectId: "project-1",
+        documentId: "doc-1",
+      }),
+    });
+
+    expect(mocks.removeQueries).toHaveBeenCalledWith({
+      queryKey: ["document", "doc-1"],
+    });
+    expect(mocks.removeQueries).toHaveBeenCalledWith({
+      queryKey: ["document-comments", "doc-1"],
+    });
+    expect(mocks.navigate).toHaveBeenCalledTimes(1);
+    expect(mocks.invalidateQueries).toHaveBeenCalledWith({
+      queryKey: ["documents", "project-1"],
+    });
+    unmount();
+  });
+
+  it("invalidates document caches on document update broadcasts", () => {
+    const { unmount } = render(createElement(WebSocketHarness));
+    const ws = FakeWebSocket.instances[0];
+
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: "DOCUMENT_COMMENT_UPDATED",
+        projectId: "project-1",
+        documentId: "doc-2",
+      }),
+    });
+
+    expect(mocks.invalidateQueries).toHaveBeenCalledWith({
+      queryKey: ["document-comments", "doc-2"],
+    });
+    expect(mocks.navigate).not.toHaveBeenCalled();
     unmount();
   });
 

@@ -1,5 +1,6 @@
 import { windowId } from "@kaneo/libs";
 import { useQueryClient } from "@tanstack/react-query";
+import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 import { getApiUrl } from "@/fetchers/get-api-url";
 import { authClient } from "@/lib/auth-client";
@@ -20,6 +21,8 @@ const WS_PING_INTERVAL_MS = 30_000;
 
 export function useProjectWebSocket(projectId: string) {
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const location = useLocation();
   const { data: session } = authClient.useSession();
   const wsRef = useRef<WebSocket | null>(null);
   const retriesRef = useRef(0);
@@ -61,10 +64,38 @@ export function useProjectWebSocket(projectId: string) {
           // or its comments; refetch through authorized queries. A dirty
           // editor keeps its draft and surfaces the existing conflict
           // banner from the revision check instead of losing keystrokes.
+          if (message.type === "DOCUMENT_DELETED") {
+            if (message.documentId) {
+              // Drop cached copies entirely: invalidating would refetch
+              // into a 404 and React Query keeps serving the stale doc.
+              queryClient.removeQueries({
+                queryKey: ["document", message.documentId],
+              });
+              queryClient.removeQueries({
+                queryKey: ["document-comments", message.documentId],
+              });
+              const search = location.search as Record<string, unknown>;
+              if (search.doc === message.documentId) {
+                void navigate({
+                  search: (prev) => ({
+                    ...(prev as Record<string, unknown>),
+                    doc: undefined,
+                  }),
+                  replace: true,
+                });
+              }
+            }
+            if (message.projectId) {
+              queryClient.invalidateQueries({
+                queryKey: ["documents", message.projectId],
+              });
+            }
+            return;
+          }
+
           if (
             message.type === "DOCUMENT_CREATED" ||
-            message.type === "DOCUMENT_UPDATED" ||
-            message.type === "DOCUMENT_DELETED"
+            message.type === "DOCUMENT_UPDATED"
           ) {
             if (message.documentId) {
               queryClient.invalidateQueries({

@@ -77,6 +77,7 @@ import { getInvitationDetails } from "./utils/check-registration-allowed";
 import { migrateApiKeyReferenceId } from "./utils/migrate-apikey-reference-id";
 import { migrateNotificationPreferencesSchema } from "./utils/migrate-notification-preferences-schema";
 import { migrateSessionColumn } from "./utils/migrate-session-column";
+import { assertUserWorkspacePermission } from "./utils/require-workspace-permission";
 import { migrateWorkspaceUserEmail } from "./utils/migrate-workspace-user-email";
 import {
   dedupeOperationIds,
@@ -695,6 +696,15 @@ export function createApp() {
         if (!hasApiKeyPermission(c.get("apiKey"), "task", "read")) {
           throw new HTTPException(403, {
             message: "Insufficient API key scope",
+          });
+        }
+        // Browser sessions carry no apiKey scope to check: enforce the
+        // same task:read role permission REST document/task reads use,
+        // so project-room broadcasts (incl. DOCUMENT_* coordinates) do
+        // not leak existence/activity to members who cannot read.
+        if (!c.get("apiKey")) {
+          await assertUserWorkspacePermission(userId, project.workspaceId, {
+            task: ["read"],
           });
         }
       }
