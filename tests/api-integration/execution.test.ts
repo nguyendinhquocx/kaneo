@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import db, { schema } from "../../apps/api/src/database";
 import {
   getExecutionMetrics,
@@ -18,6 +18,7 @@ import {
   createWorkspaceMember,
   getTaskContentRevision,
 } from "./helpers/fixtures";
+import { mockGithubAppReceipts } from "./helpers/github-app";
 
 type RunResponse = {
   id: string;
@@ -61,6 +62,7 @@ async function createTaskFixture() {
     projectId: project.id,
     repositoryOwner: "owner",
     repositoryName: "repository",
+    installationId: 1,
     isActive: true,
   });
 
@@ -83,6 +85,8 @@ async function createExecutionWorker(workspaceId: string) {
 
 describe("API integration: execution Task 1", () => {
   beforeEach(async () => {
+    vi.restoreAllMocks();
+    mockGithubAppReceipts();
     await resetTestDatabase();
     resetExecutionMetricsForTests();
   });
@@ -852,6 +856,7 @@ describe("API integration: execution Task 1", () => {
       },
     );
     expect(reportResponse.status).toBe(200);
+    mockGithubAppReceipts({ createPrFirstNumbers: [41] });
 
     const createPr = await app.request(
       `/api/execution/task/${task.id}/runs/${claimed.id}/review`,

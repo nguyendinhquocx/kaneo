@@ -10,6 +10,7 @@ export type Project = Extract<
 // SPEC-2026-10-27-kaneo-subtask-board-focus-markers: board/list tasks carry
 // the same-project subtask projection computed by the API.
 export type ProjectBoardTask = Task & {
+  contentRevision: number;
   isSubtask: boolean;
   nextSubtaskPreview: Pick<Task, "id" | "title" | "workMarkerCounts"> | null;
   // SPEC-2026-12-04 T5/T6: agent assignment indicator source. Present only

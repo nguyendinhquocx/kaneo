@@ -1,5 +1,5 @@
 import type { InferSelectModel } from "drizzle-orm";
-import { and, eq, max } from "drizzle-orm";
+import { and, eq, max, sql } from "drizzle-orm";
 import db from "../../../database";
 import {
   columnTable,
@@ -130,6 +130,40 @@ export async function updateTaskStatus(
     }
 
     return { applied: true, before: task, after };
+  });
+}
+
+export async function updateTaskPriority(
+  taskId: string,
+  priority: string,
+): Promise<boolean> {
+  const [snapshot] = await db
+    .select({ projectId: taskTable.projectId })
+    .from(taskTable)
+    .where(eq(taskTable.id, taskId))
+    .limit(1);
+  if (!snapshot) return false;
+
+  return db.transaction(async (tx) => {
+    await lockProjectTaskLanes(tx, [snapshot.projectId]);
+    const [task] = await tx
+      .select({ id: taskTable.id, projectId: taskTable.projectId })
+      .from(taskTable)
+      .where(eq(taskTable.id, taskId))
+      .limit(1)
+      .for("update");
+    if (!task || task.projectId !== snapshot.projectId) return false;
+    const [updated] = await tx
+      .update(taskTable)
+      .set({
+        priority,
+        contentRevision: sql`${taskTable.contentRevision} + 1`,
+      })
+      .where(
+        and(eq(taskTable.id, taskId), eq(taskTable.projectId, task.projectId)),
+      )
+      .returning({ id: taskTable.id });
+    return Boolean(updated);
   });
 }
 

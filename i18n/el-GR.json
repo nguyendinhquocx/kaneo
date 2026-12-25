@@ -1782,6 +1782,15 @@
         "review": {
           "approvalHint": "Approval still requires the guarded review workflow and verification evidence.",
           "error": "Unable to review execution run.",
+          "commitShaRequired": "Αυτό το run δεν έχει έγκυρο commit SHA. Η αξιολόγηση δεν στάλθηκε.",
+          "recoveryProgress": "Συγχρονισμός προβολών (αλυσίδα {{chain}}, βήμα {{tick}}/{{maxTicks}})…",
+          "recoveryStopped": "Η ανάκαμψη σταμάτησε με ασφάλεια ({{reason}}). Φόρτωσε ξανά την εργασία και δοκίμασε πάλι.",
+          "recoveryStopNetwork": "δύο αμφίσημες απαντήσεις δικτύου",
+          "recoveryStopChains": "τρεις αλυσίδες ανάκαμψης",
+          "recoveryStopReviewRetries": "δύο επαναλήψεις αξιολόγησης",
+          "recoveryStopTicks": "δέκα βήματα συμφιλίωσης",
+          "recoveryStopNoProgress": "η κατάσταση προβολής δεν προχώρησε",
+          "recoveryStopDrift": "η απόκλιση προβολής επέμεινε για δύο βήματα",
           "hint": "This run is waiting for an independent parent decision.",
           "reasonLabel": "Rejection reason",
           "reasonPlaceholder": "Explain what must be fixed before review can continue...",
@@ -1931,7 +1940,9 @@
       "statusHintAdjust": "Επιλέξτε την κατάσταση που θα χρησιμοποιηθεί στο έργο προορισμού.",
       "action": "Μετακίνηση εργασίας",
       "success": "Η εργασία μετακινήθηκε με επιτυχία",
-      "error": "Αποτυχία μετακίνησης εργασίας"
+      "error": "Αποτυχία μετακίνησης εργασίας",
+      "reorderChanged": "Η στήλη άλλαξε. Επαναφόρτωσε τον πίνακα και δοκίμασε ξανά.",
+      "reorderDataUnavailable": "Τα δεδομένα της εργασίας είναι ελλιπή. Επαναφόρτωσε τον πίνακα πριν τη μετακινήσεις."
     },
     "popover": {
       "assignee": {

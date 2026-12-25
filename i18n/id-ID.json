@@ -1782,6 +1782,15 @@
         "review": {
           "approvalHint": "Approval still requires the guarded review workflow and verification evidence.",
           "error": "Unable to review execution run.",
+          "commitShaRequired": "Run ini tidak memiliki commit SHA yang valid. Review tidak dikirim.",
+          "recoveryProgress": "Menyelaraskan proyeksi (rantai {{chain}}, langkah {{tick}}/{{maxTicks}})…",
+          "recoveryStopped": "Pemulihan dihentikan dengan aman ({{reason}}). Muat ulang tugas lalu coba lagi.",
+          "recoveryStopNetwork": "dua respons jaringan yang ambigu",
+          "recoveryStopChains": "tiga rantai pemulihan",
+          "recoveryStopReviewRetries": "dua percobaan ulang review",
+          "recoveryStopTicks": "sepuluh langkah rekonsiliasi",
+          "recoveryStopNoProgress": "status proyeksi tidak lagi berkembang",
+          "recoveryStopDrift": "perbedaan proyeksi bertahan selama dua langkah",
           "hint": "This run is waiting for an independent parent decision.",
           "reasonLabel": "Rejection reason",
           "reasonPlaceholder": "Explain what must be fixed before review can continue...",
@@ -1931,7 +1940,9 @@
       "statusHintAdjust": "Pilih status yang akan digunakan di proyek tujuan.",
       "action": "Pindahkan tugas",
       "success": "Tugas berhasil dipindahkan",
-      "error": "Gagal memindahkan tugas"
+      "error": "Gagal memindahkan tugas",
+      "reorderChanged": "Kolom ini berubah. Muat ulang papan lalu coba lagi.",
+      "reorderDataUnavailable": "Data tugas tidak lengkap. Muat ulang papan sebelum memindahkannya."
     },
     "popover": {
       "assignee": {

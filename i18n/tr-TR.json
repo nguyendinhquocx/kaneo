@@ -1782,6 +1782,15 @@
         "review": {
           "approvalHint": "Approval still requires the guarded review workflow and verification evidence.",
           "error": "Unable to review execution run.",
+          "commitShaRequired": "Bu çalıştırmada geçerli bir commit SHA yok. İnceleme gönderilmedi.",
+          "recoveryProgress": "Projeksiyonlar eşitleniyor (zincir {{chain}}, adım {{tick}}/{{maxTicks}})…",
+          "recoveryStopped": "Kurtarma güvenli biçimde durduruldu ({{reason}}). Görevi yenileyip tekrar dene.",
+          "recoveryStopNetwork": "iki belirsiz ağ yanıtı",
+          "recoveryStopChains": "üç kurtarma zinciri",
+          "recoveryStopReviewRetries": "iki inceleme yeniden denemesi",
+          "recoveryStopTicks": "on uzlaştırma adımı",
+          "recoveryStopNoProgress": "projeksiyon durumu ilerlemeyi bıraktı",
+          "recoveryStopDrift": "projeksiyon uyuşmazlığı iki adım sürdü",
           "hint": "This run is waiting for an independent parent decision.",
           "reasonLabel": "Rejection reason",
           "reasonPlaceholder": "Explain what must be fixed before review can continue...",
@@ -1931,7 +1940,9 @@
       "statusHintAdjust": "Hedef projede kullanılacak durumu seçin.",
       "action": "Talebi taşı",
       "success": "Talep başarıyla taşındı",
-      "error": "Talep taşınamadı"
+      "error": "Talep taşınamadı",
+      "reorderChanged": "Bu sütun değişti. Panoyu yenileyip tekrar dene.",
+      "reorderDataUnavailable": "Görev verileri eksik. Görevi taşımadan önce panoyu yenile."
     },
     "popover": {
       "assignee": {

@@ -9,8 +9,15 @@ import {
   taskRunTable,
   taskTable,
 } from "../database/schema";
-import { repairProjectionsForFinalization } from "./phase-projection";
+import {
+  type LockedProjectionPreparation,
+  lockPreparedProjectionRows,
+  ProjectionGateError,
+  type ProjectionPreparation,
+  repairProjectionsForFinalization,
+} from "./phase-projection";
 
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type StatusGateExecutor = Pick<typeof db, "select">;
 
 export type LatestTaskRunGate = Pick<
@@ -20,8 +27,8 @@ export type LatestTaskRunGate = Pick<
 
 /**
  * The task row is the serialization boundary. Callers must lock it before
- * using these helpers; the latest run is locked as well where a status/move
- * decision can race a parent review or a lease takeover.
+ * using these helpers; callers may skip the latest-run row lock when their
+ * task lock already serializes every run mutation in the same transaction.
  */
 export async function getLatestTaskRunForGate(
   tx: StatusGateExecutor,
@@ -66,8 +73,7 @@ export async function assertFullRunFieldsImmutable(
     existingDescription?: string;
   },
 ): Promise<void> {
-  const titleChanged =
-    nextTitle !== undefined && nextTitle !== existingTitle;
+  const titleChanged = nextTitle !== undefined && nextTitle !== existingTitle;
   const descriptionChanged =
     nextDescription !== undefined && nextDescription !== existingDescription;
   if (!titleChanged && !descriptionChanged) return;
@@ -95,16 +101,22 @@ export async function assertFinalTaskStatusGate(
     taskId,
     status,
     isFinalColumn,
+    lockLatestRun = true,
   }: {
     taskId: string;
     status: string;
     isFinalColumn: boolean;
+    lockLatestRun?: boolean;
   },
 ): Promise<void> {
   if (status !== "done" && !isFinalColumn) return;
 
-  const latestRun = await getLatestTaskRunForGate(tx, taskId, true);
-  if (latestRun && latestRun.state !== "done") {
+  const latestRun = await getLatestTaskRunForGate(tx, taskId, lockLatestRun);
+  if (
+    latestRun &&
+    latestRun.state !== "done" &&
+    latestRun.state !== "finalized"
+  ) {
     throw new HTTPException(409, {
       message: "Task completion is owned by the parent review/merge gate",
     });
@@ -207,24 +219,49 @@ export async function lockTasksForStatusMutation(
  * phase_progress_incomplete — comments, Kanban status or verifyResult can
  * never bypass it. Non-FULL tasks pass through untouched.
  */
-export async function assertFullRunFinalizationGate(
-  tx: StatusGateExecutor,
-  { taskId }: { taskId: string },
-): Promise<void> {
-  const cards = await tx
-    .select()
-    .from(executionPhaseCardTable)
-    .where(eq(executionPhaseCardTable.fullTaskId, taskId))
-    .orderBy(executionPhaseCardTable.ordinal)
-    .for("update");
-  if (cards.length === 0) return; // not a FULL run — nothing to gate
+export type LockedFullRunPhaseRows = {
+  cards: Array<typeof executionPhaseCardTable.$inferSelect>;
+  ledger: Array<typeof executionPhaseProgressTable.$inferSelect>;
+  preparation: ProjectionPreparation;
+  projectionLocks: LockedProjectionPreparation;
+};
 
+/** Lock the complete phase set before an idempotency reservation is inserted. */
+export async function lockFullRunPhaseRows(
+  tx: Transaction,
+  taskId: string,
+  preparation: ProjectionPreparation,
+): Promise<LockedFullRunPhaseRows> {
   const ledger = await tx
     .select()
     .from(executionPhaseProgressTable)
     .where(eq(executionPhaseProgressTable.fullTaskId, taskId))
     .orderBy(executionPhaseProgressTable.ordinal)
     .for("update");
+  const projectionLocks = await lockPreparedProjectionRows(tx, preparation);
+  return {
+    cards: projectionLocks.mappingRows,
+    ledger,
+    preparation,
+    projectionLocks,
+  };
+}
+
+export async function assertFullRunFinalizationGate(
+  tx: StatusGateExecutor,
+  { taskId, prepared }: { taskId: string; prepared: LockedFullRunPhaseRows },
+): Promise<void> {
+  const { cards, ledger } = prepared;
+  if (cards.length === 0) return; // not a FULL run — nothing to gate
+  if (
+    prepared.projectionLocks.drifted > 0 ||
+    prepared.projectionLocks.projectFenceChanged
+  ) {
+    throw new ProjectionGateError(
+      "projection_drift",
+      `Projection discovery changed while finalizing (${prepared.projectionLocks.drifted} changes)`,
+    );
+  }
 
   const incomplete = (detail: string) =>
     new HTTPException(409, {
@@ -317,13 +354,13 @@ export async function assertFullRunFinalizationGate(
     }
   }
 
-  // Stale card projections are repaired from the ledger; an unrecoverable
-  // reconcile error surfaces instead of silently finalizing a stale board.
-  const repaired = await repairProjectionsForFinalization(
-    tx as Parameters<Parameters<typeof db.transaction>[0]>[0],
+  // Stale card projections are repaired from the ledger inside the same
+  // transaction. The lock-only preparation ran before idempotency reserve;
+  // backlog/terminal/drift errors roll the review reservation back too.
+  await repairProjectionsForFinalization(
+    tx as Transaction,
     taskId,
+    prepared.preparation,
+    prepared.projectionLocks,
   );
-  if (!repaired) {
-    throw incomplete("projection reconcile could not repair the board");
-  }
 }

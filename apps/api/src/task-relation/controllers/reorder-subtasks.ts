@@ -43,7 +43,12 @@ export async function reorderSubtasks({
   const childSnapshots =
     orderedTargetTaskIds.length > 0
       ? await db
-          .select({ id: schema.taskTable.id, projectId: schema.taskTable.projectId })
+          .select({
+            id: schema.taskTable.id,
+            projectId: schema.taskTable.projectId,
+            columnId: schema.taskTable.columnId,
+            status: schema.taskTable.status,
+          })
           .from(schema.taskTable)
           .innerJoin(
             schema.projectTable,
@@ -68,25 +73,42 @@ export async function reorderSubtasks({
 
   await db.transaction(async (tx) => {
     await lockProjectTaskLanes(tx, projectIds);
-    const [parent] = await tx
-      .select({
-        id: schema.taskTable.id,
-        projectId: schema.taskTable.projectId,
-      })
-      .from(schema.taskTable)
-      .innerJoin(
-        schema.projectTable,
-        eq(schema.taskTable.projectId, schema.projectTable.id),
-      )
-      .where(
-        and(
-          eq(schema.taskTable.id, parentTaskId),
-          eq(schema.projectTable.workspaceId, workspaceId),
-        ),
-      )
-      .for("update")
-      .limit(1);
-
+    const laneSnapshots = new Map<string, Set<string>>();
+    for (const child of childSnapshots) {
+      const laneKey = `${child.projectId}:${child.columnId ?? child.status}`;
+      if (laneSnapshots.has(laneKey)) continue;
+      const laneCondition = child.columnId
+        ? eq(schema.taskTable.columnId, child.columnId)
+        : and(
+            isNull(schema.taskTable.columnId),
+            eq(schema.taskTable.status, child.status),
+          );
+      const laneTasks = await tx
+        .select({ id: schema.taskTable.id })
+        .from(schema.taskTable)
+        .where(
+          and(eq(schema.taskTable.projectId, child.projectId), laneCondition),
+        );
+      laneSnapshots.set(laneKey, new Set(laneTasks.map((task) => task.id)));
+    }
+    const laneTaskIds = [...laneSnapshots.values()].flatMap((ids) => [...ids]);
+    const taskIdsToLock = [
+      ...new Set([parentTaskId, ...orderedTargetTaskIds, ...laneTaskIds]),
+    ].sort();
+    const lockedTaskById = new Map<
+      string,
+      typeof schema.taskTable.$inferSelect
+    >();
+    for (const taskId of taskIdsToLock) {
+      const [lockedTask] = await tx
+        .select()
+        .from(schema.taskTable)
+        .where(eq(schema.taskTable.id, taskId))
+        .limit(1)
+        .for("update");
+      if (lockedTask) lockedTaskById.set(lockedTask.id, lockedTask);
+    }
+    const parent = lockedTaskById.get(parentTaskId);
     if (!parent || parent.projectId !== parentSnapshot.projectId) {
       throw new HTTPException(404, { message: "Task not found" });
     }
@@ -131,36 +153,29 @@ export async function reorderSubtasks({
       });
     }
 
-    const children = await tx
-      .select({
-        id: schema.taskTable.id,
-        projectId: schema.taskTable.projectId,
-        columnId: schema.taskTable.columnId,
-        status: schema.taskTable.status,
-        position: schema.taskTable.position,
-        createdAt: schema.taskTable.createdAt,
-      })
-      .from(schema.taskTable)
-      .innerJoin(
-        schema.projectTable,
-        eq(schema.taskTable.projectId, schema.projectTable.id),
-      )
-      .where(
-        and(
-          inArray(schema.taskTable.id, orderedTargetTaskIds),
-          eq(schema.projectTable.workspaceId, workspaceId),
-        ),
-      )
-      .orderBy(asc(schema.taskTable.id))
-      .for("update");
+    const children = orderedTargetTaskIds
+      .map((taskId) => lockedTaskById.get(taskId))
+      .filter((child): child is NonNullable<typeof child> => Boolean(child))
+      .map((child) => ({
+        id: child.id,
+        projectId: child.projectId,
+        columnId: child.columnId,
+        status: child.status,
+        position: child.position,
+        createdAt: child.createdAt,
+      }));
 
     if (
       children.length !== orderedTargetTaskIds.length ||
-      children.some(
-        (child) =>
-          child.projectId !==
-          childSnapshots.find((snapshot) => snapshot.id === child.id)?.projectId,
-      )
+      children.some((child) => {
+        const snapshot = childSnapshots.find((item) => item.id === child.id);
+        return (
+          !snapshot ||
+          child.projectId !== snapshot.projectId ||
+          child.columnId !== snapshot.columnId ||
+          child.status !== snapshot.status
+        );
+      })
     ) {
       throw new HTTPException(409, {
         message: "Subtask list changed; reload before reordering",
@@ -207,6 +222,7 @@ export async function reorderSubtasks({
         .select({
           id: schema.taskTable.id,
           position: schema.taskTable.position,
+          contentRevision: schema.taskTable.contentRevision,
         })
         .from(schema.taskTable)
         .where(
@@ -216,6 +232,18 @@ export async function reorderSubtasks({
           asc(schema.taskTable.position),
           asc(schema.taskTable.createdAt),
         );
+      const expectedLaneIds = laneSnapshots.get(
+        `${sample.projectId}:${sample.columnId ?? sample.status}`,
+      );
+      if (
+        !expectedLaneIds ||
+        laneTasks.length !== expectedLaneIds.size ||
+        laneTasks.some((task) => !expectedLaneIds.has(task.id))
+      ) {
+        throw new HTTPException(409, {
+          message: "Lane membership changed; reload before reordering subtasks",
+        });
+      }
 
       const siblingIds = new Set(laneChildren.map((child) => child.id));
       const firstSiblingIndex = laneTasks.findIndex((task) =>
@@ -233,10 +261,16 @@ export async function reorderSubtasks({
         ...desiredSiblingOrder,
       );
 
+      const laneTaskById = new Map(laneTasks.map((task) => [task.id, task]));
       for (const [position, taskId] of remaining.entries()) {
+        const laneTask = laneTaskById.get(taskId);
+        if (!laneTask || laneTask.position === position) continue;
         await tx
           .update(schema.taskTable)
-          .set({ position })
+          .set({
+            position,
+            contentRevision: laneTask.contentRevision + 1,
+          })
           .where(eq(schema.taskTable.id, taskId));
       }
     }

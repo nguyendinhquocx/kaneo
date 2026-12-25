@@ -1725,7 +1725,16 @@
           "reject": "Reject run",
           "approved": "Đã approve execution run.",
           "rejected": "Đã reject execution run.",
-          "error": "Không thể review execution run."
+          "error": "Không thể review execution run.",
+          "commitShaRequired": "Run này không có commit SHA hợp lệ. Chưa gửi yêu cầu review.",
+          "recoveryProgress": "Đang đồng bộ projection (chuỗi {{chain}}, tick {{tick}}/{{maxTicks}})…",
+          "recoveryStopped": "Đã dừng recovery an toàn ({{reason}}). Tải lại task rồi thử review lại.",
+          "recoveryStopNetwork": "hai response mạng không xác định",
+          "recoveryStopChains": "ba chuỗi recovery",
+          "recoveryStopReviewRetries": "hai lần review lại",
+          "recoveryStopTicks": "mười tick reconcile",
+          "recoveryStopNoProgress": "projection không còn tiến triển",
+          "recoveryStopDrift": "projection drift kéo dài hai tick"
         },
         "toggle": "Bật/tắt trạng thái thực thi",
         "retry": "Thử lại"
@@ -1931,7 +1940,9 @@
       "statusHintAdjust": "Chọn trạng thái để dùng trong dự án đích.",
       "action": "Di chuyển công việc",
       "success": "Đã di chuyển công việc thành công",
-      "error": "Di chuyển công việc thất bại"
+      "error": "Di chuyển công việc thất bại",
+      "reorderChanged": "Lane đã thay đổi. Tải lại bảng rồi thử lại.",
+      "reorderDataUnavailable": "Dữ liệu task chưa đầy đủ. Tải lại bảng trước khi kéo task."
     },
     "popover": {
       "assignee": {

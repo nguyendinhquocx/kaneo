@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "@tanstack/react-router";
 import { produce } from "immer";
 import {
@@ -11,7 +12,6 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ZERO_WORK_MARKER_COUNTS } from "@/lib/work-markers";
 import TaskDescriptionEditor from "@/components/task/task-description-editor";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -50,6 +50,7 @@ import { formatDateMedium } from "@/lib/format";
 import { getInitials } from "@/lib/get-initials";
 import { getPriorityIcon } from "@/lib/priority";
 import { toast } from "@/lib/toast";
+import { ZERO_WORK_MARKER_COUNTS } from "@/lib/work-markers";
 import useProjectStore from "@/store/project";
 import type Task from "@/types/task";
 
@@ -102,8 +103,7 @@ function normalizeTask(
     assigneeImage: task.assigneeImage ?? null,
     labels: task.labels ?? [],
     externalLinks: task.externalLinks ?? [],
-    workMarkerCounts:
-      task.workMarkerCounts ?? { ...ZERO_WORK_MARKER_COUNTS },
+    workMarkerCounts: task.workMarkerCounts ?? { ...ZERO_WORK_MARKER_COUNTS },
   };
 }
 
@@ -115,6 +115,7 @@ function CreateTaskModal({
 }: CreateTaskModalProps) {
   const { t } = useTranslation();
   const { project, setProject } = useProjectStore();
+  const queryClient = useQueryClient();
 
   const labelColors = useMemo(
     () =>
@@ -262,8 +263,18 @@ function CreateTaskModal({
 
   const syncTaskIntoProject = useCallback(
     (task: Task) => {
-      if (!project) return;
+      const invalidateProjectTasks = () => {
+        if (!resolvedProjectId) return;
+        void queryClient.invalidateQueries({
+          queryKey: ["tasks", resolvedProjectId],
+        });
+      };
+      if (!project) {
+        invalidateProjectTasks();
+        return;
+      }
 
+      let missingContentRevision = false;
       const updatedProject = produce(project, (draft) => {
         let existingTask:
           | (typeof draft.columns)[number]["tasks"][number]
@@ -289,6 +300,12 @@ function CreateTaskModal({
           (column) => column.id === task.status,
         );
         if (!targetColumn) return;
+        const contentRevision =
+          task.contentRevision ?? existingTask?.contentRevision;
+        if (contentRevision === undefined) {
+          missingContentRevision = true;
+          return;
+        }
 
         targetColumn.tasks.push({
           ...existingTask,
@@ -308,13 +325,24 @@ function CreateTaskModal({
             )?.user?.image ??
             existingTask?.assigneeImage ??
             null,
+          contentRevision,
           position: task.position ?? 0,
         });
       });
 
+      if (missingContentRevision) {
+        invalidateProjectTasks();
+        return;
+      }
       setProject(updatedProject);
     },
-    [project, setProject, workspaceUsers?.members],
+    [
+      project,
+      queryClient,
+      resolvedProjectId,
+      setProject,
+      workspaceUsers?.members,
+    ],
   );
 
   const ensureDraftTask = useCallback(async () => {

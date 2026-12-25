@@ -13,10 +13,40 @@ export type TaskReorderIntent = {
   placement: TaskReorderPlacement;
 };
 
+export type TaskReorderLaneSnapshot = {
+  slug: string;
+  isFinal: boolean;
+  cards: Array<{
+    id: string;
+    position: number | null;
+    expectedContentRevision: number;
+  }>;
+};
+
+export type TaskReorderDelta = {
+  id: string;
+  status: string;
+  position: number;
+  expectedContentRevision: number;
+  expectedSourceStatus: string;
+};
+
+export type TaskReorderRequest = {
+  snapshot: TaskReorderLaneSnapshot[];
+  tasks: TaskReorderDelta[];
+};
+
 export type ReorderedProject = {
   project: ProjectWithTasks;
   changedTasks: ProjectBoardTask[];
 };
+
+export class TaskReorderDataError extends Error {
+  constructor() {
+    super("Task data is incomplete. Reload the board before moving it.");
+    this.name = "TaskReorderDataError";
+  }
+}
 
 /**
  * Convert a dnd-kit target into a stable before/after/end intent. Same-column
@@ -161,4 +191,84 @@ export function reorderProjectTasks(
     project: { ...project, columns },
     changedTasks: [...changedTasksById.values()],
   };
+}
+
+/** Build and validate the wire contract before the hook normalizes the cache. */
+export function buildTaskReorderRequest(
+  project: ProjectWithTasks,
+  changedTasks: ProjectBoardTask[],
+): TaskReorderRequest | null {
+  if (changedTasks.length === 0) return null;
+
+  const previousTasksById = new Map(
+    project.columns
+      .flatMap((column) => column.tasks)
+      .map((task) => [task.id, task]),
+  );
+  const previousColumnByTaskId = new Map(
+    project.columns.flatMap((column) =>
+      column.tasks.map((task) => [task.id, column] as const),
+    ),
+  );
+  const snapshotSlugs = new Set<string>();
+  const requestTasks = changedTasks.map((task) => {
+    const previous = previousTasksById.get(task.id);
+    const sourceColumn = previousColumnByTaskId.get(task.id);
+    if (
+      !previous ||
+      !sourceColumn ||
+      typeof previous.contentRevision !== "number" ||
+      !Number.isFinite(previous.contentRevision) ||
+      typeof previous.position === "undefined" ||
+      (previous.position !== null &&
+        (typeof previous.position !== "number" ||
+          !Number.isFinite(previous.position))) ||
+      typeof task.position !== "number" ||
+      !Number.isFinite(task.position)
+    ) {
+      throw new TaskReorderDataError();
+    }
+    snapshotSlugs.add(sourceColumn.slug);
+    snapshotSlugs.add(task.status);
+    return {
+      id: task.id,
+      status: task.status,
+      position: task.position,
+      expectedContentRevision: previous.contentRevision,
+      expectedSourceStatus: sourceColumn.slug,
+    };
+  });
+
+  const columnsBySlug = new Map(
+    project.columns.map((column) => [column.slug, column]),
+  );
+  const snapshot = [...snapshotSlugs].map((slug) => {
+    const column = columnsBySlug.get(slug);
+    if (!column || typeof column.isFinal !== "boolean") {
+      throw new TaskReorderDataError();
+    }
+    return {
+      slug: column.slug,
+      isFinal: column.isFinal,
+      cards: column.tasks.map((task) => {
+        if (
+          typeof task.contentRevision !== "number" ||
+          !Number.isFinite(task.contentRevision) ||
+          typeof task.position === "undefined" ||
+          (task.position !== null &&
+            (typeof task.position !== "number" ||
+              !Number.isFinite(task.position)))
+        ) {
+          throw new TaskReorderDataError();
+        }
+        return {
+          id: task.id,
+          position: task.position,
+          expectedContentRevision: task.contentRevision,
+        };
+      }),
+    };
+  });
+
+  return { snapshot, tasks: requestTasks };
 }

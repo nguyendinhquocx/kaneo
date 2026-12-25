@@ -120,7 +120,11 @@ export function presentGrant(row: GrantRow) {
   };
 }
 
-const GRANT_ACTIVE_STATUSES = ["prepared", "active", "ready_for_review"] as const;
+const GRANT_ACTIVE_STATUSES = [
+  "prepared",
+  "active",
+  "ready_for_review",
+] as const;
 
 function isLiveGrant(row: GrantRow, now: Date): boolean {
   if (row.status === "prepared") {
@@ -131,7 +135,6 @@ function isLiveGrant(row: GrantRow, now: Date): boolean {
   }
   return false;
 }
-
 
 /**
  * Ancestor walk used at prepare time. The shared subtree resolver rejects
@@ -160,9 +163,7 @@ export async function isTaskDescendantOf(
       );
     const parentIds = [
       ...new Set(
-        edges
-          .map((edge) => edge.sourceTaskId)
-          .filter((id) => !visited.has(id)),
+        edges.map((edge) => edge.sourceTaskId).filter((id) => !visited.has(id)),
       ),
     ];
     if (parentIds.length === 0) return false;
@@ -186,7 +187,6 @@ export async function isTaskDescendantOf(
   }
   return false;
 }
-
 
 /**
  * Tolerant descendant collection for OVERLAP detection only: follows
@@ -214,9 +214,7 @@ export async function collectSubtreeTaskIds(
       );
     const childIds = [
       ...new Set(
-        edges
-          .map((edge) => edge.targetTaskId)
-          .filter((id) => !visited.has(id)),
+        edges.map((edge) => edge.targetTaskId).filter((id) => !visited.has(id)),
       ),
     ];
     if (childIds.length === 0) break;
@@ -244,7 +242,11 @@ export async function subtreeTaskIds(
   projectId: string,
 ): Promise<Set<string>> {
   try {
-    const scope = await resolveTaskSubtreeScope(rootTaskId, projectId, executor);
+    const scope = await resolveTaskSubtreeScope(
+      rootTaskId,
+      projectId,
+      executor,
+    );
     return new Set(scope.tasks.map((task) => task.id));
   } catch (error) {
     if (
@@ -339,12 +341,20 @@ export async function assertNoOverlappingGrants(
   const grants = await tx
     .select()
     .from(schema.agentDelegationGrantTable)
-    .where(inArray(schema.agentDelegationGrantTable.status, [...GRANT_ACTIVE_STATUSES]));
+    .where(
+      inArray(schema.agentDelegationGrantTable.status, [
+        ...GRANT_ACTIVE_STATUSES,
+      ]),
+    );
   for (const grant of grants) {
     if (excludeGrantId && grant.id === excludeGrantId) continue;
     if (!isLiveGrant(grant, now)) continue;
     if (!(await grantParentBindingLive(tx, grant))) continue;
-    const otherSet = await collectSubtreeTaskIds(tx, grant.rootTaskId, grant.projectId);
+    const otherSet = await collectSubtreeTaskIds(
+      tx,
+      grant.rootTaskId,
+      grant.projectId,
+    );
     if ([...taskIds].some((id) => otherSet.has(id))) {
       throw new HTTPException(409, {
         message: "delegation scope overlaps an active grant",
@@ -362,11 +372,19 @@ export async function assertNoDelegatedWorkOverlap(
   const grants = await tx
     .select()
     .from(schema.agentDelegationGrantTable)
-    .where(inArray(schema.agentDelegationGrantTable.status, [...GRANT_ACTIVE_STATUSES]));
+    .where(
+      inArray(schema.agentDelegationGrantTable.status, [
+        ...GRANT_ACTIVE_STATUSES,
+      ]),
+    );
   for (const grant of grants) {
     if (!isLiveGrant(grant, now)) continue;
     if (!(await grantParentBindingLive(tx, grant))) continue;
-    const otherSet = await collectSubtreeTaskIds(tx, grant.rootTaskId, grant.projectId);
+    const otherSet = await collectSubtreeTaskIds(
+      tx,
+      grant.rootTaskId,
+      grant.projectId,
+    );
     if ([...taskIds].some((id) => otherSet.has(id))) {
       throw new HTTPException(409, { message: DELEGATED_WORK_ACTIVE_CODE });
     }
@@ -480,7 +498,10 @@ export async function fenceSessionMessagesForSourceBinding(
     .set({ state: "stale", updatedAt: now })
     .where(
       and(
-        inArray(schema.agentSessionMessageTable.recipientSessionId, recipientIds),
+        inArray(
+          schema.agentSessionMessageTable.recipientSessionId,
+          recipientIds,
+        ),
         eq(schema.agentSessionMessageTable.state, "queued"),
       ),
     );
@@ -489,20 +510,23 @@ export async function fenceSessionMessagesForSourceBinding(
     .set({ state: "unknown", updatedAt: now })
     .where(
       and(
-        inArray(schema.agentSessionMessageTable.recipientSessionId, recipientIds),
+        inArray(
+          schema.agentSessionMessageTable.recipientSessionId,
+          recipientIds,
+        ),
         eq(schema.agentSessionMessageTable.state, "claimed"),
       ),
     );
 }
 
-async function lockGrantTasks(
-  tx: DelegationTransaction,
-  grant: GrantRow,
-) {
+async function lockGrantTasks(tx: DelegationTransaction, grant: GrantRow) {
   const ids = [...new Set([grant.parentTaskId, grant.rootTaskId])].sort();
   for (const taskId of ids) {
     const [task] = await tx
-      .select({ id: schema.taskTable.id, projectId: schema.taskTable.projectId })
+      .select({
+        id: schema.taskTable.id,
+        projectId: schema.taskTable.projectId,
+      })
       .from(schema.taskTable)
       .where(eq(schema.taskTable.id, taskId))
       .for("update")
@@ -597,7 +621,8 @@ async function inferOwnedPrincipalForSession(
     .limit(1);
   if (!presence) {
     throw new HTTPException(403, {
-      message: "target session is not a known live agent session for this account",
+      message:
+        "target session is not a known live agent session for this account",
     });
   }
   return getOwnedAgentPrincipal(userId, presence.agentPrincipalId, tx);
@@ -699,7 +724,11 @@ export async function prepareDelegation(input: {
         message: "assigned root is not inside the bound card subtree",
       });
     }
-    const rootSet = await collectSubtreeTaskIds(tx, input.rootTaskId, binding.projectId);
+    const rootSet = await collectSubtreeTaskIds(
+      tx,
+      input.rootTaskId,
+      binding.projectId,
+    );
     await assertNoFormalLeaseOverlap(tx, rootSet);
     await assertNoOverlappingGrants(tx, rootSet);
 
@@ -776,7 +805,8 @@ export async function prepareDelegation(input: {
         expiresAt: new Date(now.getTime() + GRANT_TTL_MS),
       })
       .returning();
-    if (!inserted) throw new HTTPException(500, { message: "Failed to prepare delegation" });
+    if (!inserted)
+      throw new HTTPException(500, { message: "Failed to prepare delegation" });
     return inserted;
   });
 
@@ -818,16 +848,22 @@ export async function claimDelegation(input: {
   return db.transaction(async (tx) => {
     await lockDelegationSessionIdentity(tx, input.sessionId);
     await lockBindingProjectScope(tx, [preview.projectId]);
+    await lockGrantTasks(tx, preview);
     const [locked] = await tx
       .select()
       .from(schema.agentDelegationGrantTable)
       .where(eq(schema.agentDelegationGrantTable.id, preview.id))
       .for("update")
       .limit(1);
-    if (!locked || locked.inviteHash !== inviteHash) {
+    if (
+      !locked ||
+      locked.inviteHash !== inviteHash ||
+      locked.projectId !== preview.projectId ||
+      locked.parentTaskId !== preview.parentTaskId ||
+      locked.rootTaskId !== preview.rootTaskId
+    ) {
       throw new HTTPException(401, { message: "invalid invitation" });
     }
-    await lockGrantTasks(tx, locked);
     if (locked.status !== "prepared") {
       throw new HTTPException(409, { message: "invitation already used" });
     }
@@ -836,7 +872,9 @@ export async function claimDelegation(input: {
       throw new HTTPException(409, { message: "invitation expired" });
     }
     if (locked.userId !== input.userId) {
-      throw new HTTPException(403, { message: "invitation belongs to another account" });
+      throw new HTTPException(403, {
+        message: "invitation belongs to another account",
+      });
     }
     if (locked.targetSessionId && locked.targetSessionId !== input.sessionId) {
       throw new HTTPException(403, {
@@ -860,7 +898,11 @@ export async function claimDelegation(input: {
       });
     }
 
-    const rootSet = await collectSubtreeTaskIds(tx, locked.rootTaskId, locked.projectId);
+    const rootSet = await collectSubtreeTaskIds(
+      tx,
+      locked.rootTaskId,
+      locked.projectId,
+    );
     await assertNoFormalLeaseOverlap(tx, rootSet);
     await assertNoOverlappingGrants(tx, rootSet, locked.id);
     if (await isTaskEffectivelyAgentHidden(locked.rootTaskId, tx)) {
@@ -886,7 +928,8 @@ export async function claimDelegation(input: {
         ),
       )
       .returning();
-    if (!claimed) throw new HTTPException(409, { message: "invitation already used" });
+    if (!claimed)
+      throw new HTTPException(409, { message: "invitation already used" });
     const minted = await mintCapability(tx, claimed, now);
     return {
       grantId: minted.grant.id,
@@ -978,6 +1021,7 @@ export async function resumeDelegation(input: {
   return db.transaction(async (tx) => {
     await lockDelegationSessionIdentity(tx, input.sessionId);
     await lockBindingProjectScope(tx, [preview.projectId]);
+    await lockGrantTasks(tx, preview);
     const [locked] = await tx
       .select()
       .from(schema.agentDelegationGrantTable)
@@ -985,6 +1029,13 @@ export async function resumeDelegation(input: {
       .for("update")
       .limit(1);
     if (!locked) return { state: "none" as const };
+    if (
+      locked.projectId !== preview.projectId ||
+      locked.parentTaskId !== preview.parentTaskId ||
+      locked.rootTaskId !== preview.rootTaskId
+    ) {
+      throw staleDelegation();
+    }
     const grant = await expireGrantIfNeeded(tx, locked, now);
     if (grant.releasedAt) {
       return {
@@ -1023,7 +1074,6 @@ export async function resumeDelegation(input: {
         message: "session principal does not match the grant",
       });
     }
-    await lockGrantTasks(tx, grant);
     try {
       await assertParentBindingCurrent(tx, grant);
     } catch {
@@ -1094,8 +1144,8 @@ async function withParentLock<T>(
   return db.transaction(async (tx) => {
     for (const sessionId of [
       ...new Set(
-        [childSession, input.parentSessionId].filter(
-          (id): id is string => Boolean(id),
+        [childSession, input.parentSessionId].filter((id): id is string =>
+          Boolean(id),
         ),
       ),
     ].sort()) {
@@ -1109,9 +1159,15 @@ async function withParentLock<T>(
       .where(eq(schema.agentDelegationGrantTable.id, input.grantId))
       .for("update")
       .limit(1);
-    if (!grant) throw new HTTPException(404, { message: "delegation not found" });
-    if (grant.userId !== input.userId || grant.parentBindingId !== input.parentBindingId) {
-      throw new HTTPException(403, { message: "delegation belongs to another parent binding" });
+    if (!grant)
+      throw new HTTPException(404, { message: "delegation not found" });
+    if (
+      grant.userId !== input.userId ||
+      grant.parentBindingId !== input.parentBindingId
+    ) {
+      throw new HTTPException(403, {
+        message: "delegation belongs to another parent binding",
+      });
     }
     const binding = await assertParentBindingCurrent(tx, grant);
     if (
@@ -1260,7 +1316,9 @@ export async function releaseDelegationSession(input: {
   const preview = await loadGrantPreview(input.grantId);
   const childSession = preview.claimedSessionId ?? preview.targetSessionId;
   if (!childSession) {
-    throw new HTTPException(409, { message: "delegation has no claimed session to release" });
+    throw new HTTPException(409, {
+      message: "delegation has no claimed session to release",
+    });
   }
   const now = new Date();
   return db.transaction(async (tx) => {
@@ -1273,9 +1331,18 @@ export async function releaseDelegationSession(input: {
       .where(eq(schema.agentDelegationGrantTable.id, input.grantId))
       .for("update")
       .limit(1);
-    if (!grant) throw new HTTPException(404, { message: "delegation not found" });
-    if (grant.userId !== input.userId || grant.parentBindingId !== input.parentBindingId) {
-      throw new HTTPException(403, { message: "delegation belongs to another parent binding" });
+    if (!grant)
+      throw new HTTPException(404, { message: "delegation not found" });
+    if (
+      grant.projectId !== preview.projectId ||
+      grant.parentTaskId !== preview.parentTaskId ||
+      grant.rootTaskId !== preview.rootTaskId ||
+      grant.userId !== input.userId ||
+      grant.parentBindingId !== input.parentBindingId
+    ) {
+      throw new HTTPException(403, {
+        message: "delegation belongs to another parent binding",
+      });
     }
     // Parent authorization: the caller must own the parent lane principal.
     const [binding] = await tx
@@ -1287,11 +1354,10 @@ export async function releaseDelegationSession(input: {
     await getOwnedAgentPrincipal(input.userId, binding.agentPrincipalId, tx);
     const current = await expireGrantIfNeeded(tx, grant, now);
     if (current.releasedAt) return presentGrant(current);
-    if (
-      !["accepted", "revoked", "expired", "stale"].includes(current.status)
-    ) {
+    if (!["accepted", "revoked", "expired", "stale"].includes(current.status)) {
       throw new HTTPException(409, {
-        message: "delegation session can only be released after the grant is terminal",
+        message:
+          "delegation session can only be released after the grant is terminal",
       });
     }
     const [updated] = await tx
@@ -1318,7 +1384,12 @@ export async function listDelegationsForParent(input: {
   const rows = await db
     .select()
     .from(schema.agentDelegationGrantTable)
-    .where(eq(schema.agentDelegationGrantTable.parentBindingId, input.parentBindingId))
+    .where(
+      eq(
+        schema.agentDelegationGrantTable.parentBindingId,
+        input.parentBindingId,
+      ),
+    )
     .orderBy(desc(schema.agentDelegationGrantTable.createdAt))
     .limit(50);
   return rows.map(presentGrant);
@@ -1330,7 +1401,9 @@ export async function delegationStatus(input: {
 }) {
   const grant = await loadGrantPreview(input.grantId);
   if (grant.userId !== input.userId) {
-    throw new HTTPException(403, { message: "delegation belongs to another account" });
+    throw new HTTPException(403, {
+      message: "delegation belongs to another account",
+    });
   }
   return presentGrant(grant);
 }
@@ -1441,12 +1514,17 @@ export async function listGrantsForExactTask(taskId: string) {
 export async function lockCapabilityGrant(
   tx: DelegationTransaction,
   ctx: DelegationCapabilityContext,
+  additionalTaskIds: string[] = [],
+  options: { projectAlreadyLocked?: boolean } = {},
 ) {
   await lockDelegationSessionIdentity(tx, ctx.sessionId);
-  await lockBindingProjectScope(tx, [ctx.projectId]);
-  // Task rows before the grant row: one global order with bind/unbind and
-  // parent-lifecycle paths (session -> project -> tasks -> grant rows).
-  for (const taskId of [...new Set([ctx.parentTaskId, ctx.rootTaskId])].sort()) {
+  if (!options.projectAlreadyLocked) {
+    await lockBindingProjectScope(tx, [ctx.projectId]);
+  }
+  // All task rows, including the operation target, precede the grant row.
+  for (const taskId of [
+    ...new Set([ctx.parentTaskId, ctx.rootTaskId, ...additionalTaskIds]),
+  ].sort()) {
     const [task] = await tx
       .select({
         id: schema.taskTable.id,
@@ -1475,11 +1553,13 @@ export async function lockCapabilityGrant(
     ) ||
     grant.claimedSessionId !== ctx.sessionId ||
     grant.generation !== ctx.generation ||
-    grant.userId !== ctx.userId
+    grant.userId !== ctx.userId ||
+    grant.projectId !== ctx.projectId ||
+    grant.parentTaskId !== ctx.parentTaskId ||
+    grant.rootTaskId !== ctx.rootTaskId
   ) {
     throw staleDelegation();
   }
-  await lockGrantTasks(tx, grant);
   await assertParentBindingCurrent(tx, grant);
   const now = new Date();
   if (grant.expiresAt <= now) throw staleDelegation();
@@ -1509,7 +1589,10 @@ export async function checkpointDelegation(
   });
 }
 
-function taskDto(task: typeof schema.taskTable.$inferSelect, statusLabel?: string | null) {
+function taskDto(
+  task: typeof schema.taskTable.$inferSelect,
+  statusLabel?: string | null,
+) {
   return {
     id: task.id,
     number: task.number,
@@ -1532,14 +1615,22 @@ export async function delegatedContext(ctx: DelegationCapabilityContext) {
   return db.transaction(async (tx) => {
     const grant = await lockCapabilityGrant(tx, ctx);
     if (
-      await isTaskEffectivelyAgentHidden(grant.parentTaskId, tx) ||
-      await isTaskEffectivelyAgentHidden(grant.rootTaskId, tx)
+      (await isTaskEffectivelyAgentHidden(grant.parentTaskId, tx)) ||
+      (await isTaskEffectivelyAgentHidden(grant.rootTaskId, tx))
     ) {
       throw staleDelegation();
     }
     const [parentTask, rootTask] = await Promise.all([
-      tx.select().from(schema.taskTable).where(eq(schema.taskTable.id, grant.parentTaskId)).limit(1),
-      tx.select().from(schema.taskTable).where(eq(schema.taskTable.id, grant.rootTaskId)).limit(1),
+      tx
+        .select()
+        .from(schema.taskTable)
+        .where(eq(schema.taskTable.id, grant.parentTaskId))
+        .limit(1),
+      tx
+        .select()
+        .from(schema.taskTable)
+        .where(eq(schema.taskTable.id, grant.rootTaskId))
+        .limit(1),
     ]);
     if (!parentTask?.[0] || !rootTask?.[0]) throw staleDelegation();
     const edges = await tx
@@ -1555,7 +1646,10 @@ export async function delegatedContext(ctx: DelegationCapabilityContext) {
       .limit(100);
     const childIds = edges.map((edge) => edge.targetTaskId);
     const children = childIds.length
-      ? await tx.select().from(schema.taskTable).where(inArray(schema.taskTable.id, childIds))
+      ? await tx
+          .select()
+          .from(schema.taskTable)
+          .where(inArray(schema.taskTable.id, childIds))
       : [];
     const hiddenIds = await getEffectivelyHiddenTaskIdsInProject(
       grant.projectId,
@@ -1611,7 +1705,9 @@ export async function delegatedContext(ctx: DelegationCapabilityContext) {
           revision: doc.revision,
           archivedAt: doc.archivedAt?.toISOString() ?? null,
           updatedAt: doc.updatedAt.toISOString(),
-          writeGranted: parseGrantIdList(grant.vaultWriteDocIdsJson).includes(doc.id),
+          writeGranted: parseGrantIdList(grant.vaultWriteDocIdsJson).includes(
+            doc.id,
+          ),
         })),
       vaultCreateProjectId: grant.vaultCreateProjectId,
     };
@@ -1638,7 +1734,8 @@ async function assertDelegatedStatusAllowed(
     column?.isFinal === true
   ) {
     throw new HTTPException(403, {
-      message: "delegated session cannot set planned, archived, or final status",
+      message:
+        "delegated session cannot set planned, archived, or final status",
     });
   }
 }
@@ -1664,9 +1761,15 @@ export async function delegatedUpdateTask(
   }
   const result = await db.transaction(async (tx) => {
     await lockDelegationSessionIdentity(tx, ctx.sessionId);
-    if (body.status) await lockProjectTaskLanes(tx, [ctx.projectId]);
-    const grant = await lockCapabilityGrant(tx, ctx);
-    const assignedSet = await subtreeTaskIds(tx, grant.rootTaskId, grant.projectId);
+    await lockProjectTaskLanes(tx, [ctx.projectId]);
+    const grant = await lockCapabilityGrant(tx, ctx, [body.taskId], {
+      projectAlreadyLocked: true,
+    });
+    const assignedSet = await subtreeTaskIds(
+      tx,
+      grant.rootTaskId,
+      grant.projectId,
+    );
     if (!assignedSet.has(body.taskId)) throw staleDelegation();
     if (await isTaskEffectivelyAgentHidden(body.taskId, tx)) {
       throw new HTTPException(404, { message: "Not found" });
@@ -1675,10 +1778,13 @@ export async function delegatedUpdateTask(
       .select()
       .from(schema.taskTable)
       .where(eq(schema.taskTable.id, body.taskId))
-      .for("update")
       .limit(1);
     if (!task) throw new HTTPException(404, { message: "Not found" });
-    await assertTaskContentRevision(tx, body.taskId, body.expectedContentRevision);
+    await assertTaskContentRevision(
+      tx,
+      body.taskId,
+      body.expectedContentRevision,
+    );
 
     if (body.description !== undefined) {
       const [manifest] = await tx
@@ -1727,7 +1833,9 @@ export async function delegatedUpdateTask(
     }
     if (body.workMarkerCounts !== undefined) {
       patch.workMarkerCounts = normalizeWorkMarkerCounts(
-        body.workMarkerCounts as Parameters<typeof normalizeWorkMarkerCounts>[0],
+        body.workMarkerCounts as Parameters<
+          typeof normalizeWorkMarkerCounts
+        >[0],
       );
     }
     const [updated] = await tx
@@ -1781,8 +1889,14 @@ export async function delegatedCreateSubtask(
   const result = await db.transaction(async (tx) => {
     await lockDelegationSessionIdentity(tx, ctx.sessionId);
     await lockProjectTaskLanes(tx, [ctx.projectId]);
-    const grant = await lockCapabilityGrant(tx, ctx);
-    const assignedSet = await subtreeTaskIds(tx, grant.rootTaskId, grant.projectId);
+    const grant = await lockCapabilityGrant(tx, ctx, [body.parentTaskId], {
+      projectAlreadyLocked: true,
+    });
+    const assignedSet = await subtreeTaskIds(
+      tx,
+      grant.rootTaskId,
+      grant.projectId,
+    );
     if (!assignedSet.has(body.parentTaskId)) throw staleDelegation();
     if (body.description !== undefined) {
       const [manifest] = await tx
@@ -1801,7 +1915,6 @@ export async function delegatedCreateSubtask(
       .select()
       .from(schema.taskTable)
       .where(eq(schema.taskTable.id, body.parentTaskId))
-      .for("update")
       .limit(1);
     if (!parent) throw new HTTPException(404, { message: "Not found" });
     await assertTaskContentRevision(
@@ -1821,6 +1934,11 @@ export async function delegatedCreateSubtask(
         ),
       )
       .limit(1);
+    if (!column && !(VIRTUAL_STATUSES as readonly string[]).includes(status)) {
+      throw new HTTPException(409, {
+        message: "Task status column changed while acquiring project lock",
+      });
+    }
     const [child] = await tx
       .insert(schema.taskTable)
       .values({
@@ -1834,7 +1952,8 @@ export async function delegatedCreateSubtask(
         number: taskNumber,
       })
       .returning();
-    if (!child) throw new HTTPException(500, { message: "Failed to create subtask" });
+    if (!child)
+      throw new HTTPException(500, { message: "Failed to create subtask" });
     const [relation] = await tx
       .insert(schema.taskRelationTable)
       .values({
@@ -1844,7 +1963,8 @@ export async function delegatedCreateSubtask(
         position: 0,
       })
       .returning();
-    if (!relation) throw new HTTPException(500, { message: "Failed to link subtask" });
+    if (!relation)
+      throw new HTTPException(500, { message: "Failed to link subtask" });
     const [updatedParent] = await tx
       .update(schema.taskTable)
       .set({ contentRevision: parent.contentRevision + 1 })
@@ -1878,14 +1998,48 @@ export async function delegatedDeleteDescendant(
   body: { taskId: string; expectedContentRevision: number },
 ) {
   const deletedKeys = await db.transaction(async (tx) => {
-    const grant = await lockCapabilityGrant(tx, ctx);
+    await lockDelegationSessionIdentity(tx, ctx.sessionId);
+    await lockProjectTaskLanes(tx, [ctx.projectId]);
+    const previewDeleteSet = await subtreeTaskIds(
+      tx,
+      body.taskId,
+      ctx.projectId,
+    );
+    const incomingParents = await tx
+      .select({ sourceTaskId: schema.taskRelationTable.sourceTaskId })
+      .from(schema.taskRelationTable)
+      .where(
+        and(
+          eq(schema.taskRelationTable.targetTaskId, body.taskId),
+          eq(schema.taskRelationTable.relationType, "subtask"),
+        ),
+      )
+      .orderBy(asc(schema.taskRelationTable.id));
+    const incomingParentIds = [
+      ...new Set(incomingParents.map((relation) => relation.sourceTaskId)),
+    ];
+    const grant = await lockCapabilityGrant(
+      tx,
+      ctx,
+      [...new Set([...previewDeleteSet, ...incomingParentIds])],
+      { projectAlreadyLocked: true },
+    );
     if (body.taskId === grant.rootTaskId) {
       throw new HTTPException(403, {
         message: "delegated session cannot delete its assigned root",
       });
     }
-    const assignedSet = await subtreeTaskIds(tx, grant.rootTaskId, grant.projectId);
-    if (!assignedSet.has(body.taskId)) throw staleDelegation();
+    const assignedSet = await subtreeTaskIds(
+      tx,
+      grant.rootTaskId,
+      grant.projectId,
+    );
+    if (
+      !assignedSet.has(body.taskId) ||
+      incomingParentIds.some((parentId) => !assignedSet.has(parentId))
+    ) {
+      throw staleDelegation();
+    }
     const deleteSet = await subtreeTaskIds(tx, body.taskId, grant.projectId);
     if ([...deleteSet].some((id) => !assignedSet.has(id))) {
       throw staleDelegation();
@@ -1894,12 +2048,50 @@ export async function delegatedDeleteDescendant(
       .select()
       .from(schema.taskTable)
       .where(eq(schema.taskTable.id, body.taskId))
-      .for("update")
       .limit(1);
     if (!task) throw new HTTPException(404, { message: "Not found" });
-    await assertTaskContentRevision(tx, body.taskId, body.expectedContentRevision);
+    await assertTaskContentRevision(
+      tx,
+      body.taskId,
+      body.expectedContentRevision,
+    );
     if (await isTaskEffectivelyAgentHidden(body.taskId, tx)) {
       throw new HTTPException(404, { message: "Not found" });
+    }
+    const survivingParentIds = incomingParentIds.filter(
+      (parentId) => !deleteSet.has(parentId),
+    );
+    const survivingParents = survivingParentIds.length
+      ? await tx
+          .select({
+            id: schema.taskTable.id,
+            projectId: schema.taskTable.projectId,
+            contentRevision: schema.taskTable.contentRevision,
+          })
+          .from(schema.taskTable)
+          .where(inArray(schema.taskTable.id, survivingParentIds))
+      : [];
+    if (
+      survivingParents.length !== survivingParentIds.length ||
+      survivingParents.some((parent) => parent.projectId !== grant.projectId)
+    ) {
+      throw staleDelegation();
+    }
+    for (const parent of survivingParents.sort((left, right) =>
+      left.id.localeCompare(right.id),
+    )) {
+      const [bumpedParent] = await tx
+        .update(schema.taskTable)
+        .set({ contentRevision: parent.contentRevision + 1 })
+        .where(
+          and(
+            eq(schema.taskTable.id, parent.id),
+            eq(schema.taskTable.projectId, parent.projectId),
+            eq(schema.taskTable.contentRevision, parent.contentRevision),
+          ),
+        )
+        .returning({ id: schema.taskTable.id });
+      if (!bumpedParent) throw staleDelegation();
     }
     const assets = await tx
       .select({ key: schema.assetTable.objectKey })

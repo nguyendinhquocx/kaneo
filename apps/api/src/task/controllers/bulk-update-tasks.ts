@@ -1,12 +1,15 @@
-import { and, eq, inArray, isNull, max, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, max, type SQL } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import { assertNoActiveBindingTreeTouchesTasks } from "../../agent-session/binding-scope-guard";
 import db from "../../database";
 import {
   columnTable,
+  executionScheduleTable,
   labelTable,
   projectTable,
   shareLinkTable,
+  taskRelationTable,
+  taskRunTable,
   taskTable,
   userTable,
   workspaceUserTable,
@@ -25,6 +28,8 @@ import { lockProjectTaskLanes } from "../lock-project-task-lanes";
 import { assertTaskAssigneeInWorkspace } from "../validate-task-assignee";
 import { assertValidPriority, VIRTUAL_STATUSES } from "../validate-task-fields";
 
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
 type BulkOperation =
   | "updateStatus"
   | "updatePriority"
@@ -38,9 +43,11 @@ type BulkOperation =
 // changed between the client's read and this write: fail with the current
 // revision instead of silently overwriting.
 async function casBulkFieldUpdate({
+  tx,
   tasks,
   apply,
 }: {
+  tx: Transaction;
   tasks: Array<{
     id: string;
     projectId: string;
@@ -55,7 +62,7 @@ async function casBulkFieldUpdate({
   let updated = 0;
   for (const task of tasks) {
     const { set, where } = apply(task, task.contentRevision + 1);
-    const [row] = await db
+    const [row] = await tx
       .update(taskTable)
       .set(set as never)
       .where(where)
@@ -66,6 +73,38 @@ async function casBulkFieldUpdate({
     updated++;
   }
   return updated;
+}
+
+async function lockBulkContentTasks(
+  tx: Transaction,
+  snapshots: Array<{
+    id: string;
+    projectId: string;
+    contentRevision: number;
+  }>,
+) {
+  const projectIds = [...new Set(snapshots.map((task) => task.projectId))];
+  await lockProjectTaskLanes(tx, projectIds);
+  const locked = await lockTasksForStatusMutation(
+    tx,
+    snapshots.map((task) => task.id),
+  );
+  const projectByTaskId = new Map(
+    snapshots.map((task) => [task.id, task.projectId]),
+  );
+  if (
+    locked.length !== snapshots.length ||
+    locked.some((task) => task.projectId !== projectByTaskId.get(task.id))
+  ) {
+    throw new HTTPException(409, {
+      message: "A task changed projects; refresh and retry the update",
+    });
+  }
+  return locked.map((task) => ({
+    id: task.id,
+    projectId: task.projectId,
+    contentRevision: task.contentRevision,
+  }));
 }
 
 async function bulkUpdateTasks({
@@ -300,20 +339,23 @@ async function bulkUpdateTasks({
       }
       assertValidPriority(value);
 
-      updatedCount = await casBulkFieldUpdate({
-        tasks,
-        revisions,
-        apply: (task, nextContentRevision) => ({
-          set: {
-            priority: value as string,
-            contentRevision: nextContentRevision,
-          },
-          where: and(
-            eq(taskTable.id, task.id),
-            eq(taskTable.contentRevision, revisions.get(task.id) ?? -1),
-          ),
+      updatedCount = await db.transaction(async (tx) =>
+        casBulkFieldUpdate({
+          tx,
+          tasks: await lockBulkContentTasks(tx, tasks),
+          revisions,
+          apply: (task, nextContentRevision) => ({
+            set: {
+              priority: value as string,
+              contentRevision: nextContentRevision,
+            },
+            where: and(
+              eq(taskTable.id, task.id),
+              eq(taskTable.contentRevision, revisions.get(task.id) ?? -1),
+            ),
+          }),
         }),
-      });
+      );
 
       for (const task of tasks) {
         await publishEvent("task.priority_changed", {
@@ -328,7 +370,6 @@ async function bulkUpdateTasks({
     }
 
     case "updateAssignee": {
-      await assertTaskAssigneeInWorkspace(db, value, workspaceId);
       const newAssigneeName = value
         ? (
             await db
@@ -339,19 +380,24 @@ async function bulkUpdateTasks({
           )[0]?.name
         : undefined;
 
-      updatedCount = await casBulkFieldUpdate({
-        tasks,
-        revisions,
-        apply: (task, nextContentRevision) => ({
-          set: {
-            userId: (value || null) as string | null,
-            contentRevision: nextContentRevision,
-          },
-          where: and(
-            eq(taskTable.id, task.id),
-            eq(taskTable.contentRevision, revisions.get(task.id) ?? -1),
-          ),
-        }),
+      updatedCount = await db.transaction(async (tx) => {
+        const lockedTasks = await lockBulkContentTasks(tx, tasks);
+        await assertTaskAssigneeInWorkspace(tx, value, workspaceId);
+        return casBulkFieldUpdate({
+          tx,
+          tasks: lockedTasks,
+          revisions,
+          apply: (task, nextContentRevision) => ({
+            set: {
+              userId: (value || null) as string | null,
+              contentRevision: nextContentRevision,
+            },
+            where: and(
+              eq(taskTable.id, task.id),
+              eq(taskTable.contentRevision, revisions.get(task.id) ?? -1),
+            ),
+          }),
+        });
       });
 
       for (const task of tasks) {
@@ -371,18 +417,97 @@ async function bulkUpdateTasks({
     }
 
     case "delete": {
-      // Deleting cards kills their task-scoped share links in the same
-      // transaction, mirroring the single-delete route.
+      // Snapshot surviving parents before the project lock, then include them
+      // in the sorted task-lock prelude and fence relation drift inside it.
+      const taskIds = [...new Set(foundIds)].sort();
+      const selectedTaskIds = new Set(taskIds);
+      const incomingSubtaskRelations = await db
+        .select({
+          id: taskRelationTable.id,
+          sourceTaskId: taskRelationTable.sourceTaskId,
+          targetTaskId: taskRelationTable.targetTaskId,
+        })
+        .from(taskRelationTable)
+        .where(
+          and(
+            inArray(taskRelationTable.targetTaskId, taskIds),
+            eq(taskRelationTable.relationType, "subtask"),
+          ),
+        )
+        .orderBy(asc(taskRelationTable.id));
+      const survivingParentIds = [
+        ...new Set(
+          incomingSubtaskRelations
+            .map((relation) => relation.sourceTaskId)
+            .filter((parentId) => !selectedTaskIds.has(parentId)),
+        ),
+      ].sort();
+      const survivingParents = survivingParentIds.length
+        ? await db
+            .select({
+              id: taskTable.id,
+              projectId: taskTable.projectId,
+              contentRevision: taskTable.contentRevision,
+            })
+            .from(taskTable)
+            .where(inArray(taskTable.id, survivingParentIds))
+        : [];
+      if (survivingParents.length !== survivingParentIds.length) {
+        throw new HTTPException(409, {
+          message: "Task relation changed; refresh and retry the delete",
+        });
+      }
+      const projectByTaskId = new Map([
+        ...tasks.map((task) => [task.id, task.projectId] as const),
+        ...survivingParents.map(
+          (parent) => [parent.id, parent.projectId] as const,
+        ),
+      ]);
+      if (
+        incomingSubtaskRelations.some(
+          (relation) =>
+            projectByTaskId.get(relation.sourceTaskId) !==
+            projectByTaskId.get(relation.targetTaskId),
+        )
+      ) {
+        throw new HTTPException(409, {
+          message: "Task relation changed; refresh and retry the delete",
+        });
+      }
+      const taskLockIds = [
+        ...new Set([...taskIds, ...survivingParentIds]),
+      ].sort();
+      const expectedProjectByTaskId = new Map([
+        ...tasks.map((task) => [task.id, task.projectId] as const),
+        ...survivingParents.map(
+          (parent) => [parent.id, parent.projectId] as const,
+        ),
+      ]);
+      const projectIds = [
+        ...new Set([
+          ...tasks.map((task) => task.projectId),
+          ...survivingParents.map((parent) => parent.projectId),
+        ]),
+      ];
+
+      // Deleting cards kills task-scoped share links in the same transaction,
+      // but only after the full project/task/schedule/run lock prelude.
       const deletedCount = await db.transaction(async (tx) => {
-        const projectIds = [...new Set(tasks.map((task) => task.projectId))];
         await lockProjectTaskLanes(tx, projectIds);
-        const expectedProjectByTaskId = new Map(
-          tasks.map((task) => [task.id, task.projectId]),
-        );
-        const taskIds = [...new Set(foundIds)].sort();
-        for (const taskId of taskIds) {
+        const lockedTasks = new Map<
+          string,
+          Pick<
+            typeof taskTable.$inferSelect,
+            "id" | "projectId" | "contentRevision"
+          >
+        >();
+        for (const taskId of taskLockIds) {
           const [lockedTask] = await tx
-            .select({ id: taskTable.id, projectId: taskTable.projectId })
+            .select({
+              id: taskTable.id,
+              projectId: taskTable.projectId,
+              contentRevision: taskTable.contentRevision,
+            })
             .from(taskTable)
             .where(eq(taskTable.id, taskId))
             .for("update")
@@ -395,8 +520,77 @@ async function bulkUpdateTasks({
               message: "A task moved projects; refresh and retry the delete",
             });
           }
+          lockedTasks.set(taskId, lockedTask);
         }
         await assertNoActiveBindingTreeTouchesTasks(tx, projectIds, taskIds);
+        const currentIncomingSubtaskRelations = await tx
+          .select({
+            id: taskRelationTable.id,
+            sourceTaskId: taskRelationTable.sourceTaskId,
+            targetTaskId: taskRelationTable.targetTaskId,
+          })
+          .from(taskRelationTable)
+          .where(
+            and(
+              inArray(taskRelationTable.targetTaskId, taskIds),
+              eq(taskRelationTable.relationType, "subtask"),
+            ),
+          )
+          .orderBy(asc(taskRelationTable.id))
+          .for("update");
+        if (
+          JSON.stringify(currentIncomingSubtaskRelations) !==
+          JSON.stringify(incomingSubtaskRelations)
+        ) {
+          throw new HTTPException(409, {
+            message: "Task relation changed; refresh and retry the delete",
+          });
+        }
+
+        const schedules = await tx
+          .select({ id: executionScheduleTable.id })
+          .from(executionScheduleTable)
+          .where(inArray(executionScheduleTable.taskId, taskIds))
+          .orderBy(asc(executionScheduleTable.id))
+          .for("update");
+        const taskRuns = await tx
+          .select({ id: taskRunTable.id })
+          .from(taskRunTable)
+          .where(inArray(taskRunTable.taskId, taskIds))
+          .orderBy(asc(taskRunTable.id))
+          .for("update");
+        if (taskRuns.length > 0 || schedules.length > 0) {
+          throw new HTTPException(409, {
+            message:
+              "Cannot delete child tasks that have execution runs or schedules",
+          });
+        }
+
+        for (const parentId of survivingParentIds) {
+          const parent = lockedTasks.get(parentId);
+          if (!parent) {
+            throw new HTTPException(409, {
+              message: "Task relation changed; refresh and retry the delete",
+            });
+          }
+          const [bumpedParent] = await tx
+            .update(taskTable)
+            .set({ contentRevision: parent.contentRevision + 1 })
+            .where(
+              and(
+                eq(taskTable.id, parent.id),
+                eq(taskTable.projectId, parent.projectId),
+                eq(taskTable.contentRevision, parent.contentRevision),
+              ),
+            )
+            .returning({ id: taskTable.id });
+          if (!bumpedParent) {
+            throw new HTTPException(409, {
+              message: "Subtask parent changed; refresh and retry the delete",
+            });
+          }
+        }
+
         const result = await tx
           .delete(taskTable)
           .where(inArray(taskTable.id, taskIds))
@@ -521,17 +715,20 @@ async function bulkUpdateTasks({
         }
       }
 
-      updatedCount = await casBulkFieldUpdate({
-        tasks,
-        revisions,
-        apply: (task, nextContentRevision) => ({
-          set: { dueDate: parsedDate, contentRevision: nextContentRevision },
-          where: and(
-            eq(taskTable.id, task.id),
-            eq(taskTable.contentRevision, revisions.get(task.id) ?? -1),
-          ),
+      updatedCount = await db.transaction(async (tx) =>
+        casBulkFieldUpdate({
+          tx,
+          tasks: await lockBulkContentTasks(tx, tasks),
+          revisions,
+          apply: (task, nextContentRevision) => ({
+            set: { dueDate: parsedDate, contentRevision: nextContentRevision },
+            where: and(
+              eq(taskTable.id, task.id),
+              eq(taskTable.contentRevision, revisions.get(task.id) ?? -1),
+            ),
+          }),
         }),
-      });
+      );
 
       for (const task of tasks) {
         await publishEvent("task.due_date_changed", {

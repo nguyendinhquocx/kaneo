@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ProjectBoardTask, ProjectWithTasks } from "@/types/project";
 import {
+  buildTaskReorderRequest,
   reorderProjectTasks,
   resolveTaskReorderIntent,
 } from "./task-reorder";
@@ -17,6 +18,7 @@ function task(id: string, status: string, position: number): ProjectBoardTask {
     startDate: null,
     dueDate: null,
     position,
+    contentRevision: position + 1,
     createdAt: "2026-10-28T00:00:00.000Z",
     userId: null,
     assigneeId: null,
@@ -51,7 +53,11 @@ function project(): ProjectWithTasks {
         name: "To Do",
         icon: null,
         isFinal: false,
-        tasks: [task("a", "todo", 0), task("b", "todo", 1), task("c", "todo", 2)],
+        tasks: [
+          task("a", "todo", 0),
+          task("b", "todo", 1),
+          task("c", "todo", 2),
+        ],
       },
       {
         id: "doing",
@@ -84,8 +90,39 @@ describe("optimistic board task reorder", () => {
 
     const result = reorderProjectTasks(current, intent!);
     expect(ids(result.project.columns[0]!.tasks)).toEqual(["a", "c", "b"]);
-    expect(result.project.columns[0]!.tasks.map((item) => item.position)).toEqual([0, 1, 2]);
+    expect(
+      result.project.columns[0]!.tasks.map((item) => item.position),
+    ).toEqual([0, 1, 2]);
     expect(result.changedTasks.map((item) => item.id)).toEqual(["c", "b"]);
+    expect(buildTaskReorderRequest(current, result.changedTasks)).toEqual({
+      snapshot: [
+        {
+          slug: "todo",
+          isFinal: false,
+          cards: [
+            { id: "a", position: 0, expectedContentRevision: 1 },
+            { id: "b", position: 1, expectedContentRevision: 2 },
+            { id: "c", position: 2, expectedContentRevision: 3 },
+          ],
+        },
+      ],
+      tasks: [
+        {
+          id: "c",
+          status: "todo",
+          position: 1,
+          expectedContentRevision: 3,
+          expectedSourceStatus: "todo",
+        },
+        {
+          id: "b",
+          status: "todo",
+          position: 2,
+          expectedContentRevision: 2,
+          expectedSourceStatus: "todo",
+        },
+      ],
+    });
   });
 
   it("moves a task across lanes before the network response and updates both lane positions", () => {
@@ -101,9 +138,25 @@ describe("optimistic board task reorder", () => {
     const result = reorderProjectTasks(current, intent!);
     expect(ids(result.project.columns[0]!.tasks)).toEqual(["a", "c"]);
     expect(ids(result.project.columns[1]!.tasks)).toEqual(["d", "b", "e"]);
-    expect(result.project.columns[0]!.tasks.map((item) => item.position)).toEqual([0, 1]);
-    expect(result.project.columns[1]!.tasks.map((item) => item.position)).toEqual([0, 1, 2]);
+    expect(
+      result.project.columns[0]!.tasks.map((item) => item.position),
+    ).toEqual([0, 1]);
+    expect(
+      result.project.columns[1]!.tasks.map((item) => item.position),
+    ).toEqual([0, 1, 2]);
     expect(result.project.columns[1]!.tasks[1]?.status).toBe("doing");
+    const request = buildTaskReorderRequest(current, result.changedTasks);
+    expect(request?.snapshot.map((lane) => lane.slug)).toEqual([
+      "todo",
+      "doing",
+    ]);
+    expect(request?.tasks.find((row) => row.id === "b")).toEqual({
+      id: "b",
+      status: "doing",
+      position: 1,
+      expectedContentRevision: 2,
+      expectedSourceStatus: "todo",
+    });
   });
 
   it("drops onto an empty column at the end and leaves unrelated columns intact", () => {
@@ -127,6 +180,41 @@ describe("optimistic board task reorder", () => {
     expect(ids(result.project.columns[0]!.tasks)).toEqual(["a", "c"]);
     expect(ids(result.project.columns[2]!.tasks)).toEqual(["b"]);
     expect(result.project.columns[1]).toEqual(current.columns[1]);
+  });
+
+  it("keeps null positions and includes hidden lane members in the snapshot", () => {
+    const current = project();
+    const hidden = {
+      ...task("hidden", "todo", 3),
+      position: null,
+      isSubtask: true,
+    };
+    const withHiddenTask = {
+      ...current,
+      columns: current.columns.map((column) =>
+        column.slug === "todo"
+          ? { ...column, isFinal: true, tasks: [...column.tasks, hidden] }
+          : column,
+      ),
+    } as ProjectWithTasks;
+    const intent = resolveTaskReorderIntent(withHiddenTask, "b", "c");
+    if (!intent) throw new Error("Expected same-lane intent");
+
+    const result = reorderProjectTasks(withHiddenTask, intent);
+    expect(
+      buildTaskReorderRequest(withHiddenTask, result.changedTasks)?.snapshot,
+    ).toEqual([
+      {
+        slug: "todo",
+        isFinal: true,
+        cards: [
+          { id: "a", position: 0, expectedContentRevision: 1 },
+          { id: "b", position: 1, expectedContentRevision: 2 },
+          { id: "c", position: 2, expectedContentRevision: 3 },
+          { id: "hidden", position: null, expectedContentRevision: 4 },
+        ],
+      },
+    ]);
   });
 
   it("does not reorder when the drop target is the active task or unknown", () => {

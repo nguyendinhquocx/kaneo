@@ -6,7 +6,13 @@ import {
   Server,
   ShieldCheck,
 } from "lucide-react";
-import { type FormEvent, type ReactNode, useEffect, useState } from "react";
+import {
+  type FormEvent,
+  type ReactNode,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -17,8 +23,20 @@ import {
 } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import type { ExecutionTaskRun } from "@/fetchers/execution/get-task-runs";
-import { ExecutionNotConfiguredError } from "@/fetchers/execution/get-task-runs";
+import {
+  ExecutionNotConfiguredError,
+  type ExecutionTaskRun,
+} from "@/fetchers/execution/get-task-runs";
+import reconcilePhaseProjections, {
+  ReconcilePhaseProjectionsError,
+  type ReconcilePhaseProjectionsRequest,
+  type ReconcilePhaseProjectionsResponse,
+} from "@/fetchers/execution/reconcile-phase-projections";
+import {
+  ReviewTaskRunError,
+  type ReviewTaskRunRequest,
+  type ReviewTaskRunResponse,
+} from "@/fetchers/execution/review-task-run";
 import useReviewTaskRun from "@/hooks/mutations/execution/use-review-task-run";
 import useGetExecutionAgents from "@/hooks/queries/execution/use-get-execution-agents";
 import useGetExecutionManifest from "@/hooks/queries/execution/use-get-execution-manifest";
@@ -103,6 +121,192 @@ function RunHistoryItem({ run }: { run: ExecutionTaskRun }) {
 type ReviewAction = "none" | "create_pr" | "merge";
 type ReviewPrStatus = "PASS" | "BLOCKED";
 
+const MAX_RECOVERY_TICKS_PER_CHAIN = 10;
+const MAX_RECOVERY_CHAINS_PER_ATTEMPT = 3;
+const MAX_REVIEW_RETRIES_PER_ATTEMPT = 2;
+const MAX_CONSECUTIVE_NETWORK_FAILURES = 2;
+
+function isValidCommitSha(value: string | null | undefined): value is string {
+  return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value);
+}
+
+type ReviewRecoveryDependencies = {
+  request: ReviewTaskRunRequest;
+  review: (request: ReviewTaskRunRequest) => Promise<ReviewTaskRunResponse>;
+  reconcile: (
+    request: ReconcilePhaseProjectionsRequest,
+  ) => Promise<ReconcilePhaseProjectionsResponse>;
+  onProgress: (chain: number, tick: number) => void;
+  stopMessage: (reason: string) => string;
+  stopReasons: {
+    network: string;
+    chains: string;
+    reviewRetries: string;
+    ticks: string;
+    noProgress: string;
+    drift: string;
+  };
+};
+
+async function submitReviewWithRecovery({
+  request,
+  review,
+  reconcile,
+  onProgress,
+  stopMessage,
+  stopReasons,
+}: ReviewRecoveryDependencies): Promise<ReviewTaskRunResponse> {
+  let consecutiveNetworkFailures = 0;
+  let recoveryChains = 0;
+  let reviewRetries = 0;
+
+  const sendReview = async (): Promise<
+    | { kind: "success"; response: ReviewTaskRunResponse }
+    | { kind: "projection"; error: ReviewTaskRunError }
+  > => {
+    while (true) {
+      try {
+        const response = await review(request);
+        consecutiveNetworkFailures = 0;
+        return { kind: "success", response };
+      } catch (caught) {
+        const error =
+          caught instanceof ReviewTaskRunError
+            ? caught
+            : new ReviewTaskRunError(
+                "ambiguous",
+                caught instanceof Error
+                  ? caught.message
+                  : "Review response was lost.",
+                null,
+                "",
+              );
+        if (error.kind === "projection") {
+          consecutiveNetworkFailures = 0;
+          return { kind: "projection", error };
+        }
+        if (error.kind === "business") {
+          consecutiveNetworkFailures = 0;
+          throw new Error(error.message);
+        }
+
+        consecutiveNetworkFailures += 1;
+        if (consecutiveNetworkFailures >= MAX_CONSECUTIVE_NETWORK_FAILURES) {
+          throw new Error(stopMessage(stopReasons.network));
+        }
+        // An ambiguous review may already have committed. Replay only the same
+        // body and idempotency key; do not reconcile until a projection 409.
+      }
+    }
+  };
+
+  let outcome = await sendReview();
+  while (outcome.kind === "projection") {
+    if (reviewRetries >= MAX_REVIEW_RETRIES_PER_ATTEMPT) {
+      throw new Error(stopMessage(stopReasons.reviewRetries));
+    }
+
+    let recoveryComplete = false;
+    let initialSnapshot = outcome.error.snapshot;
+
+    while (!recoveryComplete) {
+      if (recoveryChains >= MAX_RECOVERY_CHAINS_PER_ATTEMPT) {
+        throw new Error(stopMessage(stopReasons.chains));
+      }
+      recoveryChains += 1;
+      let tick = 0;
+      let noProgressTicks = 0;
+      let consecutiveDriftTicks = 0;
+      let previousTotal =
+        initialSnapshot?.eligible !== null &&
+        initialSnapshot?.eligible !== undefined &&
+        initialSnapshot?.terminalFailed !== null &&
+        initialSnapshot?.terminalFailed !== undefined
+          ? initialSnapshot.eligible + initialSnapshot.terminalFailed
+          : null;
+      let eligible = initialSnapshot?.eligible ?? null;
+      let terminalFailed = initialSnapshot?.terminalFailed ?? null;
+      const excludeReset = new Set<string>();
+      initialSnapshot = undefined;
+      let restartChain = false;
+
+      while (tick < MAX_RECOVERY_TICKS_PER_CHAIN) {
+        tick += 1;
+        onProgress(recoveryChains, tick);
+        let result: ReconcilePhaseProjectionsResponse;
+        try {
+          result = await reconcile({
+            taskId: request.taskId,
+            resetFailed:
+              eligible === 0 && terminalFailed !== null && terminalFailed > 0,
+            excludeReset: [...excludeReset],
+          });
+          consecutiveNetworkFailures = 0;
+        } catch (caught) {
+          const error =
+            caught instanceof ReconcilePhaseProjectionsError
+              ? caught
+              : new ReconcilePhaseProjectionsError(
+                  "ambiguous",
+                  caught instanceof Error
+                    ? caught.message
+                    : "Projection reconciliation response was lost.",
+                  null,
+                  "",
+                );
+          if (error.kind === "business") {
+            consecutiveNetworkFailures = 0;
+            throw new Error(error.message);
+          }
+          consecutiveNetworkFailures += 1;
+          if (consecutiveNetworkFailures >= MAX_CONSECUTIVE_NETWORK_FAILURES) {
+            throw new Error(stopMessage(stopReasons.network));
+          }
+          // A lost standalone response starts a fresh bounded chain, with a
+          // fresh excludeReset set because its commit outcome is unknown.
+          restartChain = true;
+          break;
+        }
+
+        for (const row of result.rows) {
+          if (row.resetOccurred) excludeReset.add(row.identity);
+        }
+        const currentTotal = result.eligible + result.terminalFailed;
+        const madeProgress =
+          result.applied > 0 ||
+          (previousTotal !== null && currentTotal < previousTotal);
+        noProgressTicks = madeProgress ? 0 : noProgressTicks + 1;
+        consecutiveDriftTicks =
+          result.drifted > 0 ? consecutiveDriftTicks + 1 : 0;
+        eligible = result.eligible;
+        terminalFailed = result.terminalFailed;
+        previousTotal = currentTotal;
+
+        if (currentTotal === 0) {
+          recoveryComplete = true;
+          break;
+        }
+        if (consecutiveDriftTicks >= 2) {
+          throw new Error(stopMessage(stopReasons.drift));
+        }
+        if (noProgressTicks >= 2) {
+          throw new Error(stopMessage(stopReasons.noProgress));
+        }
+      }
+
+      if (restartChain) continue;
+      if (!recoveryComplete && tick >= MAX_RECOVERY_TICKS_PER_CHAIN) {
+        throw new Error(stopMessage(stopReasons.ticks));
+      }
+    }
+
+    reviewRetries += 1;
+    outcome = await sendReview();
+  }
+
+  return outcome.response;
+}
+
 type TaskExecutionPanelProps = {
   taskId: string;
   projectId: string;
@@ -140,7 +344,7 @@ export default function TaskExecutionPanel({
   const [prStatus, setPrStatus] = useState<ReviewPrStatus>("BLOCKED");
   const [prNumber, setPrNumber] = useState("");
   const [prUrl, setPrUrl] = useState("");
-  const [prState, setPrState] = useState("");
+  const reviewAttemptKey = useRef<string | null>(null);
   const [prBlocker, setPrBlocker] = useState("credential_blocked");
   const [reviewError, setReviewError] = useState<string | null>(null);
   const currentRun = runs[0];
@@ -175,8 +379,8 @@ export default function TaskExecutionPanel({
     setPrStatus("BLOCKED");
     setPrNumber("");
     setPrUrl("");
-    setPrState("");
     setPrBlocker("credential_blocked");
+    reviewAttemptKey.current = null;
     setReviewError(null);
   }, [currentRun, manifest?.verificationProfile]);
 
@@ -185,6 +389,68 @@ export default function TaskExecutionPanel({
       .split("\n")
       .map((line) => line.trim())
       .filter(Boolean);
+
+  const submitReviewAttempt = async (
+    json: ReviewTaskRunRequest["json"],
+  ): Promise<boolean> => {
+    if (!currentRun || reviewAttemptKey.current) return false;
+    if (!isValidCommitSha(currentRun.commitSha)) {
+      const message = t("tasks:detail.execution.review.commitShaRequired");
+      setReviewError(message);
+      toast.error(message);
+      return false;
+    }
+
+    const idempotencyKey = crypto.randomUUID();
+    reviewAttemptKey.current = idempotencyKey;
+    setReviewError(null);
+    try {
+      await submitReviewWithRecovery({
+        request: {
+          taskId,
+          runId: currentRun.id,
+          idempotencyKey,
+          json: { ...json, reviewHeadSha: currentRun.commitSha },
+        },
+        review: (request) => reviewTaskRun(request),
+        reconcile: reconcilePhaseProjections,
+        onProgress: (chain, tick) =>
+          setReviewError(
+            t("tasks:detail.execution.review.recoveryProgress", {
+              chain,
+              tick,
+              maxTicks: MAX_RECOVERY_TICKS_PER_CHAIN,
+            }),
+          ),
+        stopMessage: (reason) =>
+          t("tasks:detail.execution.review.recoveryStopped", { reason }),
+        stopReasons: {
+          network: t("tasks:detail.execution.review.recoveryStopNetwork"),
+          chains: t("tasks:detail.execution.review.recoveryStopChains"),
+          reviewRetries: t(
+            "tasks:detail.execution.review.recoveryStopReviewRetries",
+          ),
+          ticks: t("tasks:detail.execution.review.recoveryStopTicks"),
+          noProgress: t("tasks:detail.execution.review.recoveryStopNoProgress"),
+          drift: t("tasks:detail.execution.review.recoveryStopDrift"),
+        },
+      });
+      setReviewError(null);
+      return true;
+    } catch (error) {
+      const message =
+        error instanceof Error && error.message
+          ? error.message
+          : t("tasks:detail.execution.review.error");
+      setReviewError(message);
+      toast.error(message);
+      return false;
+    } finally {
+      if (reviewAttemptKey.current === idempotencyKey) {
+        reviewAttemptKey.current = null;
+      }
+    }
+  };
 
   const handleApprove = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -224,7 +490,6 @@ export default function TaskExecutionPanel({
               operation: reviewAction,
               prNumber: Number(prNumber),
               prUrl: prUrl.trim(),
-              prState: prState.trim(),
             }
           : {
               status: "BLOCKED" as const,
@@ -233,27 +498,13 @@ export default function TaskExecutionPanel({
               reason: rejectionReason.trim() || undefined,
             };
 
-    setReviewError(null);
-    try {
-      await reviewTaskRun({
-        taskId,
-        runId: currentRun.id,
-        json: {
-          decision: "approve",
-          action: reviewAction,
-          verification,
-          ...(prResult ? { prResult } : {}),
-        },
-      });
-      toast.success(t("tasks:detail.execution.review.approved"));
-    } catch (error) {
-      const message =
-        error instanceof Error
-          ? error.message
-          : t("tasks:detail.execution.review.error");
-      setReviewError(message);
-      toast.error(message);
-    }
+    const succeeded = await submitReviewAttempt({
+      decision: "approve",
+      action: reviewAction,
+      verification,
+      ...(prResult ? { prResult } : {}),
+    });
+    if (succeeded) toast.success(t("tasks:detail.execution.review.approved"));
   };
 
   const handleReject = async () => {
@@ -263,26 +514,14 @@ export default function TaskExecutionPanel({
       return;
     }
 
-    setReviewError(null);
-    try {
-      await reviewTaskRun({
-        taskId,
-        runId: currentRun.id,
-        json: {
-          decision: "reject",
-          action: "none",
-          reason,
-        },
-      });
+    const succeeded = await submitReviewAttempt({
+      decision: "reject",
+      action: "none",
+      reason,
+    });
+    if (succeeded) {
       setRejectionReason("");
       toast.success(t("tasks:detail.execution.review.rejected"));
-    } catch (error) {
-      const message =
-        error instanceof Error
-          ? error.message
-          : t("tasks:detail.execution.review.error");
-      setReviewError(message);
-      toast.error(message);
     }
   };
 
@@ -760,25 +999,6 @@ export default function TaskExecutionPanel({
                                       setPrUrl(event.target.value)
                                     }
                                     placeholder="https://github.com/.../pull/1"
-                                  />
-                                </label>
-                                <label
-                                  className="min-w-0 text-[11px] font-medium text-muted-foreground"
-                                  htmlFor="task-execution-pr-state"
-                                >
-                                  {t("tasks:detail.execution.review.prState")}
-                                  <Input
-                                    id="task-execution-pr-state"
-                                    className="mt-1 h-8 text-xs"
-                                    value={prState}
-                                    onChange={(event) =>
-                                      setPrState(event.target.value)
-                                    }
-                                    placeholder={
-                                      reviewAction === "merge"
-                                        ? "merged"
-                                        : "open"
-                                    }
                                   />
                                 </label>
                               </>

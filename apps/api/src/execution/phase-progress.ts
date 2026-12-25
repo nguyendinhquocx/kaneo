@@ -21,13 +21,19 @@ import {
   taskRunTable,
   taskTable,
 } from "../database/schema";
-import { enqueueNotificationEvent } from "./outbox";
 import {
   agentHiddenNotFound,
   isCommentEffectivelyAgentHidden,
   isTaskEffectivelyAgentHidden,
 } from "../task/agent-hidden-visibility";
-import { reconcilePhaseProjections } from "./phase-projection";
+import { enqueueNotificationEvent } from "./outbox";
+import {
+  discoverPhaseProjectionSet,
+  lockPreparedProjectionRows,
+  lockProjectionProjectsAndTasks,
+  ProjectionGateError,
+  reconcilePhaseProjections,
+} from "./phase-projection";
 import {
   type CanonicalPhaseInput,
   canonicalSha256,
@@ -311,6 +317,35 @@ type PhaseIdempotencyInput = {
   requestHash: string;
 };
 
+async function getPhaseIdempotencyReplay(
+  executor: ReadExecutor,
+  { userId, runId, requestKey, requestHash }: Omit<PhaseIdempotencyInput, "tx">,
+): Promise<Record<string, unknown> | null> {
+  const [record] = await executor
+    .select()
+    .from(executionIdempotencyTable)
+    .where(
+      and(
+        eq(executionIdempotencyTable.operation, PHASE_IDEMPOTENCY_OPERATION),
+        eq(executionIdempotencyTable.requestKey, requestKey),
+      ),
+    )
+    .limit(1);
+  if (!record) return null;
+  if (
+    record.userId !== userId ||
+    record.runId !== runId ||
+    record.requestHash !== requestHash
+  ) {
+    throw phaseError(
+      409,
+      "Idempotency-Key was already used with a different request",
+    );
+  }
+  const response = record.response as Record<string, unknown>;
+  return response && Object.keys(response).length > 0 ? response : null;
+}
+
 async function reservePhaseIdempotency({
   tx,
   userId,
@@ -336,36 +371,14 @@ async function reservePhaseIdempotency({
     })
     .returning({ id: executionIdempotencyTable.id });
   if (reserved) return { replay: null };
-  const [record] = await tx
-    .select()
-    .from(executionIdempotencyTable)
-    .where(
-      and(
-        eq(executionIdempotencyTable.operation, PHASE_IDEMPOTENCY_OPERATION),
-        eq(executionIdempotencyTable.requestKey, requestKey),
-      ),
-    )
-    .limit(1);
-  if (!record) {
-    throw phaseError(409, "Idempotency-Key reservation was not available");
-  }
-  if (
-    record.userId !== userId ||
-    record.runId !== runId ||
-    record.requestHash !== requestHash
-  ) {
-    throw phaseError(
-      409,
-      "Idempotency-Key was already used with a different request",
-    );
-  }
-  // Crash between reserve and save: an empty stored response is treated as
-  // not-yet-reserved and re-executed in this request — never replayed as {}.
-  const response = record.response as Record<string, unknown>;
-  if (!response || Object.keys(response).length === 0) {
-    return { replay: null };
-  }
-  return { replay: response };
+  return {
+    replay: await getPhaseIdempotencyReplay(tx, {
+      userId,
+      runId,
+      requestKey,
+      requestHash,
+    }),
+  };
 }
 
 async function savePhaseIdempotency({
@@ -448,23 +461,6 @@ async function lockMappingCards(executor: ReadExecutor, fullTaskId: string) {
     .from(executionPhaseCardTable)
     .where(eq(executionPhaseCardTable.fullTaskId, fullTaskId))
     .orderBy(asc(executionPhaseCardTable.ordinal));
-}
-
-async function lockChildProjections(
-  tx: WriteExecutor,
-  fullTaskId: string,
-  phaseId: string,
-) {
-  return tx
-    .select()
-    .from(executionPhaseProjectionTable)
-    .where(
-      and(
-        eq(executionPhaseProjectionTable.fullTaskId, fullTaskId),
-        eq(executionPhaseProjectionTable.phaseId, phaseId),
-      ),
-    )
-    .for("update");
 }
 
 // --- projection outbox writers --------------------------------------------
@@ -772,401 +768,425 @@ async function executePhaseMutation(
     checkpointId: input.checkpointId,
   });
 
-  return db.transaction(async (tx) => {
-    const { replay } = await reservePhaseIdempotency({
-      tx,
-      userId,
-      runId,
-      requestKey,
-      requestHash,
-    });
-    if (replay) return replay;
+  const idempotencyInput = { userId, runId, requestKey, requestHash };
+  const earlyReplay = await getPhaseIdempotencyReplay(db, idempotencyInput);
+  if (earlyReplay) return earlyReplay;
 
-    const fence = await assertPhaseFence(tx, {
-      taskId,
-      runId,
-      userId,
-      leaseEpoch: input.leaseEpoch,
-      leaseToken: input.leaseToken,
-    });
+  let lastDrifted = 0;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const discovery = await discoverPhaseProjectionSet(taskId);
+    const transactionResult = await db.transaction(async (tx) => {
+      const preparation = await lockProjectionProjectsAndTasks(tx, discovery);
+      if (preparation.drifted > 0 || preparation.projectFenceChanged) {
+        return { kind: "drift" as const, drifted: preparation.drifted };
+      }
 
-    // Lock order: FULL task -> run -> ledger rows by ordinal -> phase row
-    // (within the locked ledger set) -> child projections.
-    await lockFullTask(tx, taskId);
-    const run = await lockRunForPhase(tx, runId, taskId);
-    const ledger = await lockLedger(tx, taskId);
-    const cards = await lockMappingCards(tx, taskId);
-    const titles = await childTitleMap(tx, cards);
-    const card = cards.find((entry) => entry.phaseId === phaseId);
-    const phase = ledger.find((entry) => entry.phaseId === phaseId);
-    if (!card || !phase) {
-      throw phaseError(404, "Phase not found for this FULL run");
-    }
-    await lockChildProjections(tx, taskId, phaseId);
+      const run = await lockRunForPhase(tx, runId, taskId);
+      const ledger = await lockLedger(tx, taskId);
+      const locked = await lockPreparedProjectionRows(tx, preparation);
+      if (locked.drifted > 0 || locked.projectFenceChanged) {
+        return { kind: "drift" as const, drifted: locked.drifted };
+      }
+      const cards = locked.mappingRows;
+      const titles = await childTitleMap(tx, cards);
+      const card = cards.find((entry) => entry.phaseId === phaseId);
+      const phase = ledger.find((entry) => entry.phaseId === phaseId);
+      if (!card || !phase) {
+        throw phaseError(404, "Phase not found for this FULL run");
+      }
 
-    if (
-      expectedRevision !== undefined &&
-      expectedRevision !== run.runRevision
-    ) {
-      throw phaseError(409, "stale_fence: run revision drifted");
-    }
+      // Recheck after every lock class and before the reservation INSERT.
+      const replay = await getPhaseIdempotencyReplay(tx, idempotencyInput);
+      if (replay) return { kind: "result" as const, response: replay };
 
-    const now = new Date();
-
-    if (action === "begin") {
-      if (phase.state === "done") {
-        throw phaseError(409, "phase_progress_invalid: phase already done");
-      }
-      if (phase.state === "in_progress") {
-        if (phase.runId === runId) {
-          // Same-row recovery: refresh epoch/audit, no state change, still
-          // idempotent through the stored response.
-          await tx
-            .update(executionPhaseProgressTable)
-            .set({
-              leaseEpoch: fence.leaseEpoch,
-              branchName: run.branchName,
-              updatedAt: now,
-            })
-            .where(eq(executionPhaseProgressTable.id, phase.id));
-          const response = {
-            phaseId,
-            state: "in_progress",
-            ordinal: phase.ordinal,
-            ledgerVersion: phase.ledgerVersion,
-            noop: true,
-          };
-          await savePhaseIdempotency({
-            tx,
-            userId,
-            runId,
-            requestKey,
-            requestHash,
-            response,
-          });
-          return response;
-        }
-        throw phaseError(
-          409,
-          "phase_progress_active_elsewhere: phase is in_progress under another run",
-        );
-      }
-      const predecessors = ledger.filter(
-        (entry) =>
-          entry.ordinal < phase.ordinal &&
-          cards.find((card_) => card_.phaseId === entry.phaseId)?.required,
-      );
-      const unmet = predecessors.filter((entry) => entry.state !== "done");
-      if (unmet.length > 0) {
-        throw phaseError(
-          409,
-          `phase_progress_predecessor: required predecessors not done: ${unmet
-            .map((entry) => entry.phaseId)
-            .join(", ")}`,
-        );
-      }
-      const active = ledger.find(
-        (entry) => entry.state === "in_progress" && entry.phaseId !== phaseId,
-      );
-      if (active) {
-        throw phaseError(
-          409,
-          `phase_progress_one_active: phase ${active.phaseId} is still in_progress`,
-        );
-      }
-      const nextVersion = phase.ledgerVersion + 1;
-      await tx
-        .update(executionPhaseProgressTable)
-        .set({
-          state: "in_progress",
-          runId,
-          parentRunId: run.parentRunId ?? phase.parentRunId,
-          leaseEpoch: fence.leaseEpoch,
-          branchName: run.branchName,
-          baseSha: run.baseSha,
-          failureKind: null,
-          reason: null,
-          ledgerVersion: nextVersion,
-          updatedAt: now,
-        })
-        .where(eq(executionPhaseProgressTable.id, phase.id));
-      await enqueuePhaseProjections(tx, {
-        fullTaskId: taskId,
-        phaseId,
-        childTaskId: card.childTaskId,
-        ledgerVersion: nextVersion,
-        columnSlug: "in-progress",
-        marker: "⭕ DOING",
-        title: cardTitle(titles, phaseId),
-      });
-      // SPEC-kaneo-r10c-description-guard-v0-1 (Fix 3): apply the outbox
-      // inline so the card moves in the same transaction as the ledger.
-      // Per-row failures are absorbed by reconcile (display_pending); they
-      // never roll the ledger back and the parent reconcile route remains
-      // the bounded repair path.
-      let displayPending = false;
-      try {
-        displayPending = (
-          await reconcilePhaseProjections({ fullTaskId: taskId, executor: tx })
-        ).displayPending;
-      } catch {
-        displayPending = true;
-      }
-      const response = {
-        phaseId,
-        state: "in_progress",
-        ordinal: phase.ordinal,
-        ledgerVersion: nextVersion,
-        noop: false,
-        displayPending,
-      };
-      await savePhaseIdempotency({
-        tx,
-        userId,
-        runId,
-        requestKey,
-        requestHash,
-        response,
-      });
-      return response;
-    }
-
-    if (action === "complete") {
-      const checkpointId = input.checkpointId as string;
-      if (phase.state !== "in_progress") {
-        throw phaseError(
-          409,
-          `phase_progress_invalid: complete requires in_progress, got ${phase.state}`,
-        );
-      }
-      if (phase.runId && phase.runId !== runId) {
-        throw phaseError(
-          409,
-          "phase_progress_invalid: phase is claimed by a different run",
-        );
-      }
-      const [checkpoint] = await tx
-        .select()
-        .from(taskRunCheckpointTable)
-        .where(eq(taskRunCheckpointTable.id, checkpointId))
-        .limit(1);
-      if (
-        !checkpoint ||
-        checkpoint.runId !== runId ||
-        checkpoint.taskId !== taskId
-      ) {
-        throw phaseError(404, "Checkpoint not found for this run");
-      }
-      // Exact phase/spec/map proof; legacy (nullable) fields never qualify.
-      if (checkpoint.phaseId !== phaseId) {
-        throw phaseError(409, "phase_checkpoint_mismatch: wrong phase");
-      }
-      if (
-        checkpoint.specSha256 !== card.specSha256 ||
-        checkpoint.sourcePhaseMapSha256 !== card.sourcePhaseMapSha256
-      ) {
-        throw phaseError(
-          409,
-          "phase_checkpoint_mismatch: spec or source phase map hash mismatch",
-        );
-      }
-      if (!checkpoint.receiptHash) {
-        throw phaseError(
-          409,
-          "phase_checkpoint_mismatch: missing receipt hash",
-        );
-      }
-      // Epoch lineage: an older epoch is fine when it belongs to this run and
-      // is not in the future; a different run or a future epoch never proves.
-      if (checkpoint.leaseEpoch > fence.leaseEpoch) {
-        throw phaseError(
-          409,
-          "phase_checkpoint_mismatch: checkpoint epoch is in the future",
-        );
-      }
-      // Branch lineage: ledger branch must still be this run's branch.
-      if (phase.branchName && phase.branchName !== run.branchName) {
-        throw phaseError(
-          409,
-          "phase_checkpoint_mismatch: phase branch drifted from the run branch",
-        );
-      }
-      // Ancestry: base must continue the previously proven phase commit chain
-      // (or the run base for the first proven phase).
-      const provenCommits = ledger
-        .filter(
-          (entry) =>
-            entry.ordinal < phase.ordinal &&
-            entry.state === "done" &&
-            entry.commitSha,
-        )
-        .map((entry) => entry.commitSha as string);
-      const expectedBase =
-        provenCommits.length > 0
-          ? provenCommits[provenCommits.length - 1]
-          : run.baseSha;
-      if (
-        expectedBase &&
-        checkpoint.baseSha &&
-        checkpoint.baseSha.toLowerCase() !== expectedBase.toLowerCase()
-      ) {
-        throw phaseError(
-          409,
-          "phase_checkpoint_mismatch: checkpoint base does not continue the proven ancestry",
-        );
-      }
-      const nextVersion = phase.ledgerVersion + 1;
-      await tx
-        .update(executionPhaseProgressTable)
-        .set({
-          state: "done",
-          runId,
-          leaseEpoch: fence.leaseEpoch,
-          checkpointId,
-          commitSha: checkpoint.commitSha,
-          branchName: run.branchName,
-          baseSha: checkpoint.baseSha ?? phase.baseSha,
-          failureKind: null,
-          reason: null,
-          ledgerVersion: nextVersion,
-          updatedAt: now,
-        })
-        .where(eq(executionPhaseProgressTable.id, phase.id));
-      await enqueuePhaseProjections(tx, {
-        fullTaskId: taskId,
-        phaseId,
-        childTaskId: card.childTaskId,
-        ledgerVersion: nextVersion,
-        columnSlug: "done",
-        marker: "✅ DONE",
-        title: cardTitle(titles, phaseId),
-        commitSha: checkpoint.commitSha,
-        checkpointId,
-      });
-      // Fix 3 (see begin action): inline projection apply per transition.
-      let displayPending = false;
-      try {
-        displayPending = (
-          await reconcilePhaseProjections({ fullTaskId: taskId, executor: tx })
-        ).displayPending;
-      } catch {
-        displayPending = true;
-      }
-      const response = {
-        phaseId,
-        state: "done",
-        ordinal: phase.ordinal,
-        ledgerVersion: nextVersion,
-        checkpointId,
-        displayPending,
-      };
-      await savePhaseIdempotency({
-        tx,
-        userId,
-        runId,
-        requestKey,
-        requestHash,
-        response,
-      });
-      return response;
-    }
-
-    // action === "block": atomic phase blocked + run blocked_* + evidence +
-    // outbox + lease inactive via CAS — one transaction, all or nothing.
-    if (phase.state !== "in_progress" || phase.runId !== runId) {
-      throw phaseError(
-        409,
-        "phase_progress_invalid: only the active in_progress phase of this run can block",
-      );
-    }
-    const runState = mapFailureKindToRunState(normalizedBlockKind as string);
-    const nextVersion = phase.ledgerVersion + 1;
-    await tx
-      .update(executionPhaseProgressTable)
-      .set({
-        state: "blocked",
-        runId,
-        leaseEpoch: fence.leaseEpoch,
-        failureKind: normalizedBlockKind as string,
-        reason: reason ?? null,
-        ledgerVersion: nextVersion,
-        updatedAt: now,
-      })
-      .where(eq(executionPhaseProgressTable.id, phase.id));
-    const [blockedRun] = await tx
-      .update(taskRunTable)
-      .set({
-        state: runState,
-        leaseActive: false,
-        blocker: reason ?? null,
-        failureKind: normalizedBlockKind as string,
-        retryAt: retryAt ?? run.retryAt,
-        manualRecoveryRequired: true,
-        runRevision: sql`${taskRunTable.runRevision} + 1`,
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(taskRunTable.id, runId),
-          eq(taskRunTable.leaseEpoch, fence.leaseEpoch),
-          eq(taskRunTable.leaseTokenHash, hashLeaseToken(input.leaseToken)),
-          eq(taskRunTable.leaseActive, true),
-          ...(expectedRevision === undefined
-            ? []
-            : [eq(taskRunTable.runRevision, expectedRevision)]),
-        ),
-      )
-      .returning();
-    if (!blockedRun) {
-      throw phaseError(409, "stale_fence: lease changed before block");
-    }
-    await tx.insert(taskRunEvidenceTable).values({
-      runId,
-      agentPrincipalId: fence.principal.id,
-      kind: "phase_block",
-      payload: {
-        phaseId,
-        failureKind: normalizedBlockKind,
-        runState,
-        reason: reason ?? null,
-        retryAt: retryAt ? retryAt.toISOString() : null,
-      },
-    });
-    await enqueueNotificationEvent(tx, {
-      taskId,
-      runId,
-      kind:
-        runState === "blocked_quota"
-          ? "blocked_quota"
-          : runState === "blocked_input" || runState === "blocked_clarification"
-            ? "needs_input"
-            : "failed",
-      payload: {
+      const fence = await assertPhaseFence(tx, {
         taskId,
         runId,
+        userId,
+        leaseEpoch: input.leaseEpoch,
+        leaseToken: input.leaseToken,
+      });
+      if (
+        expectedRevision !== undefined &&
+        expectedRevision !== run.runRevision
+      ) {
+        throw phaseError(409, "stale_fence: run revision drifted");
+      }
+      const reservation = await reservePhaseIdempotency({
+        tx,
+        ...idempotencyInput,
+      });
+      if (reservation.replay) {
+        return { kind: "result" as const, response: reservation.replay };
+      }
+
+      const now = new Date();
+
+      if (action === "begin") {
+        if (phase.state === "done") {
+          throw phaseError(409, "phase_progress_invalid: phase already done");
+        }
+        if (phase.state === "in_progress") {
+          if (phase.runId === runId) {
+            // Same-row recovery: refresh epoch/audit, no state change, still
+            // idempotent through the stored response.
+            await tx
+              .update(executionPhaseProgressTable)
+              .set({
+                leaseEpoch: fence.leaseEpoch,
+                branchName: run.branchName,
+                updatedAt: now,
+              })
+              .where(eq(executionPhaseProgressTable.id, phase.id));
+            const response = {
+              phaseId,
+              state: "in_progress",
+              ordinal: phase.ordinal,
+              ledgerVersion: phase.ledgerVersion,
+              noop: true,
+            };
+            await savePhaseIdempotency({
+              tx,
+              userId,
+              runId,
+              requestKey,
+              requestHash,
+              response,
+            });
+            return { kind: "result" as const, response };
+          }
+          throw phaseError(
+            409,
+            "phase_progress_active_elsewhere: phase is in_progress under another run",
+          );
+        }
+        const predecessors = ledger.filter(
+          (entry) =>
+            entry.ordinal < phase.ordinal &&
+            cards.find((card_) => card_.phaseId === entry.phaseId)?.required,
+        );
+        const unmet = predecessors.filter((entry) => entry.state !== "done");
+        if (unmet.length > 0) {
+          throw phaseError(
+            409,
+            `phase_progress_predecessor: required predecessors not done: ${unmet
+              .map((entry) => entry.phaseId)
+              .join(", ")}`,
+          );
+        }
+        const active = ledger.find(
+          (entry) => entry.state === "in_progress" && entry.phaseId !== phaseId,
+        );
+        if (active) {
+          throw phaseError(
+            409,
+            `phase_progress_one_active: phase ${active.phaseId} is still in_progress`,
+          );
+        }
+        const nextVersion = phase.ledgerVersion + 1;
+        await tx
+          .update(executionPhaseProgressTable)
+          .set({
+            state: "in_progress",
+            runId,
+            parentRunId: run.parentRunId ?? phase.parentRunId,
+            leaseEpoch: fence.leaseEpoch,
+            branchName: run.branchName,
+            baseSha: run.baseSha,
+            failureKind: null,
+            reason: null,
+            ledgerVersion: nextVersion,
+            updatedAt: now,
+          })
+          .where(eq(executionPhaseProgressTable.id, phase.id));
+        await enqueuePhaseProjections(tx, {
+          fullTaskId: taskId,
+          phaseId,
+          childTaskId: card.childTaskId,
+          ledgerVersion: nextVersion,
+          columnSlug: "in-progress",
+          marker: "⭕ DOING",
+          title: cardTitle(titles, phaseId),
+        });
+        // Recoverable row failures are classified inside the savepoint
+        // reconciler; drift/fatal failures escape and roll back the ledger.
+        const displayPending = (
+          await reconcilePhaseProjections({
+            fullTaskId: taskId,
+            executor: tx,
+            preparation,
+            locked,
+          })
+        ).displayPending;
+        const response = {
+          phaseId,
+          state: "in_progress",
+          ordinal: phase.ordinal,
+          ledgerVersion: nextVersion,
+          noop: false,
+          displayPending,
+        };
+        await savePhaseIdempotency({
+          tx,
+          userId,
+          runId,
+          requestKey,
+          requestHash,
+          response,
+        });
+        return { kind: "result" as const, response };
+      }
+
+      if (action === "complete") {
+        const checkpointId = input.checkpointId as string;
+        if (phase.state !== "in_progress") {
+          throw phaseError(
+            409,
+            `phase_progress_invalid: complete requires in_progress, got ${phase.state}`,
+          );
+        }
+        if (phase.runId && phase.runId !== runId) {
+          throw phaseError(
+            409,
+            "phase_progress_invalid: phase is claimed by a different run",
+          );
+        }
+        const [checkpoint] = await tx
+          .select()
+          .from(taskRunCheckpointTable)
+          .where(eq(taskRunCheckpointTable.id, checkpointId))
+          .limit(1);
+        if (
+          !checkpoint ||
+          checkpoint.runId !== runId ||
+          checkpoint.taskId !== taskId
+        ) {
+          throw phaseError(404, "Checkpoint not found for this run");
+        }
+        // Exact phase/spec/map proof; legacy (nullable) fields never qualify.
+        if (checkpoint.phaseId !== phaseId) {
+          throw phaseError(409, "phase_checkpoint_mismatch: wrong phase");
+        }
+        if (
+          checkpoint.specSha256 !== card.specSha256 ||
+          checkpoint.sourcePhaseMapSha256 !== card.sourcePhaseMapSha256
+        ) {
+          throw phaseError(
+            409,
+            "phase_checkpoint_mismatch: spec or source phase map hash mismatch",
+          );
+        }
+        if (!checkpoint.receiptHash) {
+          throw phaseError(
+            409,
+            "phase_checkpoint_mismatch: missing receipt hash",
+          );
+        }
+        // Epoch lineage: an older epoch is fine when it belongs to this run and
+        // is not in the future; a different run or a future epoch never proves.
+        if (checkpoint.leaseEpoch > fence.leaseEpoch) {
+          throw phaseError(
+            409,
+            "phase_checkpoint_mismatch: checkpoint epoch is in the future",
+          );
+        }
+        // Branch lineage: ledger branch must still be this run's branch.
+        if (phase.branchName && phase.branchName !== run.branchName) {
+          throw phaseError(
+            409,
+            "phase_checkpoint_mismatch: phase branch drifted from the run branch",
+          );
+        }
+        // Ancestry: base must continue the previously proven phase commit chain
+        // (or the run base for the first proven phase).
+        const provenCommits = ledger
+          .filter(
+            (entry) =>
+              entry.ordinal < phase.ordinal &&
+              entry.state === "done" &&
+              entry.commitSha,
+          )
+          .map((entry) => entry.commitSha as string);
+        const expectedBase =
+          provenCommits.length > 0
+            ? provenCommits[provenCommits.length - 1]
+            : run.baseSha;
+        if (
+          expectedBase &&
+          checkpoint.baseSha &&
+          checkpoint.baseSha.toLowerCase() !== expectedBase.toLowerCase()
+        ) {
+          throw phaseError(
+            409,
+            "phase_checkpoint_mismatch: checkpoint base does not continue the proven ancestry",
+          );
+        }
+        const nextVersion = phase.ledgerVersion + 1;
+        await tx
+          .update(executionPhaseProgressTable)
+          .set({
+            state: "done",
+            runId,
+            leaseEpoch: fence.leaseEpoch,
+            checkpointId,
+            commitSha: checkpoint.commitSha,
+            branchName: run.branchName,
+            baseSha: checkpoint.baseSha ?? phase.baseSha,
+            failureKind: null,
+            reason: null,
+            ledgerVersion: nextVersion,
+            updatedAt: now,
+          })
+          .where(eq(executionPhaseProgressTable.id, phase.id));
+        await enqueuePhaseProjections(tx, {
+          fullTaskId: taskId,
+          phaseId,
+          childTaskId: card.childTaskId,
+          ledgerVersion: nextVersion,
+          columnSlug: "done",
+          marker: "✅ DONE",
+          title: cardTitle(titles, phaseId),
+          commitSha: checkpoint.commitSha,
+          checkpointId,
+        });
+        // Recoverable row failures are classified inside the savepoint
+        // reconciler; unclassified failures abort the transaction.
+        const displayPending = (
+          await reconcilePhaseProjections({
+            fullTaskId: taskId,
+            executor: tx,
+            preparation,
+            locked,
+          })
+        ).displayPending;
+        const response = {
+          phaseId,
+          state: "done",
+          ordinal: phase.ordinal,
+          ledgerVersion: nextVersion,
+          checkpointId,
+          displayPending,
+        };
+        await savePhaseIdempotency({
+          tx,
+          userId,
+          runId,
+          requestKey,
+          requestHash,
+          response,
+        });
+        return { kind: "result" as const, response };
+      }
+
+      // action === "block": atomic phase blocked + run blocked_* + evidence +
+      // outbox + lease inactive via CAS — one transaction, all or nothing.
+      if (phase.state !== "in_progress" || phase.runId !== runId) {
+        throw phaseError(
+          409,
+          "phase_progress_invalid: only the active in_progress phase of this run can block",
+        );
+      }
+      const runState = mapFailureKindToRunState(normalizedBlockKind as string);
+      const nextVersion = phase.ledgerVersion + 1;
+      await tx
+        .update(executionPhaseProgressTable)
+        .set({
+          state: "blocked",
+          runId,
+          leaseEpoch: fence.leaseEpoch,
+          failureKind: normalizedBlockKind as string,
+          reason: reason ?? null,
+          ledgerVersion: nextVersion,
+          updatedAt: now,
+        })
+        .where(eq(executionPhaseProgressTable.id, phase.id));
+      const [blockedRun] = await tx
+        .update(taskRunTable)
+        .set({
+          state: runState,
+          leaseActive: false,
+          blocker: reason ?? null,
+          failureKind: normalizedBlockKind as string,
+          retryAt: retryAt ?? run.retryAt,
+          manualRecoveryRequired: true,
+          runRevision: sql`${taskRunTable.runRevision} + 1`,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(taskRunTable.id, runId),
+            eq(taskRunTable.leaseEpoch, fence.leaseEpoch),
+            eq(taskRunTable.leaseTokenHash, hashLeaseToken(input.leaseToken)),
+            eq(taskRunTable.leaseActive, true),
+            ...(expectedRevision === undefined
+              ? []
+              : [eq(taskRunTable.runRevision, expectedRevision)]),
+          ),
+        )
+        .returning();
+      if (!blockedRun) {
+        throw phaseError(409, "stale_fence: lease changed before block");
+      }
+      await tx.insert(taskRunEvidenceTable).values({
+        runId,
+        agentPrincipalId: fence.principal.id,
+        kind: "phase_block",
+        payload: {
+          phaseId,
+          failureKind: normalizedBlockKind,
+          runState,
+          reason: reason ?? null,
+          retryAt: retryAt ? retryAt.toISOString() : null,
+        },
+      });
+      await enqueueNotificationEvent(tx, {
+        taskId,
+        runId,
+        kind:
+          runState === "blocked_quota"
+            ? "blocked_quota"
+            : runState === "blocked_input" ||
+                runState === "blocked_clarification"
+              ? "needs_input"
+              : "failed",
+        payload: {
+          taskId,
+          runId,
+          phaseId,
+          finalState: runState,
+          failureKind: normalizedBlockKind,
+          reason: reason ?? null,
+        },
+      });
+      const response = {
         phaseId,
-        finalState: runState,
+        state: "blocked",
+        runState,
         failureKind: normalizedBlockKind,
-        reason: reason ?? null,
-      },
+        ledgerVersion: nextVersion,
+      };
+      await savePhaseIdempotency({
+        tx,
+        userId,
+        runId,
+        requestKey,
+        requestHash,
+        response,
+      });
+      return { kind: "result" as const, response };
     });
-    const response = {
-      phaseId,
-      state: "blocked",
-      runState,
-      failureKind: normalizedBlockKind,
-      ledgerVersion: nextVersion,
-    };
-    await savePhaseIdempotency({
-      tx,
-      userId,
-      runId,
-      requestKey,
-      requestHash,
-      response,
-    });
-    return response;
-  });
+    if (transactionResult.kind === "drift") {
+      lastDrifted = transactionResult.drifted;
+      continue;
+    }
+    return transactionResult.response;
+  }
+  throw new ProjectionGateError(
+    "projection_drift",
+    `Projection discovery changed after three retries (${lastDrifted} changes)`,
+    undefined,
+    taskId,
+  );
 }
 
 function cardTitle(titles: Map<string, string>, phaseId: string): string {
@@ -1226,13 +1246,15 @@ export async function resetPhaseLedgerForReject(
   tx: WriteExecutor,
   fullTaskId: string,
   reason: string,
+  prepared: {
+    ledger: Array<typeof executionPhaseProgressTable.$inferSelect>;
+    cards: Array<typeof executionPhaseCardTable.$inferSelect>;
+  },
 ): Promise<void> {
-  const ledger = await lockLedger(tx, fullTaskId);
-  const cards = await lockMappingCards(tx, fullTaskId);
+  const { ledger, cards } = prepared;
   for (const phase of ledger) {
     const card = cards.find((entry) => entry.phaseId === phase.phaseId);
     if (!card) continue;
-    await lockChildProjections(tx, fullTaskId, phase.phaseId);
     await tx
       .update(executionPhaseProgressTable)
       .set({
@@ -1344,7 +1366,10 @@ export async function assertRelationTargetsGuard(
     }
     // SPEC-2026-12-02-kaneo-agent-hidden-context-items: hidden endpoints
     // are invisible to agent writers — generic 404, no relation writes.
-    if (input.actorIsAgent && (await isTaskEffectivelyAgentHidden(id, executor))) {
+    if (
+      input.actorIsAgent &&
+      (await isTaskEffectivelyAgentHidden(id, executor))
+    ) {
       throw agentHiddenNotFound();
     }
   }
@@ -1408,7 +1433,10 @@ export async function assertBulkTaskIdsGuard(
     // SPEC-2026-12-02-kaneo-agent-hidden-context-items: one hidden target
     // fails the whole bulk batch with a generic 404 — no partial results,
     // no ID enumeration.
-    if (input.actorIsAgent && (await isTaskEffectivelyAgentHidden(id, executor))) {
+    if (
+      input.actorIsAgent &&
+      (await isTaskEffectivelyAgentHidden(id, executor))
+    ) {
       throw agentHiddenNotFound();
     }
   }

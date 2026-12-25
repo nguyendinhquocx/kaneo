@@ -1782,6 +1782,15 @@
         "review": {
           "approvalHint": "Approval still requires the guarded review workflow and verification evidence.",
           "error": "Unable to review execution run.",
+          "commitShaRequired": "Für diesen Lauf ist kein gültiger Commit-SHA vorhanden. Die Review wurde nicht gesendet.",
+          "recoveryProgress": "Projektionen werden abgeglichen (Kette {{chain}}, Schritt {{tick}}/{{maxTicks}})…",
+          "recoveryStopped": "Die Wiederherstellung wurde sicher angehalten ({{reason}}). Aktualisiere die Aufgabe und versuche die Review erneut.",
+          "recoveryStopNetwork": "zwei mehrdeutige Netzwerkantworten",
+          "recoveryStopChains": "drei Wiederherstellungsketten",
+          "recoveryStopReviewRetries": "zwei Review-Wiederholungen",
+          "recoveryStopTicks": "zehn Abgleichschritte",
+          "recoveryStopNoProgress": "der Projektionsstatus machte keinen Fortschritt",
+          "recoveryStopDrift": "Projektionsabweichungen bestanden zwei Schritte lang",
           "hint": "This run is waiting for an independent parent decision.",
           "reasonLabel": "Rejection reason",
           "reasonPlaceholder": "Explain what must be fixed before review can continue...",
@@ -1931,7 +1940,9 @@
       "statusHintAdjust": "Wähle den Status für das Zielprojekt aus.",
       "action": "Aufgabe verschieben",
       "success": "Aufgabe erfolgreich verschoben",
-      "error": "Aufgabe konnte nicht verschoben werden"
+      "error": "Aufgabe konnte nicht verschoben werden",
+      "reorderChanged": "Diese Spalte wurde geändert. Lade das Board neu und versuche es erneut.",
+      "reorderDataUnavailable": "Die Aufgabendaten sind unvollständig. Lade das Board neu, bevor du die Aufgabe verschiebst."
     },
     "popover": {
       "assignee": {

@@ -1,10 +1,11 @@
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import db from "../../../database";
 import { labelTable, taskTable } from "../../../database/schema";
 import { publishEvent } from "../../../events";
 import { findExternalLink } from "../services/link-manager";
 import {
   findAllIntegrationsByRepo,
+  updateTaskPriority,
   updateTaskStatus,
 } from "../services/task-service";
 import {
@@ -51,16 +52,7 @@ export async function handleIssueLabeled(payload: IssueLabeledPayload) {
     const status = extractIssueStatus(issue.labels);
 
     if (priority) {
-      await db
-        .update(taskTable)
-        .set({
-          priority,
-          // Label-driven sync writes are ordinary content edits: advance the
-          // content CAS token so stale clients conflict instead of silently
-          // overwriting the synced field.
-          contentRevision: sql`${taskTable.contentRevision} + 1`,
-        })
-        .where(eq(taskTable.id, existingLink.taskId));
+      await updateTaskPriority(existingLink.taskId, priority);
     }
 
     if (status) {

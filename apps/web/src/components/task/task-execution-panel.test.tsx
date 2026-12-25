@@ -1,6 +1,13 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExecutionNotConfiguredError } from "@/fetchers/execution/get-task-runs";
+import { ReviewTaskRunError } from "@/fetchers/execution/review-task-run";
 import TaskExecutionPanel from "./task-execution-panel";
 
 const useGetTaskRuns = vi.fn();
@@ -8,6 +15,7 @@ const useGetTaskRunEvidence = vi.fn();
 const useGetExecutionAgents = vi.fn();
 const useGetExecutionManifest = vi.fn();
 const useReviewTaskRun = vi.fn();
+const reconcileMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/hooks/queries/execution/use-get-task-runs", () => ({
   default: (taskId: string, enabled: boolean) =>
@@ -25,6 +33,19 @@ vi.mock("@/hooks/queries/execution/use-get-execution-manifest", () => ({
 }));
 vi.mock("@/hooks/mutations/execution/use-review-task-run", () => ({
   default: () => useReviewTaskRun(),
+}));
+vi.mock("@/fetchers/execution/reconcile-phase-projections", () => ({
+  default: reconcileMock,
+  ReconcilePhaseProjectionsError: class ReconcilePhaseProjectionsError extends Error {
+    constructor(
+      readonly kind: "business" | "ambiguous",
+      message: string,
+      readonly status: number | null,
+      readonly rawBody: string,
+    ) {
+      super(message);
+    }
+  },
 }));
 vi.mock("@/hooks/use-workspace-permission", () => ({
   useWorkspacePermission: () => ({ canReviewExecutions: () => true }),
@@ -82,6 +103,62 @@ const manifest = {
   createdAt: "2026-08-11T00:00:00.000Z",
   updatedAt: "2026-08-11T00:00:00.000Z",
 };
+
+type PanelRun = Omit<typeof run, "commitSha"> & { commitSha: string | null };
+
+function setupPanel(
+  runRecord: PanelRun = run,
+  mutateAsync = vi.fn().mockResolvedValue(run),
+) {
+  useGetTaskRuns.mockReturnValue({
+    data: [runRecord],
+    isLoading: false,
+    isError: false,
+  });
+  useGetTaskRunEvidence.mockReturnValue({
+    data: [],
+    isLoading: false,
+    isError: false,
+  });
+  useGetExecutionAgents.mockReturnValue({ data: [] });
+  useGetExecutionManifest.mockReturnValue({ data: manifest });
+  useReviewTaskRun.mockReturnValue({ mutateAsync, isPending: false });
+  render(<TaskExecutionPanel taskId="task-1" projectId="project-1" />);
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "tasks:detail.execution.toggle",
+    }),
+  );
+  return mutateAsync;
+}
+
+function fillApprovalEvidence() {
+  fireEvent.change(
+    screen.getByLabelText("tasks:detail.execution.review.verificationProfile"),
+    { target: { value: "web" } },
+  );
+  fireEvent.change(
+    screen.getByLabelText("tasks:detail.execution.review.changedFiles"),
+    { target: { value: "apps/web/src/task.ts" } },
+  );
+  fireEvent.change(
+    screen.getByLabelText("tasks:detail.execution.review.commands"),
+    { target: { value: "pnpm test" } },
+  );
+  fireEvent.click(
+    screen.getByLabelText("tasks:detail.execution.review.diffWithinScope"),
+  );
+  fireEvent.click(
+    screen.getByLabelText("tasks:detail.execution.review.branchValid"),
+  );
+  fireEvent.click(
+    screen.getByLabelText("tasks:detail.execution.review.testsPassed"),
+  );
+}
+
+beforeEach(() => {
+  reconcileMock.mockReset();
+});
 
 afterEach(() => {
   cleanup();
@@ -220,9 +297,11 @@ describe("TaskExecutionPanel", () => {
       expect.objectContaining({
         taskId: "task-1",
         runId: "run-1",
+        idempotencyKey: expect.any(String),
         json: expect.objectContaining({
           decision: "approve",
           action: "none",
+          reviewHeadSha: run.commitSha,
           verification: expect.objectContaining({
             verificationProfile: "web",
             changedFiles: [
@@ -236,6 +315,177 @@ describe("TaskExecutionPanel", () => {
         }),
       }),
     );
+  });
+
+  it("keeps one review key and request body across projection recovery without sending client PR state", async () => {
+    const mutateAsync = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ReviewTaskRunError(
+          "projection",
+          "Projection work remains.",
+          409,
+          "{}",
+          "projection_backlog",
+          { eligible: 1, terminalFailed: 0 },
+        ),
+      )
+      .mockResolvedValueOnce(run);
+    reconcileMock.mockResolvedValue({
+      displayPending: false,
+      eligible: 0,
+      terminalFailed: 0,
+      drifted: 0,
+      applied: 1,
+      claimed: 1,
+      failed: 0,
+      rows: [],
+    });
+    setupPanel(run, mutateAsync);
+    fillApprovalEvidence();
+    fireEvent.change(
+      screen.getByLabelText("tasks:detail.execution.review.action"),
+      { target: { value: "merge" } },
+    );
+    fireEvent.change(
+      screen.getByLabelText("tasks:detail.execution.review.prStatus"),
+      { target: { value: "PASS" } },
+    );
+    fireEvent.change(
+      screen.getByLabelText("tasks:detail.execution.review.prNumber"),
+      { target: { value: "42" } },
+    );
+    fireEvent.change(
+      screen.getByLabelText("tasks:detail.execution.review.prUrl"),
+      { target: { value: "https://github.com/owner/repo/pull/42" } },
+    );
+
+    expect(
+      screen.queryByLabelText("tasks:detail.execution.review.prState"),
+    ).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "tasks:detail.execution.review.approve",
+      }),
+    );
+
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(2));
+    const firstRequest = mutateAsync.mock.calls[0]?.[0];
+    const replayRequest = mutateAsync.mock.calls[1]?.[0];
+    expect(firstRequest?.idempotencyKey).toEqual(replayRequest?.idempotencyKey);
+    expect(firstRequest?.json).toEqual(replayRequest?.json);
+    expect(firstRequest?.json).toMatchObject({
+      reviewHeadSha: run.commitSha,
+      prResult: {
+        status: "PASS",
+        operation: "merge",
+        prNumber: 42,
+        prUrl: "https://github.com/owner/repo/pull/42",
+      },
+    });
+    expect(firstRequest?.json?.prResult).not.toHaveProperty("prState");
+    expect(firstRequest?.json?.prResult).not.toHaveProperty("mergeCommitSha");
+    expect(reconcileMock).toHaveBeenCalledWith({
+      taskId: "task-1",
+      resetFailed: false,
+      excludeReset: [],
+    });
+  });
+
+  it("fails closed without sending review when the run has no valid commit SHA", () => {
+    const mutateAsync = setupPanel({ ...run, commitSha: null });
+    fireEvent.change(
+      screen.getByLabelText("tasks:detail.execution.review.reasonLabel"),
+      { target: { value: "Please fix the failing test." } },
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "tasks:detail.execution.review.reject",
+      }),
+    );
+
+    expect(mutateAsync).not.toHaveBeenCalled();
+    expect(
+      screen.getByText("tasks:detail.execution.review.commitShaRequired"),
+    ).toBeVisible();
+  });
+
+  it("stops after two consecutive projection ticks without progress", async () => {
+    const mutateAsync = vi
+      .fn()
+      .mockRejectedValue(
+        new ReviewTaskRunError(
+          "projection",
+          "Projection work remains.",
+          409,
+          "{}",
+          "projection_backlog",
+          { eligible: 1, terminalFailed: 0 },
+        ),
+      );
+    reconcileMock.mockResolvedValue({
+      displayPending: true,
+      eligible: 1,
+      terminalFailed: 0,
+      drifted: 0,
+      applied: 0,
+      claimed: 0,
+      failed: 0,
+      rows: [],
+    });
+    setupPanel(run, mutateAsync);
+    fillApprovalEvidence();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "tasks:detail.execution.review.approve",
+      }),
+    );
+
+    await waitFor(() => expect(reconcileMock).toHaveBeenCalledTimes(2));
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByText("tasks:detail.execution.review.recoveryStopped"),
+    ).toBeVisible();
+  });
+
+  it("stops on the third projection 409 before starting another recovery chain", async () => {
+    const projectionError = () =>
+      new ReviewTaskRunError(
+        "projection",
+        "Projection work remains.",
+        409,
+        "{}",
+        "projection_backlog",
+        { eligible: 1, terminalFailed: 0 },
+      );
+    const mutateAsync = vi
+      .fn()
+      .mockRejectedValueOnce(projectionError())
+      .mockRejectedValueOnce(projectionError())
+      .mockRejectedValueOnce(projectionError());
+    reconcileMock.mockResolvedValue({
+      displayPending: false,
+      eligible: 0,
+      terminalFailed: 0,
+      drifted: 0,
+      applied: 1,
+      claimed: 1,
+      failed: 0,
+      rows: [],
+    });
+    setupPanel(run, mutateAsync);
+    fillApprovalEvidence();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "tasks:detail.execution.review.approve",
+      }),
+    );
+
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(3));
+    expect(reconcileMock).toHaveBeenCalledTimes(2);
+    expect(
+      screen.getByText("tasks:detail.execution.review.recoveryStopped"),
+    ).toBeVisible();
   });
 
   it("surfaces worker and evidence query failures instead of hiding them", () => {

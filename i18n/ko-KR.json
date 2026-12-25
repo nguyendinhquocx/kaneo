@@ -1782,6 +1782,15 @@
         "review": {
           "approvalHint": "Approval still requires the guarded review workflow and verification evidence.",
           "error": "Unable to review execution run.",
+          "commitShaRequired": "이 실행에는 유효한 commit SHA가 없습니다. 리뷰를 보내지 않았습니다.",
+          "recoveryProgress": "프로젝션 동기화 중 (체인 {{chain}}, 단계 {{tick}}/{{maxTicks}})…",
+          "recoveryStopped": "복구를 안전하게 중단했습니다 ({{reason}}). 작업을 새로고침하고 다시 시도하세요.",
+          "recoveryStopNetwork": "모호한 네트워크 응답 두 번",
+          "recoveryStopChains": "복구 체인 세 개",
+          "recoveryStopReviewRetries": "리뷰 재시도 두 번",
+          "recoveryStopTicks": "조정 작업 열 번",
+          "recoveryStopNoProgress": "프로젝션 상태가 더 이상 진행되지 않음",
+          "recoveryStopDrift": "프로젝션 불일치가 두 단계 동안 지속됨",
           "hint": "This run is waiting for an independent parent decision.",
           "reasonLabel": "Rejection reason",
           "reasonPlaceholder": "Explain what must be fixed before review can continue...",
@@ -1931,7 +1940,9 @@
       "statusHintAdjust": "대상 프로젝트에서 사용할 상태를 선택하세요.",
       "action": "작업 이동",
       "success": "작업이 이동되었습니다",
-      "error": "작업 이동에 실패했습니다"
+      "error": "작업 이동에 실패했습니다",
+      "reorderChanged": "이 열이 변경되었습니다. 보드를 새로고침한 후 다시 시도하세요.",
+      "reorderDataUnavailable": "작업 데이터가 완전하지 않습니다. 이동하기 전에 보드를 새로고침하세요."
     },
     "popover": {
       "assignee": {

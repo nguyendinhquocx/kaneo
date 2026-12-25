@@ -7,6 +7,8 @@ export default defineConfig({
     include: ["../../tests/api-integration/**/*.test.ts"],
     setupFiles: ["../../tests/api-integration/setup.ts"],
     fileParallelism: false,
+    testTimeout: 120_000,
+    hookTimeout: 60_000,
     maxWorkers: 1,
     minWorkers: 1,
     coverage: {

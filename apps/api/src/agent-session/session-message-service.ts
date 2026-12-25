@@ -10,7 +10,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, lte, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
-import { extractAssetIds } from "../storage/cleanup-assets";
+import { publishEvent } from "../events";
+import {
+  assertContentAssetReferencesAvailable,
+  extractAssetIds,
+} from "../storage/cleanup-assets";
 import { isTaskEffectivelyAgentHidden } from "../task/agent-hidden-visibility";
 import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
 import {
@@ -22,21 +26,17 @@ import {
   AGENT_ACTOR_EVENT_KEY,
   AGENT_ACTOR_VERSION,
   AGENT_SESSION_SOURCE,
+  type AgentActor,
   clampSessionTitle,
   parseTrustedAgentActor,
-  type AgentActor,
 } from "./agent-actor";
-import { publishEvent } from "../events";
-import { assertContentAssetReferencesAvailable } from "../storage/cleanup-assets";
+import { findActiveBindingForTask } from "./binding-service";
 import {
-  findActiveBindingForTask,
-} from "./binding-service";
-import {
+  type DelegationCapabilityContext,
   lockCapabilityGrant,
   lockDelegationSessionIdentity,
   STALE_DELEGATION_CODE,
   subtreeTaskIds,
-  type DelegationCapabilityContext,
 } from "./delegation-service";
 
 const MESSAGE_TTL_MS = 24 * 60 * 60_000;
@@ -66,10 +66,7 @@ export function presentSessionMessageReceipt(row: MessageRow) {
   };
 }
 
-async function loadTaskContext(
-  tx: MessageTransaction,
-  taskId: string,
-) {
+async function loadTaskContext(tx: MessageTransaction, taskId: string) {
   const [task] = await tx
     .select({
       id: schema.taskTable.id,
@@ -103,7 +100,10 @@ async function validateMentionRecipient(
     senderSessionId?: string | null;
   },
 ) {
-  if (input.senderSessionId && input.recipientSessionId === input.senderSessionId) {
+  if (
+    input.senderSessionId &&
+    input.recipientSessionId === input.senderSessionId
+  ) {
     throw new HTTPException(400, {
       message: "cannot mention the sending session",
     });
@@ -253,7 +253,9 @@ export async function enqueueSessionMentions(
       })
       .returning();
     if (!row) {
-      throw new HTTPException(500, { message: "Failed to enqueue session message" });
+      throw new HTTPException(500, {
+        message: "Failed to enqueue session message",
+      });
     }
     rows.push(row);
   }
@@ -307,7 +309,8 @@ async function transitionExpiredForRecipient(
 
 function boundContent(content: string): { text: string; truncated: boolean } {
   const bytes = Buffer.from(content, "utf8");
-  if (bytes.length <= MAX_PAYLOAD_BYTES) return { text: content, truncated: false };
+  if (bytes.length <= MAX_PAYLOAD_BYTES)
+    return { text: content, truncated: false };
   let end = MAX_PAYLOAD_BYTES;
   while (end > 0 && ((bytes[end] ?? 0) & 0xc0) === 0x80) end -= 1;
   return { text: bytes.subarray(0, end).toString("utf8"), truncated: true };
@@ -322,7 +325,10 @@ async function claimOnce(input: {
   // Peek (no lock) to learn the task project before taking scope locks.
   const now = new Date();
   const [preview] = await db
-    .select({ id: schema.agentSessionMessageTable.id, taskId: schema.agentSessionMessageTable.taskId })
+    .select({
+      id: schema.agentSessionMessageTable.id,
+      taskId: schema.agentSessionMessageTable.taskId,
+    })
     .from(schema.agentSessionMessageTable)
     .where(
       and(
@@ -427,7 +433,9 @@ async function claimOnce(input: {
       const [currentGrant] = await tx
         .select()
         .from(schema.agentDelegationGrantTable)
-        .where(eq(schema.agentDelegationGrantTable.id, input.delegation.grantId))
+        .where(
+          eq(schema.agentDelegationGrantTable.id, input.delegation.grantId),
+        )
         .for("update")
         .limit(1);
       const nowForGrant = new Date();
@@ -447,10 +455,7 @@ async function claimOnce(input: {
         .select()
         .from(schema.agentSessionBindingTable)
         .where(
-          eq(
-            schema.agentSessionBindingTable.id,
-            currentGrant.parentBindingId,
-          ),
+          eq(schema.agentSessionBindingTable.id, currentGrant.parentBindingId),
         )
         .for("update")
         .limit(1);
@@ -467,7 +472,10 @@ async function claimOnce(input: {
         input.delegation.rootTaskId,
         input.delegation.projectId,
       );
-      if (!assigned.has(row.taskId) && row.taskId !== input.delegation.parentTaskId) {
+      if (
+        !assigned.has(row.taskId) &&
+        row.taskId !== input.delegation.parentTaskId
+      ) {
         // Row-specific denial: terminalize instead of throwing, or this
         // queued head blocks every later attempt (Terra wake audit).
         await markStale();
@@ -480,7 +488,10 @@ async function claimOnce(input: {
         .from(schema.agentDelegationGrantTable)
         .where(
           and(
-            eq(schema.agentDelegationGrantTable.claimedSessionId, input.sessionId),
+            eq(
+              schema.agentDelegationGrantTable.claimedSessionId,
+              input.sessionId,
+            ),
             sql`status IN ('active', 'ready_for_review')`,
           ),
         )
@@ -612,13 +623,16 @@ export async function claimNextSessionMessage(input: {
   apiKey?: { id?: string; permissions?: PermissionMap | null };
   delegation?: DelegationCapabilityContext;
 }) {
-  const deadline = Date.now() + Math.min(Math.max(input.waitMs ?? 0, 0), 25_000);
+  const deadline =
+    Date.now() + Math.min(Math.max(input.waitMs ?? 0, 0), 25_000);
   let drained = 0;
   for (;;) {
-    const result = await db.transaction(async (tx) => {
-      await lockDelegationSessionIdentity(tx, input.sessionId);
-      await transitionExpiredForRecipient(tx, input.sessionId, new Date());
-    }).then(() => claimOnce(input));
+    const result = await db
+      .transaction(async (tx) => {
+        await lockDelegationSessionIdentity(tx, input.sessionId);
+        await transitionExpiredForRecipient(tx, input.sessionId, new Date());
+      })
+      .then(() => claimOnce(input));
     if (result === "staled") {
       // A row was terminalized; keep draining EXISTING rows in this same
       // request regardless of the wait deadline (the deadline bounds
@@ -684,7 +698,9 @@ export async function resendSessionMessage(input: {
 }) {
   const key = input.resendActionKey.trim();
   if (!key || key.length > 128) {
-    throw new HTTPException(400, { message: "resendActionKey must be 1-128 characters" });
+    throw new HTTPException(400, {
+      message: "resendActionKey must be 1-128 characters",
+    });
   }
   const now = new Date();
   return db.transaction(async (tx) => {
@@ -715,7 +731,10 @@ export async function resendSessionMessage(input: {
           tx,
         );
       }
-      return { duplicate: true, receipt: presentSessionMessageReceipt(existingByKey) };
+      return {
+        duplicate: true,
+        receipt: presentSessionMessageReceipt(existingByKey),
+      };
     }
 
     const [comment] = await tx
@@ -768,7 +787,9 @@ export async function resendSessionMessage(input: {
       )
       .orderBy(desc(schema.agentSessionMessageTable.createdAt));
     if (priors.length === 0) {
-      throw new HTTPException(404, { message: "no prior session message attempt" });
+      throw new HTTPException(404, {
+        message: "no prior session message attempt",
+      });
     }
     const latest = priors[0]!;
     await transitionExpiredForRecipient(tx, input.recipientSessionId, now);
@@ -829,9 +850,10 @@ export async function resendSessionMessage(input: {
       recipientSessionId: input.recipientSessionId,
       senderSessionId: input.senderSessionId,
     });
-    const sourceBinding = await findActiveBindingForTask(lockedComment.taskId, tx).catch(
-      () => null,
-    );
+    const sourceBinding = await findActiveBindingForTask(
+      lockedComment.taskId,
+      tx,
+    ).catch(() => null);
     const [row] = await tx
       .insert(schema.agentSessionMessageTable)
       .values({
@@ -846,12 +868,17 @@ export async function resendSessionMessage(input: {
         sourceBindingId: sourceBinding?.id ?? null,
         sourceBindingGeneration: sourceBinding?.bindingGeneration ?? null,
         commentUpdatedAt: lockedComment.updatedAt,
-        commentContentHash: hashSessionMessageContent(lockedComment.content ?? ""),
+        commentContentHash: hashSessionMessageContent(
+          lockedComment.content ?? "",
+        ),
         state: "queued",
         expiresAt: new Date(now.getTime() + MESSAGE_TTL_MS),
       })
       .returning();
-    if (!row) throw new HTTPException(500, { message: "Failed to resend session message" });
+    if (!row)
+      throw new HTTPException(500, {
+        message: "Failed to resend session message",
+      });
     return { duplicate: false, receipt: presentSessionMessageReceipt(row) };
   });
 }
@@ -889,7 +916,9 @@ export async function getSessionMessageReceiptHistory(input: {
     input.apiKey &&
     !apiKeySatisfiesPermissions(input.apiKey, { task: ["read"] })
   ) {
-    throw new HTTPException(403, { message: "credential scope does not allow task read" });
+    throw new HTTPException(403, {
+      message: "credential scope does not allow task read",
+    });
   }
   const rows = await db
     .select({
@@ -953,8 +982,12 @@ export async function createDelegatedSessionComment(
   }
   const mentionIds = input.mentionSessionIds ?? [];
   const created = await db.transaction(async (tx) => {
-    const grant = await lockCapabilityGrant(tx, ctx);
-    const assigned = await subtreeTaskIds(tx, grant.rootTaskId, grant.projectId);
+    const grant = await lockCapabilityGrant(tx, ctx, [input.taskId]);
+    const assigned = await subtreeTaskIds(
+      tx,
+      grant.rootTaskId,
+      grant.projectId,
+    );
     if (input.taskId !== grant.parentTaskId && !assigned.has(input.taskId)) {
       throw new HTTPException(409, { message: STALE_DELEGATION_CODE });
     }
@@ -962,7 +995,6 @@ export async function createDelegatedSessionComment(
       .select()
       .from(schema.taskTable)
       .where(eq(schema.taskTable.id, input.taskId))
-      .for("update")
       .limit(1);
     if (!task) throw new HTTPException(404, { message: "Not found" });
     if (await isTaskEffectivelyAgentHidden(input.taskId, tx)) {
@@ -992,16 +1024,19 @@ export async function createDelegatedSessionComment(
               "clientActionKey was already used with a different payload",
           });
         }
-        const existingReceipts =
-          await listSessionMessageReceiptsForComment(
-            tx,
-            existing.id,
-            input.clientActionKey,
-          );
+        const existingReceipts = await listSessionMessageReceiptsForComment(
+          tx,
+          existing.id,
+          input.clientActionKey,
+        );
         return { row: existing, receipts: existingReceipts, inserted: false };
       }
     }
-    await assertContentAssetReferencesAvailable(content, { taskId: input.taskId }, tx);
+    await assertContentAssetReferencesAvailable(
+      content,
+      { taskId: input.taskId },
+      tx,
+    );
     const [principal] = await tx
       .select({ hostId: schema.agentPrincipalTable.hostId })
       .from(schema.agentPrincipalTable)
@@ -1057,7 +1092,8 @@ export async function createDelegatedSessionComment(
         },
       })
       .returning();
-    if (!row) throw new HTTPException(500, { message: "Failed to create comment" });
+    if (!row)
+      throw new HTTPException(500, { message: "Failed to create comment" });
     const referencedIds = [...extractAssetIds(content)];
     if (referencedIds.length > 0) {
       await tx

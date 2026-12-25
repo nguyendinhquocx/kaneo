@@ -1,11 +1,7 @@
 import { client } from "@kaneo/libs";
+import type { TaskReorderRequest } from "@/lib/task-reorder";
 
-
-export type ReorderTaskDelta = {
-  id: string;
-  status: string;
-  position: number;
-};
+export type ReorderTaskDelta = TaskReorderRequest["tasks"][number];
 
 export type ReorderProjectTasksResult = {
   updated: Array<{
@@ -21,29 +17,28 @@ export type ReorderProjectTasksResult = {
  * one PATCH per changed card, so a populated lane no longer bursts the
  * Postgres connection pool or serializes the next drag behind pending writes.
  */
+export class TaskReorderHttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly rawBody: string,
+  ) {
+    super(rawBody || `API error ${status}`);
+    this.name = "TaskReorderHttpError";
+  }
+}
+
 export default async function reorderProjectTasksBatch(
   projectId: string,
-  tasks: ReorderTaskDelta[],
+  request: TaskReorderRequest,
 ): Promise<ReorderProjectTasksResult> {
   const response = await client.task.reorder[":projectId"].$put({
     param: { projectId },
-    json: { tasks },
+    json: request,
   });
 
   if (!response.ok) {
-    let message: string;
-    try {
-      const json = await response.json();
-      message =
-        (json as { message?: string; error?: string }).message ||
-        (json as { error?: string }).error ||
-        JSON.stringify(json);
-    } catch {
-      message =
-        (await response.text().catch(() => "")) ||
-        `API error ${response.status}`;
-    }
-    throw new Error(message);
+    const rawBody = await response.text().catch(() => "");
+    throw new TaskReorderHttpError(response.status, rawBody);
   }
 
   return response.json();

@@ -527,7 +527,7 @@ describe("API integration: binding-scope lock under concurrent writes", () => {
           expectedParentContentRevision: 1,
         }),
       });
-      await waitForSqlLockWaiter("FOR KEY SHARE", await moverPid.promise);
+      await waitForSqlLockWaiter("FOR UPDATE", await moverPid.promise);
       releaseMover.resolve();
       await mover;
       const response = await relationRequest;
@@ -825,10 +825,7 @@ describe("API integration: binding-scope lock under concurrent writes", () => {
           }),
         },
       );
-      await waitForSqlLockWaiter(
-        "pg_advisory_xact_lock",
-        await detach.blockerPid,
-      );
+      await waitForSqlLockWaiter("FOR UPDATE", await detach.blockerPid);
       detach.release();
       await detach.transaction;
       const response = await request;

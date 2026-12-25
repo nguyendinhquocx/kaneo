@@ -6904,6 +6904,33 @@
 										},
 										"error": {
 											"type": "string"
+										},
+										"commitShaRequired": {
+											"type": "string"
+										},
+										"recoveryProgress": {
+											"type": "string"
+										},
+										"recoveryStopped": {
+											"type": "string"
+										},
+										"recoveryStopNetwork": {
+											"type": "string"
+										},
+										"recoveryStopChains": {
+											"type": "string"
+										},
+										"recoveryStopReviewRetries": {
+											"type": "string"
+										},
+										"recoveryStopTicks": {
+											"type": "string"
+										},
+										"recoveryStopNoProgress": {
+											"type": "string"
+										},
+										"recoveryStopDrift": {
+											"type": "string"
 										}
 									},
 									"required": [
@@ -6938,7 +6965,16 @@
 										"reject",
 										"approved",
 										"rejected",
-										"error"
+										"error",
+										"commitShaRequired",
+										"recoveryProgress",
+										"recoveryStopped",
+										"recoveryStopNetwork",
+										"recoveryStopChains",
+										"recoveryStopReviewRetries",
+										"recoveryStopTicks",
+										"recoveryStopNoProgress",
+										"recoveryStopDrift"
 									]
 								},
 								"toggle": {
@@ -7743,6 +7779,12 @@
 						},
 						"error": {
 							"type": "string"
+						},
+						"reorderChanged": {
+							"type": "string"
+						},
+						"reorderDataUnavailable": {
+							"type": "string"
 						}
 					},
 					"required": [
@@ -7754,7 +7796,9 @@
 						"statusHintAdjust",
 						"action",
 						"success",
-						"error"
+						"error",
+						"reorderChanged",
+						"reorderDataUnavailable"
 					]
 				},
 				"popover": {

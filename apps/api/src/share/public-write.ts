@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, max } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db, { schema } from "../database";
+import { assertFinalTaskStatusGate } from "../execution/finalization-gate";
 import { isProjectAgentControlled } from "../project/controllers/public-project-dto";
 import {
   assertContentAssetReferencesAvailable,
@@ -72,7 +73,11 @@ export async function publicMoveTask(
   const moved = await db.transaction(async (tx) => {
     await lockProjectTaskLanes(tx, [link.resourceId]);
     const [targetColumn] = await tx
-      .select({ id: schema.columnTable.id })
+      .select({
+        id: schema.columnTable.id,
+        slug: schema.columnTable.slug,
+        isFinal: schema.columnTable.isFinal,
+      })
       .from(schema.columnTable)
       .where(
         and(
@@ -90,6 +95,7 @@ export async function publicMoveTask(
       .select({
         id: schema.taskTable.id,
         status: schema.taskTable.status,
+        columnId: schema.taskTable.columnId,
         position: schema.taskTable.position,
         contentRevision: schema.taskTable.contentRevision,
       })
@@ -105,6 +111,11 @@ export async function publicMoveTask(
     const movingTask = laneTasks.find((row) => row.id === task.id);
     if (!movingTask) throw new HTTPException(404, { message: "Not found" });
     await assertTaskContentRevision(tx, task.id, body.expectedContentRevision);
+    await assertFinalTaskStatusGate(tx, {
+      taskId: task.id,
+      status: body.status,
+      isFinalColumn: targetColumn.isFinal,
+    });
 
     const ordered = [...laneTasks].sort((left, right) => {
       if (left.position === null && right.position !== null) return 1;
@@ -131,9 +142,13 @@ export async function publicMoveTask(
 
     if (task.status !== body.status) {
       for (const [position, row] of sourceTasks.entries()) {
+        if (row.position === position) continue;
         await tx
           .update(schema.taskTable)
-          .set({ position })
+          .set({
+            position,
+            contentRevision: row.contentRevision + 1,
+          })
           .where(
             and(
               eq(schema.taskTable.id, row.id),
@@ -143,15 +158,20 @@ export async function publicMoveTask(
       }
     }
     for (const [position, row] of destinationTasks.entries()) {
+      if (
+        row.status === body.status &&
+        row.columnId === targetColumn.id &&
+        row.position === position
+      ) {
+        continue;
+      }
       await tx
         .update(schema.taskTable)
         .set({
           status: body.status,
           columnId: targetColumn.id,
           position,
-          ...(row.id === task.id
-            ? { contentRevision: movingTask.contentRevision + 1 }
-            : {}),
+          contentRevision: row.contentRevision + 1,
         })
         .where(
           and(
@@ -232,7 +252,9 @@ export async function publicCreateTask(
       )
       .limit(1);
     if (!column) {
-      throw new HTTPException(400, { message: "Invalid task status" });
+      throw new HTTPException(409, {
+        message: "Task status column changed while acquiring project lock",
+      });
     }
     const [maxPositionResult] = await tx
       .select({ maxPosition: max(schema.taskTable.position) })
@@ -359,11 +381,7 @@ export async function publicUpdateTask(
   }
 
   const [updated] = await db.transaction(async (tx) => {
-    if (updates.status !== undefined) {
-      await lockProjectTaskLanes(tx, [link.resourceId]);
-    } else {
-      await lockBindingProjectScope(tx, [link.resourceId]);
-    }
+    await lockProjectTaskLanes(tx, [link.resourceId]);
     const currentLink = await lockCurrentShareLinkForWrite(tx, link, "edit");
     const [lockedTask] = await tx
       .select()

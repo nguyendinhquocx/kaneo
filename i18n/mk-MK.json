@@ -1782,6 +1782,15 @@
         "review": {
           "approvalHint": "Approval still requires the guarded review workflow and verification evidence.",
           "error": "Unable to review execution run.",
+          "commitShaRequired": "Овој run нема важечки commit SHA. Review не беше испратен.",
+          "recoveryProgress": "Се усогласуваат проекциите (ланец {{chain}}, чекор {{tick}}/{{maxTicks}})…",
+          "recoveryStopped": "Обновувањето е безбедно запрено ({{reason}}). Освежи ја задачата и обиди се повторно.",
+          "recoveryStopNetwork": "две двосмислени мрежни одговори",
+          "recoveryStopChains": "три ланци за обновување",
+          "recoveryStopReviewRetries": "две повторни review обиди",
+          "recoveryStopTicks": "десет чекори за усогласување",
+          "recoveryStopNoProgress": "состојбата на проекцијата престана да напредува",
+          "recoveryStopDrift": "отстапувањето на проекцијата траеше два чекора",
           "hint": "This run is waiting for an independent parent decision.",
           "reasonLabel": "Rejection reason",
           "reasonPlaceholder": "Explain what must be fixed before review can continue...",
@@ -1931,7 +1940,9 @@
       "statusHintAdjust": "Избери статус што ќе се користи во целниот проект.",
       "action": "Премести задача",
       "success": "Задачата е успешно преместена",
-      "error": "Неуспешно преместување на задача"
+      "error": "Неуспешно преместување на задача",
+      "reorderChanged": "Колоната е променета. Освежи ја таблата и обиди се повторно.",
+      "reorderDataUnavailable": "Податоците за задачата се нецелосни. Освежи ја таблата пред да ја преместиш."
     },
     "popover": {
       "assignee": {

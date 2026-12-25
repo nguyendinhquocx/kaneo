@@ -10,6 +10,7 @@ import {
 } from "../../task/agent-hidden-visibility";
 import { assertTaskContentRevision } from "../../task/content-revision";
 import { lockBindingProjectScope } from "../../task/lock-binding-project-scope";
+import { lockProjectTaskLanes } from "../../task/lock-project-task-lanes";
 
 async function deleteTaskRelation(
   id: string,
@@ -63,6 +64,7 @@ async function deleteTaskRelation(
         throw new HTTPException(404, { message: "Task not found" });
       }
       const projectIds = [task.projectId, targetTask.projectId];
+      await lockProjectTaskLanes(tx, projectIds);
       await lockBindingProjectScope(tx, projectIds);
       const lockedTasks = new Map<string, typeof taskTable.$inferSelect>();
       for (const taskId of [rel.sourceTaskId, rel.targetTaskId].sort()) {

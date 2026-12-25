@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TaskReorderHttpError } from "@/fetchers/task/reorder-project-tasks";
 import { useGetTasks } from "@/hooks/queries/task/use-get-tasks";
 import {
   reorderProjectTasks,
@@ -22,6 +23,14 @@ const { getTasksMock, reorderBatch, toastError } = vi.hoisted(() => ({
 vi.mock("@/fetchers/task/get-tasks", () => ({ default: getTasksMock }));
 vi.mock("@/fetchers/task/reorder-project-tasks", () => ({
   default: reorderBatch,
+  TaskReorderHttpError: class TaskReorderHttpError extends Error {
+    constructor(
+      readonly status: number,
+      readonly rawBody: string,
+    ) {
+      super(rawBody);
+    }
+  },
 }));
 vi.mock("@/components/share/share-capability", () => ({
   getShareCapability: () => null,
@@ -43,6 +52,7 @@ function task(id: string, position: number): ProjectBoardTask {
     startDate: null,
     dueDate: null,
     position,
+    contentRevision: position + 1,
     createdAt: "2026-10-28T00:00:00.000Z",
     userId: null,
     assigneeId: null,
@@ -173,14 +183,36 @@ describe("useReorderProjectTasks", () => {
       ).toEqual([["a", "c"], ["b"]]);
     });
     expect(reorderBatch).toHaveBeenCalledTimes(1);
-    expect(reorderBatch).toHaveBeenCalledWith(
-      "project-1",
-      changedTasks.map((task) => ({
-        id: task.id,
-        status: task.status,
-        position: task.position ?? 0,
-      })),
-    );
+    expect(reorderBatch).toHaveBeenCalledWith("project-1", {
+      snapshot: [
+        {
+          slug: "todo",
+          isFinal: false,
+          cards: [
+            { id: "a", position: 0, expectedContentRevision: 1 },
+            { id: "b", position: 1, expectedContentRevision: 2 },
+            { id: "c", position: 2, expectedContentRevision: 3 },
+          ],
+        },
+        { slug: "doing", isFinal: false, cards: [] },
+      ],
+      tasks: [
+        {
+          id: "c",
+          status: "todo",
+          position: 1,
+          expectedContentRevision: 3,
+          expectedSourceStatus: "todo",
+        },
+        {
+          id: "b",
+          status: "doing",
+          position: 0,
+          expectedContentRevision: 2,
+          expectedSourceStatus: "todo",
+        },
+      ],
+    });
 
     await act(async () => {
       resolveBatch();
@@ -410,6 +442,96 @@ describe("useReorderProjectTasks", () => {
     expect(ids(plain)).toEqual([["a", "c"], ["b"]]);
     expect(ids(assigned)).toEqual([["a", "c"], ["b"]]);
     expect(assigned.columns[1].tasks[0].agentAssignment?.title).toBe("agent-b");
+  });
+
+  it("guards missing revision and position synchronously before optimistic cache writes", async () => {
+    for (const missingField of ["contentRevision", "position"] as const) {
+      const previous = makeProject();
+      const incomplete = {
+        ...previous,
+        columns: previous.columns.map((column) =>
+          column.slug === "todo"
+            ? {
+                ...column,
+                tasks: column.tasks.map((row, index) =>
+                  index === 0 ? { ...row, [missingField]: undefined } : row,
+                ),
+              }
+            : column,
+        ),
+      } as unknown as ProjectWithTasks;
+      queryClient.setQueryData(["tasks", previous.id], incomplete);
+      const originalCache = getProjectFromCache(queryClient, [
+        "tasks",
+        previous.id,
+      ]);
+      const intent = getMoveIntent(incomplete);
+      const { changedTasks } = reorderProjectTasks(incomplete, intent);
+      const { result, unmount } = renderHook(
+        () => useReorderProjectTasks(previous.id),
+        { wrapper: createWrapper(queryClient) },
+      );
+
+      await expect(
+        result.current.mutateAsync({
+          projectId: previous.id,
+          taskId: "b",
+          intent,
+          changedTasks,
+        }),
+      ).rejects.toThrow("tasks:move.reorderDataUnavailable");
+      expect(getProjectFromCache(queryClient, ["tasks", previous.id])).toEqual(
+        originalCache,
+      );
+      expect(reorderBatch).not.toHaveBeenCalled();
+      unmount();
+      queryClient.clear();
+      queryClient = new QueryClient({
+        defaultOptions: {
+          queries: { retry: false },
+          mutations: { retry: false },
+        },
+      });
+      reorderBatch.mockReset();
+      toastError.mockReset();
+    }
+  });
+
+  it("uses a distinct stale-lane toast on 409 and preserves the real 400 server message", async () => {
+    const previous = makeProject();
+    queryClient.setQueryData(["tasks", previous.id], previous);
+    const intent = getMoveIntent(previous);
+    const { changedTasks } = reorderProjectTasks(previous, intent);
+    const { result } = renderHook(() => useReorderProjectTasks(previous.id), {
+      wrapper: createWrapper(queryClient),
+    });
+
+    reorderBatch.mockRejectedValueOnce(new TaskReorderHttpError(409, "stale"));
+    await expect(
+      result.current.mutateAsync({
+        projectId: previous.id,
+        taskId: "b",
+        intent,
+        changedTasks,
+      }),
+    ).rejects.toThrow("stale");
+    expect(toastError).toHaveBeenLastCalledWith("tasks:move.reorderChanged");
+    expect(
+      ids(getProjectFromCache(queryClient, ["tasks", previous.id])),
+    ).toEqual([["a", "b", "c"], []]);
+
+    reorderBatch.mockRejectedValueOnce(
+      new TaskReorderHttpError(400, '{"message":"Snapshot is malformed"}'),
+    );
+    await expect(
+      result.current.mutateAsync({
+        projectId: previous.id,
+        taskId: "b",
+        intent,
+        changedTasks,
+      }),
+    ).rejects.toThrow("Snapshot is malformed");
+    expect(toastError).toHaveBeenLastCalledWith("Snapshot is malformed");
   });
 
   it("rolls back every query variant and reports an error if any write fails", async () => {

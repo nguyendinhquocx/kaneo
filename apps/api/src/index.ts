@@ -19,10 +19,8 @@ import {
 } from "hono-openapi";
 import * as v from "valibot";
 import activity from "./activity";
-import {
-  isCommentEffectivelyAgentHidden,
-  isTaskEffectivelyAgentHidden,
-} from "./task/agent-hidden-visibility";
+import agentSessionRoutes from "./agent-session";
+import { enforceDelegatedGuards } from "./agent-session/delegation-auth";
 import contentAsset from "./asset/content-upload";
 import { auth } from "./auth";
 import column from "./column";
@@ -37,6 +35,11 @@ import embeddedIntegration from "./embedded-integration";
 import { eventContext } from "./events";
 import execution from "./execution";
 import { getExecutionMetrics, seedExecutionFlags } from "./execution/gates";
+import {
+  getProjectionSnapshot,
+  ProjectionGateError,
+  type ProjectionSnapshot,
+} from "./execution/phase-projection";
 import externalLink from "./external-link";
 import genericWebhookIntegration from "./generic-webhook-integration";
 import giteaIntegration, { handleGiteaWebhookRoute } from "./gitea-integration";
@@ -48,8 +51,6 @@ import getInstanceStatus from "./instance/controllers/get-instance-status";
 import invitation from "./invitation";
 import label from "./label";
 import mcpRoutes, { mcpWellKnownRoutes } from "./mcp";
-import agentSessionRoutes from "./agent-session";
-import { enforceDelegatedGuards } from "./agent-session/delegation-auth";
 import { migrateColumns } from "./migrations/column-migration";
 import notification from "./notification";
 import notificationPreferences from "./notification-preferences";
@@ -66,6 +67,10 @@ import slackIntegration from "./slack-integration";
 import { buildAssetResponse } from "./storage/asset-response";
 import { getPrivateObject } from "./storage/s3";
 import task from "./task";
+import {
+  isCommentEffectivelyAgentHidden,
+  isTaskEffectivelyAgentHidden,
+} from "./task/agent-hidden-visibility";
 import taskRelation from "./task-relation";
 import telegramIntegration from "./telegram-integration";
 import timeEntry from "./time-entry";
@@ -77,7 +82,6 @@ import { getInvitationDetails } from "./utils/check-registration-allowed";
 import { migrateApiKeyReferenceId } from "./utils/migrate-apikey-reference-id";
 import { migrateNotificationPreferencesSchema } from "./utils/migrate-notification-preferences-schema";
 import { migrateSessionColumn } from "./utils/migrate-session-column";
-import { assertUserWorkspacePermission } from "./utils/require-workspace-permission";
 import { migrateWorkspaceUserEmail } from "./utils/migrate-workspace-user-email";
 import {
   dedupeOperationIds,
@@ -91,6 +95,7 @@ import {
   normalizeNullableSchemasForOpenApi30,
   normalizeOrganizationAuthOperations,
 } from "./utils/openapi-spec";
+import { assertUserWorkspacePermission } from "./utils/require-workspace-permission";
 import { seedDefaultWorkspaceRoles } from "./utils/seed-default-workspace-roles";
 import { validateWorkspaceAccess } from "./utils/validate-workspace-access";
 import workflowRule from "./workflow-rule";
@@ -146,7 +151,44 @@ type ApiVariables = {
 export function createApp() {
   const app = new Hono<AppVariables>();
 
-  app.onError((err, c) => {
+  app.onError(async (err, c) => {
+    if (err instanceof ProjectionGateError) {
+      const response: {
+        code: string;
+        message: string;
+        snapshot?: ProjectionSnapshot;
+      } = { code: err.code, message: err.message };
+      if (err.snapshot) response.snapshot = err.snapshot;
+      else if (err.fullTaskId) {
+        response.snapshot = await getProjectionSnapshot(err.fullTaskId);
+      }
+      return c.json(response, 409);
+    }
+    if (
+      err instanceof HTTPException &&
+      "code" in err &&
+      (err as HTTPException & { code?: unknown }).code ===
+        "review_receipt_unavailable"
+    ) {
+      return c.json(
+        {
+          code: "review_receipt_unavailable",
+          message: err.message,
+        },
+        err.status,
+      );
+    }
+    if (
+      err instanceof HTTPException &&
+      "code" in err &&
+      (err as HTTPException & { code?: unknown }).code ===
+        "review_receipt_invalid"
+    ) {
+      return c.json(
+        { code: "review_receipt_invalid", message: err.message },
+        err.status,
+      );
+    }
     if (err instanceof HTTPException) {
       // expected errors (401/404/...) are not reported; real failures are
       if (err.status >= 500) {
@@ -322,7 +364,8 @@ export function createApp() {
         // current access.
         if (apiKeyId) {
           if (
-            (asset.taskId && (await isTaskEffectivelyAgentHidden(asset.taskId))) ||
+            (asset.taskId &&
+              (await isTaskEffectivelyAgentHidden(asset.taskId))) ||
             (asset.activityId &&
               (await isCommentEffectivelyAgentHidden(asset.activityId)))
           ) {
@@ -619,7 +662,9 @@ export function createApp() {
 
       // SPEC-2026-12-06 T2: delegated capabilities never ride WebSockets.
       if (c.get("authMode") === "delegated") {
-        throw new HTTPException(403, { message: "delegated scope forbids this operation" });
+        throw new HTTPException(403, {
+          message: "delegated scope forbids this operation",
+        });
       }
       const userId = c.get("userId");
       let conn: ReturnType<typeof addUserConnection> | null = null;
@@ -673,7 +718,9 @@ export function createApp() {
       }
 
       if (c.get("authMode") === "delegated") {
-        throw new HTTPException(403, { message: "delegated scope forbids this operation" });
+        throw new HTTPException(403, {
+          message: "delegated scope forbids this operation",
+        });
       }
       const userId = c.get("userId");
 

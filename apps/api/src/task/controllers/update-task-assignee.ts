@@ -3,8 +3,9 @@ import { HTTPException } from "hono/http-exception";
 import db from "../../database";
 import { projectTable, taskTable, userTable } from "../../database/schema";
 import { publishEvent } from "../../events";
-import { assertTaskAssigneeInWorkspace } from "../validate-task-assignee";
 import { assertTaskContentRevision } from "../content-revision";
+import { lockProjectTaskLanes } from "../lock-project-task-lanes";
+import { assertTaskAssigneeInWorkspace } from "../validate-task-assignee";
 
 async function updateTaskAssignee({
   id,
@@ -17,7 +18,14 @@ async function updateTaskAssignee({
   currentUserId: string;
   expectedContentRevision: number;
 }) {
+  const [snapshot] = await db
+    .select({ projectId: taskTable.projectId })
+    .from(taskTable)
+    .where(eq(taskTable.id, id))
+    .limit(1);
+  if (!snapshot) throw new HTTPException(404, { message: "Task not found" });
   const { existingTask, updatedTask } = await db.transaction(async (tx) => {
+    await lockProjectTaskLanes(tx, [snapshot.projectId]);
     const [existingTask] = await tx
       .select()
       .from(taskTable)
@@ -25,8 +33,8 @@ async function updateTaskAssignee({
       .limit(1)
       .for("update");
 
-    if (!existingTask) {
-      throw new HTTPException(404, { message: "Task not found" });
+    if (!existingTask || existingTask.projectId !== snapshot.projectId) {
+      throw new HTTPException(409, { message: "Task project changed; reload" });
     }
 
     await assertTaskContentRevision(tx, id, expectedContentRevision);

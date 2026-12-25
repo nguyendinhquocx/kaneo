@@ -1,10 +1,16 @@
-import { eq, inArray } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { eq, inArray, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import db, { schema } from "../../apps/api/src/database";
+import db, {
+  getDatabase,
+  getDatabasePool,
+  schema,
+} from "../../apps/api/src/database";
+import { enqueueNotificationEvent } from "../../apps/api/src/execution/outbox";
 import {
-  enqueueNotificationEvent,
-} from "../../apps/api/src/execution/outbox";
-import { stableHash } from "../../apps/api/src/execution/validation";
+  occurrenceKey,
+  stableHash,
+} from "../../apps/api/src/execution/validation";
 import { createApp } from "../../apps/api/src/index";
 import { handleExecutionRunUpdated } from "../../apps/api/src/plugins/telegram/events";
 import { mockAuthenticatedSession } from "./helpers/auth";
@@ -13,6 +19,176 @@ import {
   createProjectFixture,
   createWorkspaceMember,
 } from "./helpers/fixtures";
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+type ScheduleTestTransaction = Parameters<
+  Parameters<typeof db.transaction>[0]
+>[0];
+
+async function transactionBackendPid(tx: ScheduleTestTransaction) {
+  const result = await tx.execute(sql`select pg_backend_pid()::int as pid`);
+  const rows = (result as { rows?: Array<{ pid: number }> }).rows ?? [];
+  if (!rows[0]) throw new Error("Could not read transaction PID");
+  return Number(rows[0].pid);
+}
+
+async function waitForSqlLockWaiterCount(blockerPid: number, expected: number) {
+  const pool = getDatabasePool();
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const result = await pool.query<{ pid: number }>(
+      `SELECT waiter.pid
+       FROM pg_stat_activity AS waiter
+       WHERE waiter.wait_event_type = 'Lock'
+         AND $1::int = ANY(pg_blocking_pids(waiter.pid))
+       ORDER BY waiter.query_start`,
+      [blockerPid],
+    );
+    if (result.rows.length >= expected) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`Postgres did not report ${expected} lock waiters`);
+}
+
+async function withProjectLockBarrier(
+  fixture: Awaited<ReturnType<typeof createScheduleFixture>>,
+  first: () => Promise<Response>,
+  second: () => Promise<Response>,
+) {
+  const blockerReady = deferred<number>();
+  const releaseProject = deferred();
+  const blocker = db.transaction(async (tx) => {
+    await tx
+      .select({ id: schema.projectTable.id })
+      .from(schema.projectTable)
+      .where(eq(schema.projectTable.id, fixture.project.id))
+      .for("update");
+    blockerReady.resolve(await transactionBackendPid(tx));
+    await releaseProject.promise;
+  });
+  const blockerPid = await blockerReady.promise;
+  const responses: Promise<Response>[] = [];
+  try {
+    const firstPromise = first();
+    responses.push(firstPromise);
+    await waitForSqlLockWaiterCount(blockerPid, 1);
+    releaseProject.resolve();
+    const firstResponse = await firstPromise;
+    const secondPromise = second();
+    responses.push(secondPromise);
+    const secondResponse = await secondPromise;
+    return [firstResponse, secondResponse];
+  } finally {
+    releaseProject.resolve();
+    await blocker;
+    await Promise.allSettled(responses);
+  }
+}
+
+async function waitForTotalSqlLockWaiters(
+  blockerPid: number,
+  expected: number,
+) {
+  const pool = getDatabasePool();
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const result = await pool.query<{ count: number }>(
+      `SELECT count(*)::int AS count
+       FROM pg_stat_activity AS waiter
+       WHERE waiter.wait_event_type = 'Lock'
+         AND waiter.pid <> $1::int`,
+      [blockerPid],
+    );
+    if (Number(result.rows[0]?.count ?? 0) >= expected) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`Postgres did not report ${expected} total lock waiters`);
+}
+
+async function withConcurrentProjectLockRace(
+  fixture: Awaited<ReturnType<typeof createScheduleFixture>>,
+  first: () => Promise<Response>,
+  second: () => Promise<Response>,
+) {
+  const blockerReady = deferred<number>();
+  const releaseProject = deferred();
+  const blocker = db.transaction(async (tx) => {
+    await tx
+      .select({ id: schema.projectTable.id })
+      .from(schema.projectTable)
+      .where(eq(schema.projectTable.id, fixture.project.id))
+      .for("update");
+    blockerReady.resolve(await transactionBackendPid(tx));
+    await releaseProject.promise;
+  });
+  const blockerPid = await blockerReady.promise;
+  const responses: Promise<Response>[] = [];
+  try {
+    const firstPromise = first();
+    responses.push(firstPromise);
+    await waitForSqlLockWaiterCount(blockerPid, 1);
+    const secondPromise = second();
+    responses.push(secondPromise);
+    await waitForTotalSqlLockWaiters(blockerPid, 2);
+    releaseProject.resolve();
+    return await Promise.all(responses);
+  } finally {
+    releaseProject.resolve();
+    await blocker;
+    await Promise.allSettled(responses);
+  }
+}
+
+async function waitForAnySqlLockWaiter(blockerPid: number) {
+  const pool = getDatabasePool();
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const result = await pool.query<{ pid: number }>(
+      `SELECT waiter.pid
+       FROM pg_stat_activity AS waiter
+       WHERE waiter.wait_event_type = 'Lock'
+         AND $1::int = ANY(pg_blocking_pids(waiter.pid))
+       ORDER BY waiter.query_start`,
+      [blockerPid],
+    );
+    if (result.rows.length > 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(
+    `Postgres did not report a lock waiter for PID ${blockerPid}`,
+  );
+}
+
+async function waitForSqlLockWaiter(blockerPid: number) {
+  const pool = getDatabasePool();
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    const result = await pool.query<{ pid: number; query: string }>(
+      `SELECT waiter.pid, waiter.query
+       FROM pg_stat_activity AS waiter
+       WHERE wait_event_type = 'Lock'
+         AND query ILIKE '%FOR UPDATE%'
+         AND $1::int = ANY(pg_blocking_pids(waiter.pid))
+       ORDER BY waiter.query_start
+       LIMIT 1`,
+      [blockerPid],
+    );
+    if (result.rows[0]) {
+      return { pid: Number(result.rows[0].pid), query: result.rows[0].query };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(
+    `Postgres did not report a FOR UPDATE waiter for PID ${blockerPid}`,
+  );
+}
 
 const WORKER_SCOPES = [
   "agent:read",
@@ -25,6 +201,7 @@ const WORKER_SCOPES = [
 async function createScheduleFixture(options?: {
   taskStatus?: string;
   hostId?: string;
+  runtimeId?: string;
   preferredModel?: string | null;
   allowedModels?: string[];
 }) {
@@ -48,7 +225,10 @@ async function createScheduleFixture(options?: {
         laptop_only: false,
       }),
       status: options?.taskStatus ?? "ready",
-      executionState: options?.taskStatus === "ready" || options?.taskStatus === undefined ? "ready" : options?.taskStatus,
+      executionState:
+        options?.taskStatus === "ready" || options?.taskStatus === undefined
+          ? "ready"
+          : options?.taskStatus,
       columnId: columns.todo.id,
       priority: "medium",
       number: 1,
@@ -68,7 +248,7 @@ async function createScheduleFixture(options?: {
     .insert(schema.agentPrincipalTable)
     .values({
       userId: member.user.id,
-      runtimeId: "pi-prodesk",
+      runtimeId: options?.runtimeId ?? "pi-prodesk",
       hostId: options?.hostId ?? "prodesk-home",
       scopes: WORKER_SCOPES,
     })
@@ -89,7 +269,103 @@ async function createScheduleFixture(options?: {
 
   mockAuthenticatedSession(member.user);
   const { app } = createApp();
-  return { app, member, project, task, principal };
+  return { app, member, project, task, principal, columns };
+}
+
+type ScheduleWriterPath = "fresh" | "pending" | "existing";
+type ScheduleWriterOrdering = "mutation-first" | "writer-first";
+
+const scheduleWriterMatrix = [
+  { path: "fresh", ordering: "mutation-first" },
+  { path: "fresh", ordering: "writer-first" },
+  { path: "pending", ordering: "mutation-first" },
+  { path: "pending", ordering: "writer-first" },
+  { path: "existing", ordering: "mutation-first" },
+  { path: "existing", ordering: "writer-first" },
+] as const satisfies Array<{
+  path: ScheduleWriterPath;
+  ordering: ScheduleWriterOrdering;
+}>;
+
+const scheduleConcurrentMatrix = [
+  { path: "fresh", mutation: "isFinal" },
+  { path: "pending", mutation: "isFinal" },
+  { path: "existing", mutation: "isFinal" },
+  { path: "fresh", mutation: "delete" },
+  { path: "pending", mutation: "delete" },
+  { path: "existing", mutation: "delete" },
+] as const satisfies Array<{
+  path: ScheduleWriterPath;
+  mutation: "isFinal" | "delete";
+}>;
+
+async function dispatchSchedule(
+  fixture: Awaited<ReturnType<typeof createScheduleFixture>>,
+  scheduleId: string,
+) {
+  return fixture.app.request(
+    `/api/execution/schedules/${scheduleId}/dispatch`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        scope: ["apps/api/src/execution/service.ts"],
+        agentPrincipalId: fixture.principal.id,
+      }),
+    },
+  );
+}
+
+async function createScheduleWriterPath(path: ScheduleWriterPath) {
+  const fixture = await createScheduleFixture();
+  const created = await createSchedule(
+    fixture.app,
+    fixture.task.id,
+    {},
+    `v34-schedule-writer-${path}`,
+  );
+  if (created.status !== 201) {
+    throw new Error(
+      `Failed to create ${path} schedule fixture: ${created.status}`,
+    );
+  }
+  const scheduleId = ((await created.json()) as { id: string }).id;
+
+  if (path !== "fresh") {
+    const prime = await dispatchSchedule(fixture, scheduleId);
+    if (prime.status !== 200) {
+      throw new Error(`Failed to prime ${path} schedule path: ${prime.status}`);
+    }
+    const [currentTask] = await db
+      .select({ contentRevision: schema.taskTable.contentRevision })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.id, fixture.task.id));
+    if (!currentTask) throw new Error("schedule task missing after priming");
+    await db
+      .update(schema.taskTable)
+      .set({
+        status: "ready",
+        columnId: fixture.columns.todo.id,
+        contentRevision: currentTask.contentRevision + 1,
+      })
+      .where(eq(schema.taskTable.id, fixture.task.id));
+
+    if (path === "pending") {
+      await db
+        .update(schema.executionScheduleOccurrenceTable)
+        .set({
+          state: "claimed",
+          runId: null,
+          claimedBy: `dispatcher:${fixture.principal.id}`,
+          claimedAt: new Date(),
+        })
+        .where(
+          eq(schema.executionScheduleOccurrenceTable.scheduleId, scheduleId),
+        );
+    }
+  }
+
+  return { fixture, scheduleId };
 }
 
 async function createSchedule(
@@ -338,6 +614,337 @@ describe("API integration: execution schedules (T6)", () => {
     );
     expect(due.status).toBe(200);
     expect(await due.json()).toEqual([]);
+  });
+
+  it.each(scheduleWriterMatrix)(
+    "keeps the $path schedule writer out of a final lane when $ordering",
+    async ({ path, ordering }) => {
+      const { fixture, scheduleId } = await createScheduleWriterPath(path);
+      const updateFinal = () =>
+        fixture.app.request(`/api/column/${fixture.columns.inProgress.id}`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ isFinal: true }),
+        });
+      const dispatch = () => dispatchSchedule(fixture, scheduleId);
+      const [firstResponse, secondResponse] = await withProjectLockBarrier(
+        fixture,
+        ordering === "mutation-first" ? updateFinal : dispatch,
+        ordering === "mutation-first" ? dispatch : updateFinal,
+      );
+      const finalUpdate =
+        ordering === "mutation-first" ? firstResponse : secondResponse;
+      const writerResponse =
+        ordering === "mutation-first" ? secondResponse : firstResponse;
+      expect(finalUpdate.status).toBe(
+        ordering === "mutation-first" ? 200 : 409,
+      );
+      expect(writerResponse.status).toBe(200);
+
+      const [storedTask] = await db
+        .select({
+          status: schema.taskTable.status,
+          columnId: schema.taskTable.columnId,
+          contentRevision: schema.taskTable.contentRevision,
+        })
+        .from(schema.taskTable)
+        .where(eq(schema.taskTable.id, fixture.task.id));
+      if (!storedTask) throw new Error("schedule task missing after writer");
+      if (ordering === "mutation-first") {
+        expect(storedTask).toMatchObject({
+          status: "ready",
+          columnId: fixture.columns.todo.id,
+        });
+      } else {
+        expect(storedTask).toMatchObject({
+          status: "in-progress",
+          columnId: fixture.columns.inProgress.id,
+        });
+      }
+
+      const [occurrence] = await db
+        .select()
+        .from(schema.executionScheduleOccurrenceTable)
+        .where(
+          eq(schema.executionScheduleOccurrenceTable.scheduleId, scheduleId),
+        );
+      expect(occurrence?.state).toBe("dispatched");
+      expect(occurrence?.runId).toBeTruthy();
+      const [run] = await db
+        .select({ state: schema.taskRunTable.state })
+        .from(schema.taskRunTable)
+        .where(eq(schema.taskRunTable.id, occurrence?.runId ?? ""));
+      expect(run?.state).toBe("in_progress");
+    },
+  );
+
+  it.each(scheduleWriterMatrix)(
+    "keeps the $path schedule writer safe when in-progress column deletion is $ordering",
+    async ({ path, ordering }) => {
+      const { fixture, scheduleId } = await createScheduleWriterPath(path);
+      const deleteColumn = () =>
+        fixture.app.request(`/api/column/${fixture.columns.inProgress.id}`, {
+          method: "DELETE",
+        });
+      const dispatch = () => dispatchSchedule(fixture, scheduleId);
+      const [firstResponse, secondResponse] = await withProjectLockBarrier(
+        fixture,
+        ordering === "mutation-first" ? deleteColumn : dispatch,
+        ordering === "mutation-first" ? dispatch : deleteColumn,
+      );
+      const deletion =
+        ordering === "mutation-first" ? firstResponse : secondResponse;
+      const writerResponse =
+        ordering === "mutation-first" ? secondResponse : firstResponse;
+      expect(deletion.status).toBe(ordering === "mutation-first" ? 200 : 409);
+      expect(writerResponse.status).toBe(200);
+
+      const [storedTask] = await db
+        .select({
+          projectId: schema.taskTable.projectId,
+          status: schema.taskTable.status,
+          columnId: schema.taskTable.columnId,
+        })
+        .from(schema.taskTable)
+        .where(eq(schema.taskTable.id, fixture.task.id));
+      expect(storedTask?.projectId).toBe(fixture.project.id);
+      if (ordering === "mutation-first") {
+        expect(storedTask).toMatchObject({
+          status: "ready",
+          columnId: fixture.columns.todo.id,
+        });
+      } else {
+        expect(storedTask).toMatchObject({
+          status: "in-progress",
+          columnId: fixture.columns.inProgress.id,
+        });
+      }
+      const [occurrence] = await db
+        .select()
+        .from(schema.executionScheduleOccurrenceTable)
+        .where(
+          eq(schema.executionScheduleOccurrenceTable.scheduleId, scheduleId),
+        );
+      expect(occurrence?.state).toBe("dispatched");
+      expect(occurrence?.runId).toBeTruthy();
+    },
+  );
+
+  it.each(scheduleConcurrentMatrix)(
+    "serializes concurrent $path dispatch with $mutation",
+    async ({ path, mutation }) => {
+      const { fixture, scheduleId } = await createScheduleWriterPath(path);
+      const [taskBefore] = await db
+        .select({ contentRevision: schema.taskTable.contentRevision })
+        .from(schema.taskTable)
+        .where(eq(schema.taskTable.id, fixture.task.id));
+      if (!taskBefore) throw new Error("schedule task missing before race");
+      const dispatch = () => dispatchSchedule(fixture, scheduleId);
+      const mutate = () =>
+        mutation === "isFinal"
+          ? fixture.app.request(
+              `/api/column/${fixture.columns.inProgress.id}`,
+              {
+                method: "PUT",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ isFinal: true }),
+              },
+            )
+          : fixture.app.request(
+              `/api/column/${fixture.columns.inProgress.id}`,
+              { method: "DELETE" },
+            );
+      const [writerResponse, mutationResponse] =
+        await withConcurrentProjectLockRace(fixture, dispatch, mutate);
+      expect(writerResponse.status).toBe(200);
+      expect([200, 409]).toContain(mutationResponse.status);
+
+      const [storedTask] = await db
+        .select({
+          status: schema.taskTable.status,
+          columnId: schema.taskTable.columnId,
+          contentRevision: schema.taskTable.contentRevision,
+        })
+        .from(schema.taskTable)
+        .where(eq(schema.taskTable.id, fixture.task.id));
+      if (!storedTask) throw new Error("schedule task missing after race");
+      if (mutation === "isFinal") {
+        const [column] = await db
+          .select({
+            id: schema.columnTable.id,
+            isFinal: schema.columnTable.isFinal,
+          })
+          .from(schema.columnTable)
+          .where(eq(schema.columnTable.id, fixture.columns.inProgress.id));
+        if (mutationResponse.status === 200) {
+          expect(column?.isFinal).toBe(true);
+          expect(storedTask).toMatchObject({
+            status: "ready",
+            columnId: fixture.columns.todo.id,
+            contentRevision: taskBefore.contentRevision,
+          });
+        } else {
+          expect(column?.isFinal).toBe(false);
+          expect(storedTask).toMatchObject({
+            status: "in-progress",
+            columnId: fixture.columns.inProgress.id,
+            contentRevision: taskBefore.contentRevision + 1,
+          });
+        }
+      } else if (mutationResponse.status === 200) {
+        expect(storedTask).toMatchObject({
+          status: "ready",
+          columnId: fixture.columns.todo.id,
+          contentRevision: taskBefore.contentRevision,
+        });
+        const [deletedColumn] = await db
+          .select({ id: schema.columnTable.id })
+          .from(schema.columnTable)
+          .where(eq(schema.columnTable.id, fixture.columns.inProgress.id));
+        expect(deletedColumn).toBeUndefined();
+      } else {
+        expect(storedTask).toMatchObject({
+          status: "in-progress",
+          columnId: fixture.columns.inProgress.id,
+          contentRevision: taskBefore.contentRevision + 1,
+        });
+        const [retainedColumn] = await db
+          .select({ id: schema.columnTable.id })
+          .from(schema.columnTable)
+          .where(eq(schema.columnTable.id, fixture.columns.inProgress.id));
+        expect(retainedColumn?.id).toBe(fixture.columns.inProgress.id);
+      }
+      const [occurrence] = await db
+        .select()
+        .from(schema.executionScheduleOccurrenceTable)
+        .where(
+          eq(schema.executionScheduleOccurrenceTable.scheduleId, scheduleId),
+        );
+      expect(occurrence?.state).toBe("dispatched");
+      expect(occurrence?.runId).toBeTruthy();
+    },
+  );
+
+  it("keeps schedule dispatch out of a lane made final in either serialization order", async () => {
+    const first = await createScheduleFixture();
+    const firstSchedule = await createSchedule(
+      first.app,
+      first.task.id,
+      {},
+      "v34-final-after-dispatch",
+    );
+    expect(firstSchedule.status).toBe(201);
+    const firstScheduleId = ((await firstSchedule.json()) as { id: string }).id;
+    const dispatchFirst = await first.app.request(
+      `/api/execution/schedules/${firstScheduleId}/dispatch`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scope: ["apps/api/src/execution/service.ts"],
+          agentPrincipalId: first.principal.id,
+        }),
+      },
+    );
+    expect(dispatchFirst.status).toBe(200);
+    const firstUpdate = await first.app.request(
+      `/api/column/${first.columns.inProgress.id}`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ isFinal: true }),
+      },
+    );
+    expect(firstUpdate.status).toBe(409);
+
+    const second = await createScheduleFixture({ runtimeId: "pi-prodesk-v34" });
+    const secondSchedule = await createSchedule(
+      second.app,
+      second.task.id,
+      {},
+      "v34-final-before-dispatch",
+    );
+    expect(secondSchedule.status).toBe(201);
+    const secondScheduleId = ((await secondSchedule.json()) as { id: string })
+      .id;
+    const finalFirst = await second.app.request(
+      `/api/column/${second.columns.inProgress.id}`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ isFinal: true }),
+      },
+    );
+    expect(finalFirst.status).toBe(200);
+
+    const dispatch = () =>
+      second.app.request(
+        `/api/execution/schedules/${secondScheduleId}/dispatch`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            scope: ["apps/api/src/execution/service.ts"],
+            agentPrincipalId: second.principal.id,
+          }),
+        },
+      );
+    const firstDispatch = await dispatch();
+    expect(firstDispatch.status).toBe(200);
+    const retryDispatch = await dispatch();
+    expect(retryDispatch.status).toBe(200);
+    const [storedTask] = await db
+      .select({
+        status: schema.taskTable.status,
+        columnId: schema.taskTable.columnId,
+      })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.id, second.task.id));
+    expect(storedTask).toEqual({
+      status: "ready",
+      columnId: second.columns.todo.id,
+    });
+  });
+
+  it("does not lose a scheduled task when dispatch races deletion of the in-progress column", async () => {
+    const fixture = await createScheduleFixture();
+    const scheduleResponse = await createSchedule(
+      fixture.app,
+      fixture.task.id,
+      {},
+      "v34-delete-column-dispatch",
+    );
+    expect(scheduleResponse.status).toBe(201);
+    const scheduleId = ((await scheduleResponse.json()) as { id: string }).id;
+
+    const [columnDelete, dispatch] = await Promise.all([
+      fixture.app.request(`/api/column/${fixture.columns.inProgress.id}`, {
+        method: "DELETE",
+      }),
+      fixture.app.request(`/api/execution/schedules/${scheduleId}/dispatch`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scope: ["apps/api/src/execution/service.ts"],
+          agentPrincipalId: fixture.principal.id,
+        }),
+      }),
+    ]);
+    expect([200, 409]).toContain(columnDelete.status);
+    expect(dispatch.status).toBe(200);
+    const [storedTask] = await db
+      .select({
+        projectId: schema.taskTable.projectId,
+        status: schema.taskTable.status,
+      })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.id, fixture.task.id));
+    expect(storedTask?.projectId).toBe(fixture.project.id);
+    if (columnDelete.status === 200) {
+      expect(storedTask?.status).toBe("ready");
+    } else {
+      expect(storedTask?.status).toBe("in-progress");
+    }
   });
 
   it("accepts a supervisor report addressed with the principal row ID", async () => {
@@ -1172,6 +1779,295 @@ describe("API integration: execution schedules (T6)", () => {
     expect(await replay.json()).toEqual([]);
   });
 
+  it.each(["terminal-first", "recovery-first"] as const)(
+    "serializes pending-run recovery against terminalization when %s wins",
+    async (ordering) => {
+      const { fixture, scheduleId } = await createScheduleWriterPath("pending");
+      const [run] = await db
+        .select()
+        .from(schema.taskRunTable)
+        .where(eq(schema.taskRunTable.scheduleId, scheduleId));
+      if (!run) throw new Error("pending-run schedule fixture missing");
+
+      if (ordering === "terminal-first") {
+        const blockerReady = deferred<number>();
+        const releaseRun = deferred<void>();
+        const terminalizer = db.transaction(async (tx) => {
+          await tx
+            .update(schema.taskRunTable)
+            .set({ state: "failed", leaseActive: false })
+            .where(eq(schema.taskRunTable.id, run.id));
+          blockerReady.resolve(await transactionBackendPid(tx));
+          await releaseRun.promise;
+        });
+        const blockerPid = await blockerReady.promise;
+        let dispatchResponse: Response | null = null;
+        try {
+          const dispatchPromise = dispatchSchedule(fixture, scheduleId);
+          await waitForSqlLockWaiter(blockerPid);
+          releaseRun.resolve(undefined);
+          await terminalizer;
+          dispatchResponse = await dispatchPromise;
+        } finally {
+          releaseRun.resolve(undefined);
+          await terminalizer;
+        }
+        if (!dispatchResponse)
+          throw new Error("terminal-first dispatch did not settle");
+        expect(dispatchResponse.status).toBe(200);
+        const body = (await dispatchResponse.json()) as Record<string, unknown>;
+        expect(body.outcome).toBe("no_op");
+        expect(body).not.toHaveProperty("ackToken");
+        expect(body).not.toHaveProperty("runnerSupervisorFence");
+        const [occurrence] = await db
+          .select()
+          .from(schema.executionScheduleOccurrenceTable)
+          .where(
+            eq(schema.executionScheduleOccurrenceTable.scheduleId, scheduleId),
+          );
+        expect(occurrence?.state).toBe("failed");
+        expect(occurrence?.runId).toBeNull();
+      } else {
+        const database = getDatabase();
+        const originalTransaction = database.transaction.bind(database);
+        const recoveryReady = deferred<number>();
+        const releaseRecovery = deferred<void>();
+        const transactionSpy = vi
+          .spyOn(database, "transaction")
+          .mockImplementation((transaction, config) =>
+            originalTransaction(async (tx) => {
+              const result = await transaction(tx);
+              const outcome = result as {
+                outcome?: { outcome?: string };
+              };
+              if (outcome.outcome?.outcome === "reconciled_existing_run") {
+                recoveryReady.resolve(await transactionBackendPid(tx));
+                await releaseRecovery.promise;
+              }
+              return result;
+            }, config),
+          );
+        let terminalizer: Promise<unknown> | null = null;
+        let dispatchPromise: Promise<Response> | null = null;
+        try {
+          dispatchPromise = dispatchSchedule(fixture, scheduleId);
+          const recoveryPid = await recoveryReady.promise;
+          terminalizer = (async () => {
+            await db
+              .update(schema.taskRunTable)
+              .set({ state: "failed", leaseActive: false })
+              .where(eq(schema.taskRunTable.id, run.id));
+          })();
+          await waitForAnySqlLockWaiter(recoveryPid);
+          releaseRecovery.resolve(undefined);
+          const dispatchResponse = await dispatchPromise;
+          expect(dispatchResponse.status).toBe(200);
+          const body = (await dispatchResponse.json()) as Record<
+            string,
+            unknown
+          >;
+          expect(body).toMatchObject({
+            outcome: "reconciled_existing_run",
+            runId: run.id,
+            ackToken: expect.any(String),
+            runnerSupervisorFence: expect.any(String),
+          });
+          await terminalizer;
+          const [storedRun] = await db
+            .select({ state: schema.taskRunTable.state })
+            .from(schema.taskRunTable)
+            .where(eq(schema.taskRunTable.id, run.id));
+          expect(storedRun?.state).toBe("failed");
+        } finally {
+          releaseRecovery.resolve(undefined);
+          transactionSpy.mockRestore();
+          if (terminalizer) await terminalizer;
+          if (dispatchPromise) await Promise.allSettled([dispatchPromise]);
+        }
+      }
+    },
+  );
+
+  it("rolls back pending-run recovery on schedule failure without exposing ack tokens", async () => {
+    const { fixture, scheduleId } = await createScheduleWriterPath("pending");
+    const [occurrenceBefore] = await db
+      .select()
+      .from(schema.executionScheduleOccurrenceTable)
+      .where(
+        eq(schema.executionScheduleOccurrenceTable.scheduleId, scheduleId),
+      );
+    if (!occurrenceBefore)
+      throw new Error("pending occurrence fixture missing");
+    const [runBefore] = await db
+      .select()
+      .from(schema.taskRunTable)
+      .where(eq(schema.taskRunTable.scheduleId, scheduleId));
+    if (!runBefore) throw new Error("pending run fixture missing");
+
+    const suffix = randomUUID().replaceAll("-", "");
+    const triggerName = `v34_schedule_rollback_${suffix}`;
+    const functionName = `v34_schedule_rollback_fn_${suffix}`;
+    await db.execute(
+      sql.raw(
+        `CREATE FUNCTION "${functionName}"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected pending recovery commit failure' USING ERRCODE = '22000'; END; $$`,
+      ),
+    );
+    await db.execute(
+      sql.raw(
+        `CREATE TRIGGER "${triggerName}" BEFORE UPDATE ON "execution_schedule" FOR EACH ROW EXECUTE FUNCTION "${functionName}"()`,
+      ),
+    );
+    try {
+      const response = await dispatchSchedule(fixture, scheduleId);
+      expect(response.status).toBe(500);
+      const body = (await response.json()) as Record<string, unknown>;
+      expect(body).not.toHaveProperty("ackToken");
+      expect(body).not.toHaveProperty("runnerSupervisorFence");
+    } finally {
+      await db.execute(
+        sql.raw(
+          `DROP TRIGGER IF EXISTS "${triggerName}" ON "execution_schedule"`,
+        ),
+      );
+      await db.execute(sql.raw(`DROP FUNCTION IF EXISTS "${functionName}"()`));
+    }
+
+    const [occurrenceAfter] = await db
+      .select()
+      .from(schema.executionScheduleOccurrenceTable)
+      .where(
+        eq(schema.executionScheduleOccurrenceTable.id, occurrenceBefore.id),
+      );
+    const [runAfter] = await db
+      .select({ state: schema.taskRunTable.state })
+      .from(schema.taskRunTable)
+      .where(eq(schema.taskRunTable.id, runBefore.id));
+    const [taskAfter] = await db
+      .select({
+        status: schema.taskTable.status,
+        columnId: schema.taskTable.columnId,
+      })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.id, fixture.task.id));
+    const [scheduleAfter] = await db
+      .select({ enabled: schema.executionScheduleTable.enabled })
+      .from(schema.executionScheduleTable)
+      .where(eq(schema.executionScheduleTable.id, scheduleId));
+    expect(occurrenceAfter).toMatchObject({
+      state: "claimed",
+      runId: null,
+      claimGeneration: occurrenceBefore.claimGeneration,
+    });
+    expect(runAfter?.state).toBe("in_progress");
+    expect(taskAfter).toMatchObject({
+      status: "ready",
+      columnId: fixture.columns.todo.id,
+    });
+    expect(scheduleAfter?.enabled).toBe(true);
+  });
+
+  it("reclaims a stale claimed occurrence with a terminal run without issuing a token", async () => {
+    const fixture = await createScheduleFixture();
+    const created = await createSchedule(
+      fixture.app,
+      fixture.task.id,
+      {},
+      "v34-stale-terminal-occurrence",
+    );
+    expect(created.status).toBe(201);
+    const scheduleId = ((await created.json()) as { id: string }).id;
+    const [schedule] = await db
+      .select()
+      .from(schema.executionScheduleTable)
+      .where(eq(schema.executionScheduleTable.id, scheduleId));
+    if (!schedule) throw new Error("stale-claim schedule fixture missing");
+    const key = occurrenceKey(schedule.id, schedule.notBefore);
+    await db.insert(schema.executionScheduleOccurrenceTable).values({
+      scheduleId,
+      occurrenceKey: key,
+      scheduledFor: schedule.notBefore,
+      state: "claimed",
+      claimedBy: "dispatcher:previous-owner",
+      claimedAt: new Date(Date.now() - 120_000),
+      claimGeneration: 1,
+      scheduleRevision: schedule.scheduleRevision,
+      taskRevision: fixture.task.taskRevision,
+      manifestVersion: 1,
+    });
+    const [terminalRun] = await db
+      .insert(schema.taskRunTable)
+      .values({
+        taskId: fixture.task.id,
+        scheduleId,
+        manifestVersion: 1,
+        protocolVersion: 1,
+        repositoryOwner: "owner",
+        repositoryName: "repository",
+        baseBranch: "main",
+        hostId: fixture.principal.hostId,
+        branchName: `terminal/${fixture.task.id}`,
+        scope: ["apps/api/src/execution/service.ts"],
+        state: "failed",
+        requestKey: key,
+        requestHash: stableHash({ staleTerminal: key }),
+        leaseTokenHash: stableHash({ token: key }),
+        leaseExpiresAt: new Date(Date.now() - 60_000),
+        leaseActive: false,
+      })
+      .returning({ id: schema.taskRunTable.id });
+    if (!terminalRun) throw new Error("terminal task-run fixture missing");
+
+    const response = await fixture.app.request(
+      `/api/execution/schedules/${scheduleId}/dispatch`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scope: ["apps/api/src/execution/service.ts"],
+          agentPrincipalId: fixture.principal.id,
+        }),
+      },
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body).toMatchObject({ outcome: "no_op" });
+    expect(body).not.toHaveProperty("ackToken");
+    expect(body).not.toHaveProperty("runnerSupervisorFence");
+    const [occurrence] = await db
+      .select()
+      .from(schema.executionScheduleOccurrenceTable)
+      .where(eq(schema.executionScheduleOccurrenceTable.occurrenceKey, key));
+    const [updatedSchedule] = await db
+      .select({ enabled: schema.executionScheduleTable.enabled })
+      .from(schema.executionScheduleTable)
+      .where(eq(schema.executionScheduleTable.id, scheduleId));
+    expect(occurrence).toMatchObject({
+      state: "failed",
+      claimGeneration: 2,
+      runId: null,
+    });
+    const [storedRun] = await db
+      .select({ state: schema.taskRunTable.state })
+      .from(schema.taskRunTable)
+      .where(eq(schema.taskRunTable.id, terminalRun.id));
+    expect(storedRun?.state).toBe("failed");
+    expect(updatedSchedule?.enabled).toBe(false);
+
+    const replay = await dispatchSchedule(fixture, scheduleId);
+    expect(replay.status).toBe(200);
+    const replayBody = (await replay.json()) as Record<string, unknown>;
+    expect(replayBody.outcome).toBe("no_op");
+    expect(replayBody).not.toHaveProperty("ackToken");
+    const [afterReplay] = await db
+      .select({
+        claimGeneration:
+          schema.executionScheduleOccurrenceTable.claimGeneration,
+      })
+      .from(schema.executionScheduleOccurrenceTable)
+      .where(eq(schema.executionScheduleOccurrenceTable.occurrenceKey, key));
+    expect(afterReplay?.claimGeneration).toBe(2);
+  });
+
   it("does not let a manual dispatch bypass a future fire time", async () => {
     const fixture = await createScheduleFixture();
     const created = await createSchedule(fixture.app, fixture.task.id, {
@@ -1329,17 +2225,68 @@ describe("API integration: execution schedules (T6)", () => {
       },
     ]);
 
-    const fallback = await fixture.app.request(
-      `/api/execution/task/${fixture.task.id}/runs/${claimed.id}/fallback`,
-      {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "Idempotency-Key": "preapproved-fallback-1",
+    const [sourceRun] = await db
+      .select()
+      .from(schema.taskRunTable)
+      .where(eq(schema.taskRunTable.id, claimed.id))
+      .limit(1);
+    if (!sourceRun) throw new Error("Preapproved fallback source run missing");
+    const [expiredActiveRun] = await db
+      .insert(schema.taskRunTable)
+      .values({
+        ...sourceRun,
+        id: "expired-active-fallback-candidate",
+        requestKey: "expired-active-fallback-candidate-key",
+        requestHash: "e".repeat(64),
+        state: "in_progress",
+        leaseActive: true,
+        leaseEpoch: sourceRun.leaseEpoch + 1,
+        leaseTokenHash: "f".repeat(64),
+        leaseExpiresAt: new Date(Date.now() - 60_000),
+        branchName: "expired-active-fallback-candidate",
+      })
+      .returning({ id: schema.taskRunTable.id });
+    if (!expiredActiveRun)
+      throw new Error("Expired active candidate was not inserted");
+
+    const activeRunLockReady = deferred<number>();
+    const releaseActiveRunLock = deferred();
+    const activeRunBlocker = db.transaction(async (tx) => {
+      await tx
+        .select({ id: schema.taskRunTable.id })
+        .from(schema.taskRunTable)
+        .where(eq(schema.taskRunTable.id, expiredActiveRun.id))
+        .for("update")
+        .limit(1);
+      activeRunLockReady.resolve(await transactionBackendPid(tx));
+      await releaseActiveRunLock.promise;
+    });
+    let fallbackRequest: Promise<Response> | undefined;
+    let fallback: Response;
+    try {
+      const blockerPid = await activeRunLockReady.promise;
+      fallbackRequest = fixture.app.request(
+        `/api/execution/task/${fixture.task.id}/runs/${claimed.id}/fallback`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "Idempotency-Key": "preapproved-fallback-1",
+          },
+          body: JSON.stringify({ agentPrincipalId: fixture.principal.id }),
         },
-        body: JSON.stringify({ agentPrincipalId: fixture.principal.id }),
-      },
-    );
+      );
+      const waitingQuery = await waitForSqlLockWaiter(blockerPid);
+      expect(waitingQuery.query.toLowerCase()).toContain("select");
+      expect(waitingQuery.query.toLowerCase()).toContain("for update");
+      releaseActiveRunLock.resolve();
+      await activeRunBlocker;
+      fallback = await fallbackRequest;
+    } finally {
+      releaseActiveRunLock.resolve();
+      await activeRunBlocker;
+      await fallbackRequest?.catch(() => {});
+    }
     expect(fallback.status).toBe(201);
     const fallbackBody = (await fallback.json()) as {
       outcome: string;
@@ -1439,7 +2386,7 @@ describe("API integration: execution schedules (T6)", () => {
       outcome: "exhausted",
       run: { id: fallbackBody.run.id, state: "failed" },
     });
-    expect(await db.select().from(schema.taskRunTable)).toHaveLength(2);
+    expect(await db.select().from(schema.taskRunTable)).toHaveLength(3);
   });
 
   it("sends execution blockers through the active Telegram alert handler", async () => {

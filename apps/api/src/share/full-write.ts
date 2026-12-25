@@ -3,6 +3,7 @@ import { HTTPException } from "hono/http-exception";
 import { assertNoActiveBindingTreeTouchesTasks } from "../agent-session/binding-scope-guard";
 import db, { schema } from "../database";
 import { publishEvent } from "../events";
+import { assertFinalTaskStatusGate } from "../execution/finalization-gate";
 import { assertBulkTaskIdsGuard } from "../execution/phase-progress";
 import {
   assertContentAssetReferencesAvailable,
@@ -230,6 +231,11 @@ export async function fullCreateTask(
         ),
       )
       .limit(1);
+    if (!column && !(VIRTUAL_STATUSES as readonly string[]).includes(status)) {
+      throw new HTTPException(409, {
+        message: "Task status column changed while acquiring project lock",
+      });
+    }
     const [maxPositionResult] = await tx
       .select({ maxPosition: max(schema.taskTable.position) })
       .from(schema.taskTable)
@@ -314,7 +320,11 @@ export async function fullMoveTask(
     await lockProjectTaskLanes(tx, [project.id]);
 
     const [targetColumn] = await tx
-      .select({ id: schema.columnTable.id })
+      .select({
+        id: schema.columnTable.id,
+        slug: schema.columnTable.slug,
+        isFinal: schema.columnTable.isFinal,
+      })
       .from(schema.columnTable)
       .where(
         and(
@@ -335,6 +345,7 @@ export async function fullMoveTask(
       .select({
         id: schema.taskTable.id,
         status: schema.taskTable.status,
+        columnId: schema.taskTable.columnId,
         position: schema.taskTable.position,
         contentRevision: schema.taskTable.contentRevision,
       })
@@ -367,6 +378,11 @@ export async function fullMoveTask(
     const movingTask = ordinaryTasks.find((row) => row.id === task.id);
     if (!movingTask) throw guestDenied();
     await assertTaskContentRevision(tx, task.id, body.expectedContentRevision);
+    await assertFinalTaskStatusGate(tx, {
+      taskId: task.id,
+      status: body.status,
+      isFinalColumn: targetColumn.isFinal,
+    });
 
     const sourceTasks = ordinaryTasks.filter(
       (row) => row.status === task.status && row.id !== task.id,
@@ -385,9 +401,13 @@ export async function fullMoveTask(
 
     if (task.status !== body.status) {
       for (const [position, row] of sourceTasks.entries()) {
+        if (row.position === position) continue;
         await tx
           .update(schema.taskTable)
-          .set({ position })
+          .set({
+            position,
+            contentRevision: row.contentRevision + 1,
+          })
           .where(
             and(
               eq(schema.taskTable.id, row.id),
@@ -398,17 +418,20 @@ export async function fullMoveTask(
     }
 
     for (const [position, row] of destinationTasks.entries()) {
-      const isMovingTask = row.id === task.id;
+      if (
+        row.status === body.status &&
+        row.columnId === targetColumn.id &&
+        row.position === position
+      ) {
+        continue;
+      }
       await tx
         .update(schema.taskTable)
         .set({
           status: body.status,
           columnId: targetColumn.id,
           position,
-          // Only the moved card changes content meaning here.
-          ...(isMovingTask
-            ? { contentRevision: movingTask.contentRevision + 1 }
-            : {}),
+          contentRevision: row.contentRevision + 1,
         })
         .where(
           and(
@@ -1447,6 +1470,7 @@ async function lockOrdinaryProjectTasks(
   options: { projectScopeLocked?: boolean } = {},
 ) {
   if (!options.projectScopeLocked) {
+    await lockProjectTaskLanes(tx, [projectId]);
     await lockBindingProjectScope(tx, [projectId]);
   }
   const orderedIds = [...new Set(taskIds)].sort();
@@ -1547,6 +1571,7 @@ export async function fullCreateRelation(
   }
 
   const created = await db.transaction(async (tx) => {
+    await lockProjectTaskLanes(tx, [project.id]);
     await lockBindingProjectScope(tx, [project.id]);
     if (relationType === "subtask") {
       await assertNoActiveBindingTreeTouchesTasks(
@@ -1664,6 +1689,7 @@ export async function fullDeleteRelation(
     if (!candidate) throw notFound();
 
     // Lock and revalidate both endpoints in the same transaction as delete.
+    await lockProjectTaskLanes(tx, [project.id]);
     await lockBindingProjectScope(tx, [project.id]);
     if (candidate.relationType === "subtask") {
       await assertNoActiveBindingTreeTouchesTasks(

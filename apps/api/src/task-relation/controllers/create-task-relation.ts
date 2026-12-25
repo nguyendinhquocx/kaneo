@@ -10,6 +10,7 @@ import {
 import { publishEvent } from "../../events";
 import { assertTaskContentRevision } from "../../task/content-revision";
 import { lockBindingProjectScope } from "../../task/lock-binding-project-scope";
+import { lockProjectTaskLanes } from "../../task/lock-project-task-lanes";
 
 async function createTaskRelation({
   sourceTaskId,
@@ -100,33 +101,44 @@ async function createTaskRelation({
 
   const [relation] = await db.transaction(async (tx) => {
     let position = 0;
+    if (
+      relationType === "subtask" &&
+      expectedParentContentRevision === undefined
+    ) {
+      throw new HTTPException(400, {
+        message:
+          "expectedParentContentRevision is required for subtask relations",
+      });
+    }
+
+    // Every relation insert holds both projects and both endpoint tasks in
+    // canonical order. Task deletion takes the same project→sorted-task path;
+    // without this prelude a non-subtask FK insert can deadlock with deletion.
+    const projectIds = [sourceTask.projectId, targetTask.projectId];
+    await lockProjectTaskLanes(tx, projectIds);
+    if (relationType === "subtask") {
+      await lockBindingProjectScope(tx, projectIds);
+    }
+    const lockedTasks = new Map<string, typeof taskTable.$inferSelect>();
+    for (const taskId of [...new Set([sourceTaskId, targetTaskId])].sort()) {
+      const [locked] = await tx
+        .select()
+        .from(taskTable)
+        .where(eq(taskTable.id, taskId))
+        .for("update")
+        .limit(1);
+      const snapshot = taskId === sourceTaskId ? sourceTask : targetTask;
+      if (!locked || locked.projectId !== snapshot.projectId) {
+        throw new HTTPException(409, {
+          message: "Task project changed; reload before creating relation",
+        });
+      }
+      lockedTasks.set(taskId, locked);
+    }
+
     if (relationType === "subtask") {
       // Adding a subtask edge changes the parent card's subtask structure:
       // CAS against the parent's contentRevision and bump it atomically.
-      if (expectedParentContentRevision === undefined) {
-        throw new HTTPException(400, {
-          message:
-            "expectedParentContentRevision is required for subtask relations",
-        });
-      }
-      const projectIds = [sourceTask.projectId, targetTask.projectId];
-      await lockBindingProjectScope(tx, projectIds);
-      const lockedTasks = new Map<string, typeof taskTable.$inferSelect>();
-      for (const taskId of [...new Set([sourceTaskId, targetTaskId])].sort()) {
-        const [locked] = await tx
-          .select()
-          .from(taskTable)
-          .where(eq(taskTable.id, taskId))
-          .for("update")
-          .limit(1);
-        const snapshot = taskId === sourceTaskId ? sourceTask : targetTask;
-        if (!locked || locked.projectId !== snapshot.projectId) {
-          throw new HTTPException(409, {
-            message: "Task project changed; reload before creating relation",
-          });
-        }
-        lockedTasks.set(taskId, locked);
-      }
       if (sourceTask.projectId !== targetTask.projectId) {
         throw new HTTPException(409, {
           message: "Subtask relations must stay inside one project",

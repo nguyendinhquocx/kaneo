@@ -23,14 +23,16 @@ import {
   type AgentActor,
   clampSessionTitle,
 } from "../agent-session/agent-actor";
-import { fenceBindingForRunClaim } from "../agent-session/card-tools";
-import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
+import {
+  fenceBindingForRunClaim,
+  type PreparedBindingRunClaimFence,
+  prepareBindingRunClaimFence,
+} from "../agent-session/card-tools";
 import {
   assertNoDelegatedWorkOverlap,
   collectSubtreeTaskIds,
 } from "../agent-session/delegation-service";
 import db from "../database";
-import { isTaskEffectivelyAgentHidden } from "../task/agent-hidden-visibility";
 import {
   activityTable,
   agentPrincipalTable,
@@ -52,10 +54,16 @@ import {
   workspaceUserTable,
 } from "../database/schema";
 import { publishEvent } from "../events";
+import { getInstallationOctokit } from "../plugins/github/utils/github-app";
+import { isTaskEffectivelyAgentHidden } from "../task/agent-hidden-visibility";
+import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
+import { lockProjectTaskLanes } from "../task/lock-project-task-lanes";
 import {
+  assertFinalTaskStatusGate,
   assertFullRunFinalizationGate,
   assertTaskClaimable,
   getLatestTaskRunForGate,
+  lockFullRunPhaseRows,
 } from "./finalization-gate";
 import {
   assertExecutionFlagEnabled,
@@ -68,6 +76,13 @@ import {
   getPhaseCardContext,
   resetPhaseLedgerForReject,
 } from "./phase-progress";
+import {
+  discoverPhaseProjectionSet,
+  getProjectionSnapshot,
+  lockProjectionProjectsAndTasks,
+  ProjectionDiscoveryDriftError,
+  ProjectionGateError,
+} from "./phase-projection";
 import { bumpTaskRevision } from "./revisions";
 import { isRunTransitionAllowed } from "./transitions";
 import {
@@ -457,25 +472,27 @@ function validateParentReviewPrResult(
       message: "prResult.prUrl must be an HTTPS GitHub pull-request URL",
     });
   }
-  const prState =
-    typeof input.prState === "string" ? input.prState.trim().toLowerCase() : "";
-  const expectedState = action === "create_pr" ? "open" : "merged";
-  if (prState !== expectedState) {
-    throw new HTTPException(409, {
-      message: `prResult.prState must be ${expectedState} for ${action}`,
-    });
+  let prState: string | undefined;
+  if (input.prState !== undefined) {
+    if (typeof input.prState !== "string") {
+      throw new HTTPException(400, {
+        message: "prResult.prState must be a string",
+      });
+    }
+    prState = input.prState.trim().toLowerCase();
+    if (prState !== "open" && prState !== "closed" && prState !== "merged") {
+      throw new HTTPException(400, { message: "prResult.prState is invalid" });
+    }
   }
-  // A merge receipt without the merge commit is not a verifiable receipt.
   let mergeCommitSha: string | undefined;
-  if (action === "merge") {
+  if (input.mergeCommitSha !== undefined) {
     mergeCommitSha = validateGitSha(
       input.mergeCommitSha,
       "prResult.mergeCommitSha",
     );
     if (!mergeCommitSha) {
-      throw new HTTPException(409, {
-        message:
-          "prResult.mergeCommitSha is required for a verified merge receipt",
+      throw new HTTPException(400, {
+        message: "prResult.mergeCommitSha must be a valid Git SHA",
       });
     }
   }
@@ -484,32 +501,198 @@ function validateParentReviewPrResult(
     operation,
     prNumber: prNumber as number,
     prUrl: prUrl as string,
-    prState,
+    ...(prState ? { prState } : {}),
     ...(mergeCommitSha ? { mergeCommitSha } : {}),
     reason: typeof reason === "string" ? reason.trim() : undefined,
   };
 }
 
-function assertPrResultMatchesIntegration(
-  result: ParentReviewPrResult,
-  integration: typeof githubIntegrationTable.$inferSelect,
-): void {
-  if (result.status !== "PASS" || !result.prUrl) return;
+export class ReviewReceiptError extends HTTPException {
+  readonly code: "review_receipt_unavailable" | "review_receipt_invalid";
+
+  constructor(
+    status: 409 | 503,
+    code: "review_receipt_unavailable" | "review_receipt_invalid",
+    message: string,
+  ) {
+    super(status, { message });
+    this.name = "ReviewReceiptError";
+    this.code = code;
+  }
+}
+
+function parsePrUrl(result: ParentReviewPrResult) {
+  if (result.status !== "PASS" || !result.prUrl) return null;
   const parsedUrl = new URL(result.prUrl);
   const segments = parsedUrl.pathname.split("/").filter(Boolean);
-  const [owner, repository, kind] = segments;
+  const [owner, repository, kind, pullNumber] = segments;
+  const urlNumber = Number(pullNumber);
   if (
     !owner ||
     !repository ||
-    segments.length < 4 ||
-    owner.toLowerCase() !== integration.repositoryOwner.toLowerCase() ||
-    repository.toLowerCase() !== integration.repositoryName.toLowerCase() ||
-    kind !== "pull"
+    kind !== "pull" ||
+    !Number.isInteger(urlNumber) ||
+    urlNumber < 1
   ) {
-    throw new HTTPException(409, {
-      message: "PR result does not belong to the active GitHub repository",
-    });
+    throw new ReviewReceiptError(
+      409,
+      "review_receipt_invalid",
+      "PR URL does not identify a pull request",
+    );
   }
+  return { owner, repository, number: urlNumber };
+}
+
+function assertPrResultMatchesIntegration(
+  result: ParentReviewPrResult,
+  integration: typeof githubIntegrationTable.$inferSelect,
+): { owner: string; repository: string; number: number } | null {
+  const parsed = parsePrUrl(result);
+  if (!parsed) return null;
+  if (
+    parsed.owner.toLowerCase() !== integration.repositoryOwner.toLowerCase() ||
+    parsed.repository.toLowerCase() !==
+      integration.repositoryName.toLowerCase() ||
+    parsed.number !== result.prNumber
+  ) {
+    throw new ReviewReceiptError(
+      409,
+      "review_receipt_invalid",
+      "PR result does not belong to the active GitHub repository or PR number",
+    );
+  }
+  return parsed;
+}
+
+async function verifyParentReviewPrReceipt(input: {
+  result: ParentReviewPrResult;
+  action: ParentReviewAction;
+  integration: typeof githubIntegrationTable.$inferSelect;
+  expectedHeadSha: string;
+}): Promise<ParentReviewPrResult> {
+  const parsed = assertPrResultMatchesIntegration(
+    input.result,
+    input.integration,
+  );
+  if (!parsed) return input.result;
+  if (!input.integration.installationId) {
+    throw new ReviewReceiptError(
+      409,
+      "review_receipt_unavailable",
+      "Active GitHub installation is unavailable for PR verification",
+    );
+  }
+
+  let pullRequest: {
+    number?: number;
+    state?: string;
+    merged?: boolean;
+    merge_commit_sha?: string | null;
+    head?: { sha?: string };
+    base?: { repo?: { full_name?: string } };
+  };
+  try {
+    const octokit = await getInstallationOctokit(
+      input.integration.installationId,
+    );
+    const response = await octokit.rest.pulls.get({
+      owner: parsed.owner,
+      repo: parsed.repository,
+      pull_number: parsed.number,
+    });
+    pullRequest = response.data;
+  } catch (error) {
+    const status =
+      error && typeof error === "object" && "status" in error
+        ? Number((error as { status?: unknown }).status)
+        : 0;
+    if (status === 401 || status === 403 || status === 404) {
+      throw new ReviewReceiptError(
+        409,
+        "review_receipt_unavailable",
+        status === 404
+          ? "The requested pull request was not found in the active installation"
+          : "The active GitHub installation cannot read the requested pull request",
+      );
+    }
+    if (
+      status === 0 ||
+      status >= 500 ||
+      (error instanceof Error && error.message === "GitHub App not configured")
+    ) {
+      throw new ReviewReceiptError(
+        503,
+        "review_receipt_unavailable",
+        "GitHub PR verification is temporarily unavailable",
+      );
+    }
+    throw new ReviewReceiptError(
+      409,
+      "review_receipt_invalid",
+      "GitHub rejected the requested PR verification",
+    );
+  }
+
+  const actualHeadSha = pullRequest.head?.sha;
+  const expectedRepo = `${input.integration.repositoryOwner}/${input.integration.repositoryName}`;
+  const actualRepo = pullRequest.base?.repo?.full_name;
+  if (
+    pullRequest.number !== parsed.number ||
+    actualHeadSha?.toLowerCase() !== input.expectedHeadSha.toLowerCase() ||
+    actualRepo?.toLowerCase() !== expectedRepo.toLowerCase()
+  ) {
+    throw new ReviewReceiptError(
+      409,
+      "review_receipt_invalid",
+      "GitHub PR repository or head SHA does not match the reviewed run",
+    );
+  }
+
+  if (input.action === "create_pr") {
+    if (pullRequest.state !== "open" || pullRequest.merged === true) {
+      throw new ReviewReceiptError(
+        409,
+        "review_receipt_invalid",
+        "GitHub pull request must be open for create_pr review",
+      );
+    }
+    if (input.result.prState && input.result.prState !== "open") {
+      throw new ReviewReceiptError(
+        409,
+        "review_receipt_invalid",
+        "Client PR state hint does not match GitHub",
+      );
+    }
+    return { ...input.result, prState: "open" };
+  }
+
+  const mergeCommitSha = validateGitSha(
+    pullRequest.merge_commit_sha,
+    "GitHub merge_commit_sha",
+  );
+  if (
+    pullRequest.state !== "closed" ||
+    pullRequest.merged !== true ||
+    !mergeCommitSha
+  ) {
+    throw new ReviewReceiptError(
+      409,
+      "review_receipt_invalid",
+      "GitHub pull request is not merged with a valid merge commit",
+    );
+  }
+  if (
+    (input.result.prState && input.result.prState !== "merged") ||
+    (input.result.mergeCommitSha &&
+      input.result.mergeCommitSha !== mergeCommitSha)
+  ) {
+    throw new ReviewReceiptError(
+      409,
+      "review_receipt_invalid",
+      "Client PR receipt hints do not match GitHub",
+    );
+  }
+  return { ...input.result, prState: "merged", mergeCommitSha };
 }
 
 function pathMatchesReviewScope(path: string, pattern: string): boolean {
@@ -688,43 +871,19 @@ function serializeRun(
   };
 }
 
-async function getIdempotencyReplay(
-  tx: WriteExecutor,
-  {
-    userId,
-    operation,
-    requestKey,
-    requestHash,
-    runId,
-  }: {
-    userId: string;
-    operation: string;
-    requestKey: string;
-    requestHash: string;
-    runId: string | null;
-  },
-): Promise<TaskRunResponse | null> {
-  const [reserved] = await tx
-    .insert(executionIdempotencyTable)
-    .values({
-      userId,
-      runId,
-      operation,
-      requestKey,
-      requestHash,
-      response: {},
-    })
-    .onConflictDoNothing({
-      target: [
-        executionIdempotencyTable.operation,
-        executionIdempotencyTable.requestKey,
-      ],
-    })
-    .returning({ id: executionIdempotencyTable.id });
+type IdempotencyInput = {
+  userId: string;
+  operation: string;
+  requestKey: string;
+  requestHash: string;
+  runId: string | null;
+};
 
-  if (reserved) return null;
-
-  const [record] = await tx
+async function getIdempotencyReplay<T = TaskRunResponse>(
+  executor: ReadExecutor,
+  { userId, operation, requestKey, requestHash, runId }: IdempotencyInput,
+): Promise<T | null> {
+  const [record] = await executor
     .select()
     .from(executionIdempotencyTable)
     .where(
@@ -734,12 +893,7 @@ async function getIdempotencyReplay(
       ),
     )
     .limit(1);
-  if (!record) {
-    throw new HTTPException(409, {
-      message: "Idempotency-Key reservation was not available",
-    });
-  }
-
+  if (!record) return null;
   if (
     record.userId !== userId ||
     record.runId !== runId ||
@@ -749,11 +903,58 @@ async function getIdempotencyReplay(
       message: "Idempotency-Key was already used with a different request",
     });
   }
-
-  return record.response as TaskRunResponse;
+  const response = record.response as T;
+  return response && Object.keys(response).length > 0 ? response : null;
 }
 
-async function saveIdempotencyResponse(
+/** Insert only after the caller has acquired every lock in its prelude. */
+async function reserveIdempotency<T = TaskRunResponse>(
+  tx: WriteExecutor,
+  input: IdempotencyInput,
+): Promise<T | null> {
+  const [reserved] = await tx
+    .insert(executionIdempotencyTable)
+    .values({ ...input, response: {} })
+    .onConflictDoNothing({
+      target: [
+        executionIdempotencyTable.operation,
+        executionIdempotencyTable.requestKey,
+      ],
+    })
+    .returning({ id: executionIdempotencyTable.id });
+  if (reserved) return null;
+  return getIdempotencyReplay<T>(tx, input);
+}
+
+async function lockExecutionTaskScope(
+  tx: ExecutionTransaction,
+  taskId: string,
+) {
+  const [snapshot] = await tx
+    .select({ projectId: taskTable.projectId })
+    .from(taskTable)
+    .where(eq(taskTable.id, taskId))
+    .limit(1);
+  if (!snapshot) throw new HTTPException(404, { message: "Task not found" });
+  await lockProjectTaskLanes(tx, [snapshot.projectId]);
+  const [task] = await tx
+    .select()
+    .from(taskTable)
+    .where(eq(taskTable.id, taskId))
+    .limit(1)
+    .for("update");
+  if (!task) throw new HTTPException(404, { message: "Task not found" });
+  if (task.projectId !== snapshot.projectId) {
+    throw new HTTPException(409, {
+      message: "Task project changed while acquiring execution locks",
+    });
+  }
+  return task;
+}
+
+async function saveIdempotencyResponse<
+  T extends TaskRunResponse | Record<string, unknown>,
+>(
   tx: WriteExecutor,
   {
     userId,
@@ -765,14 +966,14 @@ async function saveIdempotencyResponse(
     response,
   }: {
     userId: string;
-    agentPrincipalId: string;
-    runId: string;
+    agentPrincipalId: string | null;
+    runId: string | null;
     operation: string;
     requestKey: string;
     requestHash: string;
-    response: TaskRunResponse;
+    response: T;
   },
-) {
+): Promise<T> {
   const [saved] = await tx
     .update(executionIdempotencyTable)
     .set({
@@ -782,7 +983,9 @@ async function saveIdempotencyResponse(
     .where(
       and(
         eq(executionIdempotencyTable.userId, userId),
-        eq(executionIdempotencyTable.runId, runId),
+        runId === null
+          ? isNull(executionIdempotencyTable.runId)
+          : eq(executionIdempotencyTable.runId, runId),
         eq(executionIdempotencyTable.operation, operation),
         eq(executionIdempotencyTable.requestKey, requestKey),
         eq(executionIdempotencyTable.requestHash, requestHash),
@@ -848,6 +1051,7 @@ async function getTaskContext(
   taskId: string,
   tx: ReadExecutor = db,
   lockTask = false,
+  missingIntegrationCode?: "review_receipt_unavailable",
 ) {
   const taskQuery = tx
     .select({
@@ -900,6 +1104,13 @@ async function getTaskContext(
     .limit(1);
 
   if (!integration) {
+    if (missingIntegrationCode === "review_receipt_unavailable") {
+      throw new ReviewReceiptError(
+        409,
+        "review_receipt_unavailable",
+        "Active GitHub integration is unavailable for PR verification",
+      );
+    }
     throw new HTTPException(409, {
       message: "Active GitHub integration is required for execution",
     });
@@ -1327,6 +1538,8 @@ type ClaimTaskRunInput = {
 export async function claimTaskRun(
   input: ClaimTaskRunInput,
   transaction?: ExecutionTransaction,
+  preparedBindingFence?: PreparedBindingRunClaimFence,
+  concurrencyLockAlreadyHeld = false,
 ) {
   const {
     taskId,
@@ -1391,12 +1604,14 @@ export async function claimTaskRun(
           message: "scheduleId is required with concurrencyKey",
         });
       }
-      // Serialize dispatches sharing a key. v1 intentionally uses a
-      // conservative single-flight limit; T7 can widen this with an explicit
-      // max-concurrency policy without changing the fencing contract.
-      await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtext(${concurrencyKey}))`,
-      );
+      // Serialize dispatches sharing a key. A caller that prepared this
+      // advisory lock before its idempotency reservation can skip reacquiring
+      // it after reservation while still using the same transaction fence.
+      if (!concurrencyLockAlreadyHeld) {
+        await tx.execute(
+          sql`select pg_advisory_xact_lock(hashtext(${concurrencyKey}))`,
+        );
+      }
     }
 
     const [existingRequest] = await tx
@@ -1523,15 +1738,18 @@ export async function claimTaskRun(
         .where(eq(taskTable.id, taskId))
         .limit(1);
       if (claimedTaskRow) {
-        const claimSet = await collectSubtreeTaskIds(tx, taskId, claimedTaskRow.projectId);
+        const claimSet = await collectSubtreeTaskIds(
+          tx,
+          taskId,
+          claimedTaskRow.projectId,
+        );
         await assertNoDelegatedWorkOverlap(tx, claimSet);
       }
     }
 
     // Grant fence passed: now fence ad-hoc bindings (which bulk-stales
     // any remaining descendant grants of disjoint subtrees, H2).
-    await fenceBindingForRunClaim(tx, taskId);
-
+    await fenceBindingForRunClaim(tx, taskId, preparedBindingFence);
 
     let taskContext: Awaited<ReturnType<typeof getTaskContext>>;
     try {
@@ -2325,10 +2543,43 @@ export async function advancePreapprovedFallback(input: {
       ),
     )
     .limit(1);
+  const [plainSchedule] = plainSource?.scheduleId
+    ? await db
+        .select()
+        .from(executionScheduleTable)
+        .where(eq(executionScheduleTable.id, plainSource.scheduleId))
+        .limit(1)
+    : [];
+  const idempotencyInput = {
+    userId: input.userId,
+    operation: IDEMPOTENCY_OPERATIONS.preapprovedFallback,
+    requestKey,
+    requestHash,
+    runId: input.sourceRunId,
+  };
+  const preflightReplay = await getIdempotencyReplay(db, idempotencyInput);
+  if (preflightReplay) {
+    return { outcome: "replayed" as const, run: preflightReplay };
+  }
+  if (!plainTask) throw new HTTPException(404, { message: "Task not found" });
   let lockedSchedule: typeof executionScheduleTable.$inferSelect | undefined;
   const result = await db.transaction(async (tx) => {
-    if (plainTask) {
-      await lockBindingProjectScope(tx, [plainTask.projectId]);
+    await lockProjectTaskLanes(tx, [plainTask.projectId]);
+    if (plainSchedule?.concurrencyKey) {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${plainSchedule.concurrencyKey}))`,
+      );
+    }
+    const [lockedTask] = await tx
+      .select({ id: taskTable.id, projectId: taskTable.projectId })
+      .from(taskTable)
+      .where(eq(taskTable.id, input.taskId))
+      .limit(1)
+      .for("update");
+    if (!lockedTask || lockedTask.projectId !== plainTask?.projectId) {
+      throw new HTTPException(409, {
+        message: "Fallback task project changed while acquiring locks",
+      });
     }
     if (plainSource?.scheduleId) {
       const [scheduleRow] = await tx
@@ -2338,12 +2589,16 @@ export async function advancePreapprovedFallback(input: {
         .limit(1)
         .for("update");
       lockedSchedule = scheduleRow;
+      if (
+        !scheduleRow ||
+        scheduleRow.taskId !== input.taskId ||
+        scheduleRow.concurrencyKey !== plainSchedule?.concurrencyKey
+      ) {
+        throw new HTTPException(409, {
+          message: "Source schedule changed while acquiring fallback locks",
+        });
+      }
     }
-    await tx
-      .select({ id: taskTable.id })
-      .from(taskTable)
-      .where(eq(taskTable.id, input.taskId))
-      .for("update");
     const [source] = await tx
       .select()
       .from(taskRunTable)
@@ -2385,17 +2640,16 @@ export async function advancePreapprovedFallback(input: {
       });
     }
 
-    const replay = await getIdempotencyReplay(tx, {
-      userId: input.userId,
-      operation: IDEMPOTENCY_OPERATIONS.preapprovedFallback,
-      requestKey,
-      requestHash,
-      runId: source.id,
-    });
-    if (replay) {
-      return { outcome: "replayed" as const, run: replay };
+    if (source.scheduleId !== (plainSource?.scheduleId ?? null)) {
+      throw new HTTPException(409, {
+        message: "Source schedule changed while acquiring fallback locks",
+      });
     }
-
+    if (lockedSchedule && lockedSchedule.taskId !== input.taskId) {
+      throw new HTTPException(409, {
+        message: "Source schedule no longer targets the fallback task",
+      });
+    }
     if (source.state !== "blocked_quota" || source.leaseActive) {
       throw new HTTPException(409, {
         message: "Preapproved fallback requires a released blocked_quota run",
@@ -2406,16 +2660,7 @@ export async function advancePreapprovedFallback(input: {
         message: "Preapproved fallback requires a scheduled run",
       });
     }
-    const schedule =
-      lockedSchedule ??
-      (
-        await tx
-          .select()
-          .from(executionScheduleTable)
-          .where(eq(executionScheduleTable.id, source.scheduleId))
-          .limit(1)
-          .for("update")
-      )[0];
+    const schedule = lockedSchedule;
     if (schedule?.fallbackMode !== "preapproved") {
       throw new HTTPException(409, {
         message: "The source schedule does not allow preapproved fallback",
@@ -2449,6 +2694,12 @@ export async function advancePreapprovedFallback(input: {
     const nextIndex = fallbackIndex + 1;
     const nextModel = schedule.fallbackModels[nextIndex];
     if (!nextModel) {
+      const replay = await getIdempotencyReplay(tx, idempotencyInput);
+      if (replay) return { outcome: "replayed" as const, run: replay };
+      const reservedReplay = await reserveIdempotency(tx, idempotencyInput);
+      if (reservedReplay) {
+        return { outcome: "replayed" as const, run: reservedReplay };
+      }
       const [exhausted] = await tx
         .update(taskRunTable)
         .set({
@@ -2521,6 +2772,34 @@ export async function advancePreapprovedFallback(input: {
     };
     assertManifestModelPolicy(taskContext.manifest.policy ?? {}, modelPolicy);
     const fallbackRequestKey = `preapproved-fallback:${source.id}:${nextIndex}`;
+    const preparedBindingFence = await prepareBindingRunClaimFence(
+      tx,
+      input.taskId,
+    );
+    // claimTaskRun may adopt or orphan an active lease for this task, and it
+    // also checks the deterministic fallback request key. Lock both candidate
+    // sets before reserving the outer idempotency key so nested claim logic
+    // cannot acquire a run-row lock after the reservation node.
+    await tx
+      .select({ id: taskRunTable.id })
+      .from(taskRunTable)
+      .where(
+        and(
+          eq(taskRunTable.taskId, input.taskId),
+          or(
+            eq(taskRunTable.requestKey, fallbackRequestKey),
+            eq(taskRunTable.leaseActive, true),
+          ),
+        ),
+      )
+      .orderBy(asc(taskRunTable.id))
+      .for("update");
+    const replay = await getIdempotencyReplay(tx, idempotencyInput);
+    if (replay) return { outcome: "replayed" as const, run: replay };
+    const reservedReplay = await reserveIdempotency(tx, idempotencyInput);
+    if (reservedReplay) {
+      return { outcome: "replayed" as const, run: reservedReplay };
+    }
     const claimed = await claimTaskRun(
       {
         taskId: input.taskId,
@@ -2556,6 +2835,8 @@ export async function advancePreapprovedFallback(input: {
         },
       },
       tx,
+      preparedBindingFence,
+      true,
     );
     await tx.insert(taskRunEvidenceTable).values({
       runId: source.id,
@@ -2685,15 +2966,27 @@ export async function heartbeatTaskRun({
     leaseTokenHash,
   });
 
+  const idempotencyInput = {
+    userId,
+    operation: IDEMPOTENCY_OPERATIONS.heartbeat,
+    requestKey: normalizedKey,
+    requestHash,
+    runId,
+  };
+  const preflightReplay = await getIdempotencyReplay(db, idempotencyInput);
+  if (preflightReplay) return preflightReplay;
   const result = await db.transaction(async (tx) => {
-    const replay = await getIdempotencyReplay(tx, {
-      userId,
-      operation: IDEMPOTENCY_OPERATIONS.heartbeat,
-      requestKey: normalizedKey,
-      requestHash,
-      runId,
-    });
+    await lockExecutionTaskScope(tx, taskId);
+    await tx
+      .select({ id: taskRunTable.id })
+      .from(taskRunTable)
+      .where(and(eq(taskRunTable.id, runId), eq(taskRunTable.taskId, taskId)))
+      .limit(1)
+      .for("update");
+    const replay = await getIdempotencyReplay(tx, idempotencyInput);
     if (replay) return replay;
+    const reservedReplay = await reserveIdempotency(tx, idempotencyInput);
+    if (reservedReplay) return reservedReplay;
 
     const { run, principal } = await assertCurrentLease(
       tx,
@@ -2851,7 +3144,30 @@ export async function reportTaskRun({
     expectedRunRevision: expectedRevision ?? null,
   });
 
+  const idempotencyInput = {
+    userId,
+    operation: IDEMPOTENCY_OPERATIONS.report,
+    requestKey: normalizedKey,
+    requestHash,
+    runId,
+  };
+  if (nextCommitSha !== undefined) {
+    await assertExecutionFlagEnabled(EXECUTION_FLAGS.gitPush, {
+      taskId,
+      runId,
+    });
+  }
+  const preflightReplay = await getIdempotencyReplay(db, idempotencyInput);
+  if (preflightReplay) return preflightReplay;
+
   const result = await db.transaction(async (tx) => {
+    const lockedTask = await lockExecutionTaskScope(tx, taskId);
+    await tx
+      .select({ id: taskRunTable.id })
+      .from(taskRunTable)
+      .where(and(eq(taskRunTable.id, runId), eq(taskRunTable.taskId, taskId)))
+      .limit(1)
+      .for("update");
     if (nextCommitSha !== undefined) {
       await assertExecutionFlagEnabled(
         EXECUTION_FLAGS.gitPush,
@@ -2859,15 +3175,10 @@ export async function reportTaskRun({
         tx,
       );
     }
-
-    const replay = await getIdempotencyReplay(tx, {
-      userId,
-      operation: IDEMPOTENCY_OPERATIONS.report,
-      requestKey: normalizedKey,
-      requestHash,
-      runId,
-    });
+    const replay = await getIdempotencyReplay(tx, idempotencyInput);
     if (replay) return replay;
+    const reservedReplay = await reserveIdempotency(tx, idempotencyInput);
+    if (reservedReplay) return reservedReplay;
 
     const { run, principal } = await assertCurrentLease(
       tx,
@@ -2997,9 +3308,36 @@ export async function reportTaskRun({
     // board must follow the run lifecycle: worker-terminal in_review moves
     // the card to In Review for the parent gate.
     if (nextState === "in_review") {
+      const [reviewColumn] = await tx
+        .select({ id: columnTable.id, isFinal: columnTable.isFinal })
+        .from(columnTable)
+        .where(
+          and(
+            eq(columnTable.projectId, lockedTask.projectId),
+            eq(columnTable.slug, "in-review"),
+          ),
+        )
+        .limit(1);
+      if (reviewColumn) {
+        await assertFinalTaskStatusGate(tx, {
+          taskId,
+          status: "in-review",
+          isFinalColumn: reviewColumn.isFinal,
+        });
+      }
+      const laneChanged =
+        lockedTask.status !== "in-review" ||
+        (reviewColumn && lockedTask.columnId !== reviewColumn.id);
       await tx
         .update(taskTable)
-        .set({ status: "in-review", updatedAt: now })
+        .set({
+          status: "in-review",
+          ...(reviewColumn ? { columnId: reviewColumn.id } : {}),
+          ...(laneChanged
+            ? { contentRevision: lockedTask.contentRevision + 1 }
+            : {}),
+          updatedAt: now,
+        })
         .where(eq(taskTable.id, taskId));
       // SPEC-kaneo-wavefix-v0-2 (T8): board cards must update in real time.
       // Without this event the execution path mutated the row silently and
@@ -3139,15 +3477,27 @@ export async function releaseTaskRun({
     state: nextState,
   });
 
+  const idempotencyInput = {
+    userId,
+    operation: IDEMPOTENCY_OPERATIONS.release,
+    requestKey: normalizedKey,
+    requestHash,
+    runId,
+  };
+  const preflightReplay = await getIdempotencyReplay(db, idempotencyInput);
+  if (preflightReplay) return preflightReplay;
   const result = await db.transaction(async (tx) => {
-    const replay = await getIdempotencyReplay(tx, {
-      userId,
-      operation: IDEMPOTENCY_OPERATIONS.release,
-      requestKey: normalizedKey,
-      requestHash,
-      runId,
-    });
+    await lockExecutionTaskScope(tx, taskId);
+    await tx
+      .select({ id: taskRunTable.id })
+      .from(taskRunTable)
+      .where(and(eq(taskRunTable.id, runId), eq(taskRunTable.taskId, taskId)))
+      .limit(1)
+      .for("update");
+    const replay = await getIdempotencyReplay(tx, idempotencyInput);
     if (replay) return replay;
+    const reservedReplay = await reserveIdempotency(tx, idempotencyInput);
+    if (reservedReplay) return reservedReplay;
 
     const { run, principal } = await assertCurrentLease(
       tx,
@@ -3315,15 +3665,27 @@ export async function createTaskRunCheckpoint({
     expectedRunRevision: expectedRevision ?? null,
   });
 
+  const idempotencyInput = {
+    userId,
+    operation: IDEMPOTENCY_OPERATIONS.checkpoint,
+    requestKey: normalizedKey,
+    requestHash,
+    runId,
+  };
+  const preflightReplay = await getIdempotencyReplay(db, idempotencyInput);
+  if (preflightReplay) return preflightReplay;
   const result = await db.transaction(async (tx) => {
-    const replay = await getIdempotencyReplay(tx, {
-      userId,
-      operation: IDEMPOTENCY_OPERATIONS.checkpoint,
-      requestKey: normalizedKey,
-      requestHash,
-      runId,
-    });
+    await lockExecutionTaskScope(tx, taskId);
+    await tx
+      .select({ id: taskRunTable.id })
+      .from(taskRunTable)
+      .where(and(eq(taskRunTable.id, runId), eq(taskRunTable.taskId, taskId)))
+      .limit(1)
+      .for("update");
+    const replay = await getIdempotencyReplay(tx, idempotencyInput);
     if (replay) return replay;
+    const reservedReplay = await reserveIdempotency(tx, idempotencyInput);
+    if (reservedReplay) return reservedReplay;
 
     const { run, principal } = await assertCurrentLease(
       tx,
@@ -3581,16 +3943,39 @@ export async function supervisorReportTaskRun({
     expectedRunRevision: expectedRevision ?? null,
   });
 
+  const idempotencyInput = {
+    userId,
+    operation: IDEMPOTENCY_OPERATIONS.supervisorReport,
+    requestKey: normalizedKey,
+    requestHash,
+    runId,
+  };
+  const preflightReplay = await getIdempotencyReplay(db, idempotencyInput);
+  if (preflightReplay) return preflightReplay;
+  const [plainRun] = await db
+    .select({ scheduleId: taskRunTable.scheduleId })
+    .from(taskRunTable)
+    .where(and(eq(taskRunTable.id, runId), eq(taskRunTable.taskId, taskId)))
+    .limit(1);
   const result = await db.transaction(async (tx) => {
-    const replay = await getIdempotencyReplay(tx, {
-      userId,
-      operation: IDEMPOTENCY_OPERATIONS.supervisorReport,
-      requestKey: normalizedKey,
-      requestHash,
-      runId,
-    });
-    if (replay) return replay;
-
+    await lockExecutionTaskScope(tx, taskId);
+    if (plainRun?.scheduleId) {
+      const [schedule] = await tx
+        .select({
+          id: executionScheduleTable.id,
+          taskId: executionScheduleTable.taskId,
+        })
+        .from(executionScheduleTable)
+        .where(eq(executionScheduleTable.id, plainRun.scheduleId))
+        .limit(1)
+        .for("update");
+      if (!schedule || schedule.taskId !== taskId) {
+        throw new HTTPException(409, {
+          message:
+            "Supervisor schedule/task identity changed while acquiring locks",
+        });
+      }
+    }
     const [run] = await tx
       .select()
       .from(taskRunTable)
@@ -3598,6 +3983,21 @@ export async function supervisorReportTaskRun({
       .limit(1)
       .for("update");
     if (!run) throw new HTTPException(404, { message: "Task run not found" });
+    if (run.scheduleId !== (plainRun?.scheduleId ?? null)) {
+      throw new HTTPException(409, {
+        message: "Supervisor run schedule changed while acquiring locks",
+      });
+    }
+    await tx
+      .select({ id: executionScheduleOccurrenceTable.id })
+      .from(executionScheduleOccurrenceTable)
+      .where(eq(executionScheduleOccurrenceTable.runId, runId))
+      .orderBy(asc(executionScheduleOccurrenceTable.id))
+      .for("update");
+    const replay = await getIdempotencyReplay(tx, idempotencyInput);
+    if (replay) return replay;
+    const reservedReplay = await reserveIdempotency(tx, idempotencyInput);
+    if (reservedReplay) return reservedReplay;
     // SPEC-kaneo-phase-cards-full-run-server-v0-1: the dispatcher cannot
     // terminalize a FULL mapped run — phase lifecycle is fenced server-side.
     if ((await getPhaseCardContext(tx, taskId)).isFullRun) {
@@ -3857,7 +4257,10 @@ export async function insertExecutionRunMarkerBestEffort(input: {
         .from(agentSessionPresenceTable)
         .where(
           and(
-            eq(agentSessionPresenceTable.agentPrincipalId, run.agentPrincipalId),
+            eq(
+              agentSessionPresenceTable.agentPrincipalId,
+              run.agentPrincipalId,
+            ),
             gte(agentSessionPresenceTable.lastSeenAt, freshCutoff),
           ),
         )
@@ -4112,28 +4515,26 @@ export async function createControlRequest({
     expectedTaskRevision: expectedTask ?? null,
     expectedRunRevision: expectedRun ?? null,
   });
+  if (!actorUserId?.trim()) {
+    throw new HTTPException(401, {
+      message: "An authenticated user is required for control requests",
+    });
+  }
+  const idempotencyInput = {
+    userId: actorUserId,
+    operation: IDEMPOTENCY_OPERATIONS.controlRequest,
+    requestKey: requestKeyTrimmed,
+    requestHash,
+    runId: normalizedRunId,
+  };
+  const preflightReplay = await getIdempotencyReplay<{
+    outcome: "created" | "replayed";
+    request: Record<string, unknown>;
+  }>(db, idempotencyInput);
+  if (preflightReplay) return preflightReplay;
 
   return db.transaction(async (tx) => {
-    const replay = await getIdempotencyReplay(tx, {
-      userId: actorUserId ?? "",
-      operation: IDEMPOTENCY_OPERATIONS.controlRequest,
-      requestKey: requestKeyTrimmed,
-      requestHash,
-      runId: normalizedRunId,
-    });
-    if (replay) {
-      return {
-        outcome: "replayed" as const,
-        request: replay as unknown as Record<string, unknown>,
-      };
-    }
-
-    const [task] = await tx
-      .select({ id: taskTable.id, projectId: taskTable.projectId })
-      .from(taskTable)
-      .where(eq(taskTable.id, normalizedTaskId))
-      .limit(1);
-    if (!task) throw new HTTPException(404, { message: "Task not found" });
+    await lockExecutionTaskScope(tx, normalizedTaskId);
     if (normalizedRunId) {
       const [run] = await tx
         .select({ id: taskRunTable.id })
@@ -4144,13 +4545,24 @@ export async function createControlRequest({
             eq(taskRunTable.taskId, normalizedTaskId),
           ),
         )
-        .limit(1);
+        .limit(1)
+        .for("update");
       if (!run) {
         throw new HTTPException(404, {
           message: "Task run not found for task",
         });
       }
     }
+    const replay = await getIdempotencyReplay<{
+      outcome: "created" | "replayed";
+      request: Record<string, unknown>;
+    }>(tx, idempotencyInput);
+    if (replay) return replay;
+    const reservedReplay = await reserveIdempotency<{
+      outcome: "created" | "replayed";
+      request: Record<string, unknown>;
+    }>(tx, idempotencyInput);
+    if (reservedReplay) return reservedReplay;
 
     const [created] = await tx
       .insert(executionControlRequestTable)
@@ -4196,20 +4608,40 @@ export async function createControlRequest({
           expectedRunRevision: existing.expectedRunRevision,
         }) === requestHash
       ) {
-        return {
+        const response = {
           outcome: "replayed" as const,
           request: serializeControlRequest(existing),
         };
+        await saveIdempotencyResponse(tx, {
+          userId: actorUserId,
+          agentPrincipalId: null,
+          runId: normalizedRunId,
+          operation: IDEMPOTENCY_OPERATIONS.controlRequest,
+          requestKey: requestKeyTrimmed,
+          requestHash,
+          response: response as unknown as Record<string, unknown>,
+        });
+        return response;
       }
       throw new HTTPException(409, {
         message:
           "requestId already exists with a different payload (idempotency conflict)",
       });
     }
-    return {
+    const response = {
       outcome: "created" as const,
       request: serializeControlRequest(created),
     };
+    await saveIdempotencyResponse(tx, {
+      userId: actorUserId,
+      agentPrincipalId: null,
+      runId: normalizedRunId,
+      operation: IDEMPOTENCY_OPERATIONS.controlRequest,
+      requestKey: requestKeyTrimmed,
+      requestHash,
+      response: response as unknown as Record<string, unknown>,
+    });
+    return response;
   });
 }
 
@@ -4702,414 +5134,595 @@ export async function reviewTaskRun({
     expectedRunRevision: expectedRunRevisionValue ?? null,
     reviewHeadSha: normalizedReviewHeadSha ?? null,
   });
-
-  const result = await db.transaction(async (tx) => {
-    const executionFlag = getParentReviewExecutionFlag(
-      normalizedDecision,
-      normalizedAction,
-    );
-    if (executionFlag) {
-      await assertExecutionFlagEnabled(
-        executionFlag,
-        { taskId, runId, reason: "parent_review" },
-        tx,
-      );
-    }
-
-    const replay = await getIdempotencyReplay(tx, {
-      userId,
-      operation: IDEMPOTENCY_OPERATIONS.review,
-      requestKey: normalizedKey,
-      requestHash,
-      runId,
-    });
-    if (replay) return { response: replay, taskStatusChanged: null };
-
-    // Keep task -> run lock ordering identical to status/move/claim paths.
-    // Without the task lock, a direct status writer could race this review
-    // transaction between the run decision and task finalization.
-    const { task, manifest, integration } = await getTaskContext(
+  const idempotencyInput = {
+    userId,
+    operation: IDEMPOTENCY_OPERATIONS.review,
+    requestKey: normalizedKey,
+    requestHash,
+    runId,
+  };
+  const executionFlag = getParentReviewExecutionFlag(
+    normalizedDecision,
+    normalizedAction,
+  );
+  if (executionFlag) {
+    await assertExecutionFlagEnabled(executionFlag, {
       taskId,
-      tx,
-      true,
-    );
-    const [run] = await tx
-      .select()
+      runId,
+      reason: "parent_review",
+    });
+  }
+  const preflightReplay = await getIdempotencyReplay(db, idempotencyInput);
+  if (preflightReplay) return preflightReplay;
+
+  const verifiesGithubReceipt =
+    normalizedDecision === "approve" &&
+    (normalizedAction === "create_pr" || normalizedAction === "merge") &&
+    normalizedPrResult?.status === "PASS";
+  let verifiedPrResult = normalizedPrResult;
+  let verifiedReviewHeadSha = normalizedReviewHeadSha;
+  let verifiedIntegration: typeof githubIntegrationTable.$inferSelect | null =
+    null;
+  if (verifiesGithubReceipt && normalizedPrResult) {
+    const [runSnapshot] = await db
+      .select({ commitSha: taskRunTable.commitSha })
       .from(taskRunTable)
       .where(and(eq(taskRunTable.id, runId), eq(taskRunTable.taskId, taskId)))
-      .limit(1)
-      .for("update");
-    if (!run) throw new HTTPException(404, { message: "Task run not found" });
-    if (!run.agentPrincipalId) {
-      throw new HTTPException(409, {
-        message: "Task run has no worker principal to review",
-      });
-    }
-    const [workerPrincipal] = await tx
-      .select({
-        id: agentPrincipalTable.id,
-        userId: agentPrincipalTable.userId,
-        runtimeId: agentPrincipalTable.runtimeId,
-        isActive: agentPrincipalTable.isActive,
-      })
-      .from(agentPrincipalTable)
-      .where(eq(agentPrincipalTable.id, run.agentPrincipalId))
       .limit(1);
-    if (!workerPrincipal) {
-      throw new HTTPException(409, {
-        message: "Task run worker principal is no longer available",
-      });
-    }
-    if (!workerPrincipal.isActive) {
-      throw new HTTPException(409, {
-        message: "Task run worker principal is inactive",
-      });
-    }
-
-    // Review authority comes from the authenticated session/API-key user. The
-    // optional X-Kaneo-Agent-Principal header is caller-controlled metadata and
-    // is deliberately ignored: a worker must not select another principal it
-    // owns to masquerade as a parent. A distinct authenticated principal owner
-    // is the fail-closed boundary for native parent/worker separation.
-    if (workerPrincipal.userId === userId) {
-      throw new HTTPException(403, {
-        message:
-          "The authenticated parent identity must be distinct from the worker principal",
-      });
-    }
-
-    if (run.state === "finalized" || run.state === "rejected") {
-      throw new HTTPException(409, {
-        message: "Terminal task runs cannot be reviewed again",
-      });
-    }
-    if (
-      normalizedReviewHeadSha &&
-      (!run.commitSha ||
-        normalizedReviewHeadSha.toLowerCase() !== run.commitSha.toLowerCase())
-    ) {
-      throw new HTTPException(409, {
-        message: "reviewHeadSha must equal the reviewed run commitSha",
-      });
-    }
-
-    const latestRun = await getLatestTaskRunForGate(tx, taskId, true);
-    if (!latestRun || latestRun.id !== run.id) {
-      throw new HTTPException(409, {
-        message: "Only the latest task run can be reviewed",
-      });
-    }
-
-    let nextState: TaskRunState;
-    let blocker: string | null = null;
-    let nextAction: string | null = null;
-    let finalizationReceipt: Record<string, unknown> | null = null;
-    let prFields: {
-      prNumber?: number;
-      prUrl?: string;
-      prState?: string;
-    } = {};
-    if (normalizedDecision === "reject") {
-      nextState = "rejected";
-    } else {
-      if (
-        !normalizedVerification ||
-        !("verificationProfile" in normalizedVerification)
-      ) {
-        throw new HTTPException(400, {
-          message: "Approval verification is required",
-        });
-      }
-      const approvalVerification =
-        normalizedVerification as ParentReviewVerification;
-      assertParentReviewableRun(
-        run,
-        workerPrincipal.runtimeId,
-        manifest,
-        approvalVerification,
+    const expectedHeadSha = normalizedReviewHeadSha ?? runSnapshot?.commitSha;
+    verifiedReviewHeadSha = expectedHeadSha ?? undefined;
+    if (!expectedHeadSha) {
+      throw new ReviewReceiptError(
+        409,
+        "review_receipt_invalid",
+        "The reviewed run has no commit SHA for GitHub PR verification",
       );
-      if (normalizedAction === "none") {
-        // Spec: action=none must never finalize a run. It would be a kill-
-        // switch bypass around the merge gate.
-        throw new HTTPException(409, {
-          message:
-            "Approval requires action create_pr or merge; action none cannot finalize a run",
-        });
-      }
-      const policyKey =
-        normalizedAction === "create_pr" ? "allowPrCreate" : "allowMerge";
-      const policyAllowsAction = manifest.policy[policyKey] === true;
-      if (!policyAllowsAction) {
-        // Gate blocked: keep the run in_review so the parent can retry after
-        // fixing manifest policy/credentials; never swallow it into a
-        // terminal state here.
-        nextState = "in_review";
-        blocker = "credential_blocked";
-        nextAction = `Manifest policy ${policyKey} must be true and a reviewed host credential adapter is required`;
-        await recordExecutionMetric(
-          normalizedAction === "create_pr"
-            ? "pr_gate_blocked"
-            : "merge_gate_blocked",
-          { taskId, runId, reason: "manifest_policy" },
-        );
-      } else if (normalizedPrResult?.status !== "PASS") {
-        await recordExecutionMetric(
-          normalizedAction === "create_pr"
-            ? "pr_gate_blocked"
-            : "merge_gate_blocked",
-          {
-            taskId,
-            runId,
-            reason: normalizedPrResult?.blocker ?? "adapter_blocked",
-          },
-        );
-        nextState = "in_review";
-        blocker = normalizedPrResult?.blocker ?? "credential_blocked";
-        nextAction =
-          normalizedPrResult?.reason ??
-          `A passing host credential adapter result is required for ${normalizedAction}`;
-      } else {
-        try {
-          assertPrResultMatchesIntegration(normalizedPrResult, integration);
-        } catch (error) {
-          await recordExecutionMetric(
-            normalizedAction === "create_pr"
-              ? "pr_gate_blocked"
-              : "merge_gate_blocked",
-            { taskId, runId, reason: "repository_mismatch" },
-          );
-          throw error;
-        }
-        if (
-          normalizedAction === "merge" &&
-          // SPEC-kaneo-wavefix-v0-2 (T13): a merge may carry a PR created in
-          // the same parent-review operation (run.prNumber was null and the
-          // guard auto-created it). Only reject when the run ALREADY had a PR
-          // and the evidence points at a different one.
-          (run.prNumber
-            ? normalizedPrResult.prNumber !== run.prNumber ||
-              (run.prUrl && normalizedPrResult.prUrl !== run.prUrl)
-            : !normalizedPrResult.prNumber ||
-              !normalizedPrResult.prUrl ||
-              normalizedPrResult.status !== "PASS")
-        ) {
-          await recordExecutionMetric("merge_gate_blocked", {
-            taskId,
-            runId,
-            reason: "pull_request_mismatch",
-          });
-          throw new HTTPException(409, {
-            message:
-              "Merge evidence must match the pull request recorded on the run",
-          });
-        }
-        prFields = {
-          prNumber: normalizedPrResult.prNumber,
-          prUrl: normalizedPrResult.prUrl,
-          prState: normalizedPrResult.prState,
-        };
-        if (normalizedAction === "create_pr") {
-          // Creating a PR records the review and leaves the final merge gate open.
-          nextState = "in_review";
-          nextAction = "Human merge gate is required before task finalization";
-        } else {
-          // SPEC-kaneo-phase-cards-full-run-server-v0-1: finalization of a
-          // FULL mapped run cannot skip phases — exact required set, every
-          // phase done with checkpoint proof, projections repaired, or 409.
-          await assertFullRunFinalizationGate(tx, { taskId });
-          nextState = "finalized";
-          finalizationReceipt = {
-            receiptId: `review-${normalizedKey}`,
-            prNumber: normalizedPrResult.prNumber ?? null,
-            prUrl: normalizedPrResult.prUrl ?? null,
-            mergeCommitSha: normalizedPrResult.mergeCommitSha ?? null,
-            verifiedAt: new Date().toISOString(),
-            receiptHash: stableHash({
-              prNumber: normalizedPrResult.prNumber ?? null,
-              prUrl: normalizedPrResult.prUrl ?? null,
-              mergeCommitSha: normalizedPrResult.mergeCommitSha ?? null,
-              reviewHeadSha: normalizedReviewHeadSha ?? null,
-            }),
-          };
-        }
-      }
     }
+    const taskContext = await getTaskContext(
+      taskId,
+      db,
+      false,
+      "review_receipt_unavailable",
+    );
+    verifiedIntegration = taskContext.integration;
+    verifiedPrResult = await verifyParentReviewPrReceipt({
+      result: normalizedPrResult,
+      action: normalizedAction,
+      integration: taskContext.integration,
+      expectedHeadSha,
+    });
+  }
 
-    let taskStatusChanged: {
+  const needsPhaseProjectionLocks =
+    normalizedDecision === "reject" ||
+    (normalizedDecision === "approve" &&
+      normalizedAction === "merge" &&
+      verifiedPrResult?.status === "PASS");
+  let phaseDiscovery = needsPhaseProjectionLocks
+    ? await discoverPhaseProjectionSet(taskId, true)
+    : null;
+
+  let result!: {
+    response: TaskRunResponse;
+    taskStatusChanged: {
       taskId: string;
       projectId: string;
       title: string;
       oldStatus: string;
-    } | null = null;
-    if (nextState === "finalized") {
-      const [doneColumn] = await tx
-        .select({ id: columnTable.id })
-        .from(columnTable)
-        .where(
-          and(
-            eq(columnTable.projectId, task.projectId),
-            eq(columnTable.slug, "done"),
-          ),
-        )
-        .limit(1);
-      if (!doneColumn) {
-        throw new HTTPException(409, {
-          message: "Project has no done column for parent finalization",
-        });
-      }
-      // CAS the task revision, then switch execution authority state + the
-      // Kanban presentation mapping in the same transaction.
-      await bumpTaskRevision(tx, {
-        taskId,
-        expected: expectedTaskRevisionValue ?? undefined,
-      });
-      await tx
-        .update(taskTable)
-        .set({
-          status: "done",
-          columnId: doneColumn.id,
-          executionState: "done",
-          updatedAt: new Date(),
-        })
-        .where(eq(taskTable.id, taskId));
-      taskStatusChanged = {
-        taskId,
-        projectId: task.projectId,
-        title: task.title,
-        oldStatus: task.status,
-      };
-    } else if (nextState === "rejected") {
-      // Reject atomically requeues the task as ready for a branch-per-run
-      // retry; the Kanban mapping follows the execution authority state.
-      const [todoColumn] = await tx
-        .select({ id: columnTable.id })
-        .from(columnTable)
-        .where(
-          and(
-            eq(columnTable.projectId, task.projectId),
-            eq(columnTable.slug, "to-do"),
-          ),
-        )
-        .limit(1);
-      if (!todoColumn) {
-        throw new HTTPException(409, {
-          message: "Project has no to-do column for rejection requeue",
-        });
-      }
-      await bumpTaskRevision(tx, {
-        taskId,
-        expected: expectedTaskRevisionValue ?? undefined,
-      });
-      await tx
-        .update(taskTable)
-        .set({
-          status: "to-do",
-          columnId: todoColumn.id,
-          executionState: "ready",
-          updatedAt: new Date(),
-        })
-        .where(eq(taskTable.id, taskId));
-      // SPEC-kaneo-phase-cards-full-run-server-v0-1: parent reject resets the
-      // entire phase ledger to pending in the same transaction (fresh runs
-      // never skip phases via old status); the reset receipt rides the reason.
-      await resetPhaseLedgerForReject(
-        tx,
-        taskId,
-        normalizedReason ?? "parent rejected the run",
-      );
+    } | null;
+  };
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (needsPhaseProjectionLocks) {
+      phaseDiscovery = await discoverPhaseProjectionSet(taskId, true);
     }
+    try {
+      result = await db.transaction(async (tx) => {
+        let phasePreparation: Awaited<
+          ReturnType<typeof lockProjectionProjectsAndTasks>
+        > | null = null;
+        let task: Pick<
+          typeof taskTable.$inferSelect,
+          "id" | "projectId" | "title" | "status"
+        >;
+        if (phaseDiscovery) {
+          phasePreparation = await lockProjectionProjectsAndTasks(
+            tx,
+            phaseDiscovery,
+          );
+          if (
+            phasePreparation.drifted > 0 ||
+            phasePreparation.projectFenceChanged
+          ) {
+            throw new ProjectionDiscoveryDriftError(phasePreparation.drifted);
+          }
+          task = (await getTaskContext(taskId, tx)).task;
+        } else {
+          task = await lockExecutionTaskScope(tx, taskId);
+        }
+        const { manifest } = await getTaskContext(taskId, tx);
+        const [run] = await tx
+          .select()
+          .from(taskRunTable)
+          .where(
+            and(eq(taskRunTable.id, runId), eq(taskRunTable.taskId, taskId)),
+          )
+          .limit(1)
+          .for("update");
+        if (!run)
+          throw new HTTPException(404, { message: "Task run not found" });
+        const latestRun = await getLatestTaskRunForGate(tx, taskId, true);
+        const preparedPhaseRows = phasePreparation
+          ? await lockFullRunPhaseRows(tx, taskId, phasePreparation)
+          : null;
+        if (
+          preparedPhaseRows?.projectionLocks.drifted ||
+          preparedPhaseRows?.projectionLocks.projectFenceChanged
+        ) {
+          throw new ProjectionDiscoveryDriftError(
+            preparedPhaseRows.projectionLocks.drifted,
+          );
+        }
+        const [integration] = await tx
+          .select()
+          .from(githubIntegrationTable)
+          .where(
+            and(
+              eq(githubIntegrationTable.projectId, task.projectId),
+              eq(githubIntegrationTable.isActive, true),
+            ),
+          )
+          .limit(1)
+          .for("update");
+        if (!integration) {
+          throw new HTTPException(409, {
+            message: "Active GitHub integration is required for execution",
+          });
+        }
+        if (
+          verifiedIntegration &&
+          (integration.id !== verifiedIntegration.id ||
+            integration.installationId !== verifiedIntegration.installationId ||
+            integration.repositoryOwner !==
+              verifiedIntegration.repositoryOwner ||
+            integration.repositoryName !== verifiedIntegration.repositoryName)
+        ) {
+          throw new ReviewReceiptError(
+            409,
+            "review_receipt_invalid",
+            "GitHub integration changed while verifying the PR receipt",
+          );
+        }
+        if (executionFlag) {
+          await assertExecutionFlagEnabled(
+            executionFlag,
+            { taskId, runId, reason: "parent_review" },
+            tx,
+          );
+        }
+        const replay = await getIdempotencyReplay(tx, idempotencyInput);
+        if (replay) return { response: replay, taskStatusChanged: null };
+        const reservedReplay = await reserveIdempotency(tx, idempotencyInput);
+        if (reservedReplay) {
+          return { response: reservedReplay, taskStatusChanged: null };
+        }
+        if (!run.agentPrincipalId) {
+          throw new HTTPException(409, {
+            message: "Task run has no worker principal to review",
+          });
+        }
+        const [workerPrincipal] = await tx
+          .select({
+            id: agentPrincipalTable.id,
+            userId: agentPrincipalTable.userId,
+            runtimeId: agentPrincipalTable.runtimeId,
+            isActive: agentPrincipalTable.isActive,
+          })
+          .from(agentPrincipalTable)
+          .where(eq(agentPrincipalTable.id, run.agentPrincipalId))
+          .limit(1);
+        if (!workerPrincipal) {
+          throw new HTTPException(409, {
+            message: "Task run worker principal is no longer available",
+          });
+        }
+        if (!workerPrincipal.isActive) {
+          throw new HTTPException(409, {
+            message: "Task run worker principal is inactive",
+          });
+        }
 
-    const parentReview = {
-      decision: normalizedDecision,
-      action: normalizedAction,
-      reviewerUserId: userId,
-      workerPrincipalId: workerPrincipal.id,
-      reason: normalizedReason ?? null,
-      verification: normalizedVerification ?? null,
-      prResult: normalizedPrResult ?? null,
-      blocker,
-      nextAction,
-    };
-    const nextEvidence = {
-      ...(run.evidence ?? {}),
-      parentReview,
-    };
-    if (
-      expectedRunRevisionValue !== undefined &&
-      expectedRunRevisionValue !== run.runRevision
-    ) {
-      throw new HTTPException(409, {
-        message: "Stale expectedRunRevision: run changed before review",
-      });
-    }
-    const [updated] = await tx
-      .update(taskRunTable)
-      .set({
-        state: nextState,
-        leaseActive: false,
-        blocker,
-        nextAction,
-        evidence: nextEvidence,
-        ...(finalizationReceipt ? { finalizationReceipt } : {}),
-        runRevision: sql`${taskRunTable.runRevision} + 1`,
-        ...prFields,
-        updatedAt: new Date(),
-      })
-      .where(eq(taskRunTable.id, runId))
-      .returning();
-    if (!updated) {
-      throw new HTTPException(409, {
-        message: "Task run changed before review",
-      });
-    }
+        // Review authority comes from the authenticated session/API-key user. The
+        // optional X-Kaneo-Agent-Principal header is caller-controlled metadata and
+        // is deliberately ignored: a worker must not select another principal it
+        // owns to masquerade as a parent. A distinct authenticated principal owner
+        // is the fail-closed boundary for native parent/worker separation.
+        if (workerPrincipal.userId === userId) {
+          throw new HTTPException(403, {
+            message:
+              "The authenticated parent identity must be distinct from the worker principal",
+          });
+        }
 
-    await tx.insert(taskRunEvidenceTable).values({
-      runId,
-      agentPrincipalId: run.agentPrincipalId,
-      kind: "parent_review",
-      payload: parentReview,
-    });
+        if (run.state === "finalized" || run.state === "rejected") {
+          throw new HTTPException(409, {
+            message: "Terminal task runs cannot be reviewed again",
+          });
+        }
+        if (
+          verifiedReviewHeadSha &&
+          (!run.commitSha ||
+            verifiedReviewHeadSha.toLowerCase() !== run.commitSha.toLowerCase())
+        ) {
+          throw new HTTPException(409, {
+            message: "reviewHeadSha must equal the reviewed run commitSha",
+          });
+        }
 
-    // Transactional outbox: terminal review outcomes always notify Telegram.
-    if (nextState === "finalized") {
-      await enqueueNotificationEvent(tx, {
-        taskId,
-        runId,
-        kind: "done",
-        payload: {
-          taskId,
+        if (!latestRun || latestRun.id !== run.id) {
+          throw new HTTPException(409, {
+            message: "Only the latest task run can be reviewed",
+          });
+        }
+
+        let nextState: TaskRunState;
+        let blocker: string | null = null;
+        let nextAction: string | null = null;
+        let finalizationReceipt: Record<string, unknown> | null = null;
+        let prFields: {
+          prNumber?: number;
+          prUrl?: string;
+          prState?: string;
+        } = {};
+        if (normalizedDecision === "reject") {
+          nextState = "rejected";
+        } else {
+          if (
+            !normalizedVerification ||
+            !("verificationProfile" in normalizedVerification)
+          ) {
+            throw new HTTPException(400, {
+              message: "Approval verification is required",
+            });
+          }
+          const approvalVerification =
+            normalizedVerification as ParentReviewVerification;
+          assertParentReviewableRun(
+            run,
+            workerPrincipal.runtimeId,
+            manifest,
+            approvalVerification,
+          );
+          if (normalizedAction === "none") {
+            // Spec: action=none must never finalize a run. It would be a kill-
+            // switch bypass around the merge gate.
+            throw new HTTPException(409, {
+              message:
+                "Approval requires action create_pr or merge; action none cannot finalize a run",
+            });
+          }
+          const policyKey =
+            normalizedAction === "create_pr" ? "allowPrCreate" : "allowMerge";
+          const policyAllowsAction = manifest.policy[policyKey] === true;
+          if (!policyAllowsAction) {
+            // Gate blocked: keep the run in_review so the parent can retry after
+            // fixing manifest policy/credentials; never swallow it into a
+            // terminal state here.
+            nextState = "in_review";
+            blocker = "credential_blocked";
+            nextAction = `Manifest policy ${policyKey} must be true and a reviewed host credential adapter is required`;
+            await recordExecutionMetric(
+              normalizedAction === "create_pr"
+                ? "pr_gate_blocked"
+                : "merge_gate_blocked",
+              { taskId, runId, reason: "manifest_policy" },
+            );
+          } else if (verifiedPrResult?.status !== "PASS") {
+            await recordExecutionMetric(
+              normalizedAction === "create_pr"
+                ? "pr_gate_blocked"
+                : "merge_gate_blocked",
+              {
+                taskId,
+                runId,
+                reason: verifiedPrResult?.blocker ?? "adapter_blocked",
+              },
+            );
+            nextState = "in_review";
+            blocker = verifiedPrResult?.blocker ?? "credential_blocked";
+            nextAction =
+              verifiedPrResult?.reason ??
+              `A passing host credential adapter result is required for ${normalizedAction}`;
+          } else {
+            const acceptedPrResult = verifiedPrResult;
+            if (!acceptedPrResult) {
+              throw new ReviewReceiptError(
+                409,
+                "review_receipt_invalid",
+                "A verified GitHub PR receipt is required",
+              );
+            }
+            try {
+              assertPrResultMatchesIntegration(acceptedPrResult, integration);
+            } catch (error) {
+              await recordExecutionMetric(
+                normalizedAction === "create_pr"
+                  ? "pr_gate_blocked"
+                  : "merge_gate_blocked",
+                { taskId, runId, reason: "repository_mismatch" },
+              );
+              throw error;
+            }
+            if (
+              normalizedAction === "merge" &&
+              // SPEC-kaneo-wavefix-v0-2 (T13): a merge may carry a PR created in
+              // the same parent-review operation (run.prNumber was null and the
+              // guard auto-created it). Only reject when the run ALREADY had a PR
+              // and the evidence points at a different one.
+              (run.prNumber
+                ? acceptedPrResult.prNumber !== run.prNumber ||
+                  (run.prUrl && acceptedPrResult.prUrl !== run.prUrl)
+                : !acceptedPrResult.prNumber ||
+                  !acceptedPrResult.prUrl ||
+                  acceptedPrResult.status !== "PASS")
+            ) {
+              await recordExecutionMetric("merge_gate_blocked", {
+                taskId,
+                runId,
+                reason: "pull_request_mismatch",
+              });
+              throw new HTTPException(409, {
+                message:
+                  "Merge evidence must match the pull request recorded on the run",
+              });
+            }
+            prFields = {
+              prNumber: acceptedPrResult.prNumber,
+              prUrl: acceptedPrResult.prUrl,
+              prState: acceptedPrResult.prState,
+            };
+            if (normalizedAction === "create_pr") {
+              // Creating a PR records the review and leaves the final merge gate open.
+              nextState = "in_review";
+              nextAction =
+                "Human merge gate is required before task finalization";
+            } else {
+              // SPEC-kaneo-phase-cards-full-run-server-v0-1: finalization of a
+              // FULL mapped run cannot skip phases — exact required set, every
+              // phase done with checkpoint proof, projections repaired, or 409.
+              if (!preparedPhaseRows) {
+                throw new Error(
+                  "review finalization was missing its locked phase prelude",
+                );
+              }
+              await assertFullRunFinalizationGate(tx, {
+                taskId,
+                prepared: preparedPhaseRows,
+              });
+              nextState = "finalized";
+              finalizationReceipt = {
+                receiptId: `review-${normalizedKey}`,
+                prNumber: acceptedPrResult.prNumber ?? null,
+                prUrl: acceptedPrResult.prUrl ?? null,
+                mergeCommitSha: acceptedPrResult.mergeCommitSha ?? null,
+                verifiedAt: new Date().toISOString(),
+                receiptHash: stableHash({
+                  prNumber: acceptedPrResult.prNumber ?? null,
+                  prUrl: acceptedPrResult.prUrl ?? null,
+                  mergeCommitSha: acceptedPrResult.mergeCommitSha ?? null,
+                  reviewHeadSha: normalizedReviewHeadSha ?? null,
+                }),
+              };
+            }
+          }
+        }
+
+        let taskStatusChanged: {
+          taskId: string;
+          projectId: string;
+          title: string;
+          oldStatus: string;
+        } | null = null;
+        if (nextState === "finalized") {
+          const [doneColumn] = await tx
+            .select({ id: columnTable.id })
+            .from(columnTable)
+            .where(
+              and(
+                eq(columnTable.projectId, task.projectId),
+                eq(columnTable.slug, "done"),
+              ),
+            )
+            .limit(1);
+          if (!doneColumn) {
+            throw new HTTPException(409, {
+              message: "Project has no done column for parent finalization",
+            });
+          }
+          // CAS the task revision, then switch execution authority state + the
+          // Kanban presentation mapping in the same transaction.
+          await bumpTaskRevision(tx, {
+            taskId,
+            expected: expectedTaskRevisionValue ?? undefined,
+          });
+          await tx
+            .update(taskTable)
+            .set({
+              status: "done",
+              columnId: doneColumn.id,
+              executionState: "done",
+              contentRevision: sql`${taskTable.contentRevision} + 1`,
+              updatedAt: new Date(),
+            })
+            .where(eq(taskTable.id, taskId));
+          taskStatusChanged = {
+            taskId,
+            projectId: task.projectId,
+            title: task.title,
+            oldStatus: task.status,
+          };
+        } else if (nextState === "rejected") {
+          // Reject atomically requeues the task as ready for a branch-per-run
+          // retry; the Kanban mapping follows the execution authority state.
+          const [todoColumn] = await tx
+            .select({ id: columnTable.id })
+            .from(columnTable)
+            .where(
+              and(
+                eq(columnTable.projectId, task.projectId),
+                eq(columnTable.slug, "to-do"),
+              ),
+            )
+            .limit(1);
+          if (!todoColumn) {
+            throw new HTTPException(409, {
+              message: "Project has no to-do column for rejection requeue",
+            });
+          }
+          await bumpTaskRevision(tx, {
+            taskId,
+            expected: expectedTaskRevisionValue ?? undefined,
+          });
+          await tx
+            .update(taskTable)
+            .set({
+              status: "to-do",
+              columnId: todoColumn.id,
+              executionState: "ready",
+              contentRevision: sql`${taskTable.contentRevision} + 1`,
+              updatedAt: new Date(),
+            })
+            .where(eq(taskTable.id, taskId));
+          // SPEC-kaneo-phase-cards-full-run-server-v0-1: parent reject resets the
+          // entire phase ledger to pending in the same transaction (fresh runs
+          // never skip phases via old status); the reset receipt rides the reason.
+          if (!preparedPhaseRows) {
+            throw new Error(
+              "review rejection was missing its locked phase prelude",
+            );
+          }
+          await resetPhaseLedgerForReject(
+            tx,
+            taskId,
+            normalizedReason ?? "parent rejected the run",
+            {
+              ledger: preparedPhaseRows.ledger,
+              cards: preparedPhaseRows.cards,
+            },
+          );
+        }
+
+        const parentReview = {
+          decision: normalizedDecision,
+          action: normalizedAction,
+          reviewerUserId: userId,
+          workerPrincipalId: workerPrincipal.id,
+          reason: normalizedReason ?? null,
+          verification: normalizedVerification ?? null,
+          prResult: verifiedPrResult ?? null,
+          blocker,
+          nextAction,
+        };
+        const nextEvidence = {
+          ...(run.evidence ?? {}),
+          parentReview,
+        };
+        if (
+          expectedRunRevisionValue !== undefined &&
+          expectedRunRevisionValue !== run.runRevision
+        ) {
+          throw new HTTPException(409, {
+            message: "Stale expectedRunRevision: run changed before review",
+          });
+        }
+        const [updated] = await tx
+          .update(taskRunTable)
+          .set({
+            state: nextState,
+            leaseActive: false,
+            blocker,
+            nextAction,
+            evidence: nextEvidence,
+            ...(finalizationReceipt ? { finalizationReceipt } : {}),
+            runRevision: sql`${taskRunTable.runRevision} + 1`,
+            ...prFields,
+            updatedAt: new Date(),
+          })
+          .where(eq(taskRunTable.id, runId))
+          .returning();
+        if (!updated) {
+          throw new HTTPException(409, {
+            message: "Task run changed before review",
+          });
+        }
+
+        await tx.insert(taskRunEvidenceTable).values({
           runId,
-          branch: run.branchName,
-          commitSha: run.commitSha,
-          prNumber: updated.prNumber ?? null,
-          outcome: "finalized",
-        },
-      });
-    } else if (nextState === "rejected") {
-      await enqueueNotificationEvent(tx, {
-        taskId,
-        runId,
-        kind: "failed",
-        payload: {
-          taskId,
-          runId,
-          outcome: "parent_rejected",
-          reason: (normalizedReason ?? "").slice(0, 300),
-        },
-      });
-    }
+          agentPrincipalId: run.agentPrincipalId,
+          kind: "parent_review",
+          payload: parentReview,
+        });
 
-    const response = await saveIdempotencyResponse(tx, {
-      userId,
-      agentPrincipalId: run.agentPrincipalId,
-      runId,
-      operation: IDEMPOTENCY_OPERATIONS.review,
-      requestKey: normalizedKey,
-      requestHash,
-      response: serializeRun(updated),
-    });
-    return { response, taskStatusChanged };
-  });
+        // Transactional outbox: terminal review outcomes always notify Telegram.
+        if (nextState === "finalized") {
+          await enqueueNotificationEvent(tx, {
+            taskId,
+            runId,
+            kind: "done",
+            payload: {
+              taskId,
+              runId,
+              branch: run.branchName,
+              commitSha: run.commitSha,
+              prNumber: updated.prNumber ?? null,
+              outcome: "finalized",
+            },
+          });
+        } else if (nextState === "rejected") {
+          await enqueueNotificationEvent(tx, {
+            taskId,
+            runId,
+            kind: "failed",
+            payload: {
+              taskId,
+              runId,
+              outcome: "parent_rejected",
+              reason: (normalizedReason ?? "").slice(0, 300),
+            },
+          });
+        }
+
+        const response = await saveIdempotencyResponse(tx, {
+          userId,
+          agentPrincipalId: run.agentPrincipalId,
+          runId,
+          operation: IDEMPOTENCY_OPERATIONS.review,
+          requestKey: normalizedKey,
+          requestHash,
+          response: serializeRun(updated),
+        });
+        return { response, taskStatusChanged };
+      });
+      break;
+    } catch (error) {
+      if (error instanceof ProjectionDiscoveryDriftError) {
+        if (attempt < 2) continue;
+        const snapshot = await getProjectionSnapshot(taskId);
+        throw new ProjectionGateError(
+          "projection_drift",
+          `Projection discovery kept changing after three review attempts (${error.drifted} changes)`,
+          snapshot,
+        );
+      }
+      if (error instanceof ProjectionGateError) {
+        throw new ProjectionGateError(
+          error.code,
+          error.message,
+          await getProjectionSnapshot(taskId),
+        );
+      }
+      throw error;
+    }
+  }
 
   await publishTaskRunUpdated(taskId, runId, userId, result.response.state);
   // SPEC-kaneo-wavefix-v0-2 (T14): the API is the single chain authority.

@@ -1792,6 +1792,15 @@
         "review": {
           "approvalHint": "Approval still requires the guarded review workflow and verification evidence.",
           "error": "Unable to review execution run.",
+          "commitShaRequired": "У этого запуска нет корректного commit SHA. Review не отправлен.",
+          "recoveryProgress": "Сверка проекций (цепочка {{chain}}, шаг {{tick}}/{{maxTicks}})…",
+          "recoveryStopped": "Восстановление безопасно остановлено ({{reason}}). Обновите задачу и повторите review.",
+          "recoveryStopNetwork": "два неоднозначных сетевых ответа",
+          "recoveryStopChains": "три цепочки восстановления",
+          "recoveryStopReviewRetries": "две повторные попытки review",
+          "recoveryStopTicks": "десять шагов сверки",
+          "recoveryStopNoProgress": "состояние проекций перестало меняться",
+          "recoveryStopDrift": "расхождение проекций сохранялось два шага",
           "hint": "This run is waiting for an independent parent decision.",
           "reasonLabel": "Rejection reason",
           "reasonPlaceholder": "Explain what must be fixed before review can continue...",
@@ -1941,7 +1950,9 @@
       "statusHintAdjust": "Выберите статус для использования в целевом проекте.",
       "action": "Переместить задачу",
       "success": "Задача успешно перемещена",
-      "error": "Не удалось переместить задачу"
+      "error": "Не удалось переместить задачу",
+      "reorderChanged": "Эта колонка изменилась. Обновите доску и попробуйте снова.",
+      "reorderDataUnavailable": "Данные задачи неполны. Обновите доску перед перемещением."
     },
     "popover": {
       "assignee": {

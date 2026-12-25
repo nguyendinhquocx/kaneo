@@ -9,13 +9,12 @@
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createId } from "@paralleldrive/cuid2";
-import { and, desc, eq, inArray, isNull, lte, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import db from "../database";
-import { isTaskEffectivelyAgentHidden } from "../task/agent-hidden-visibility";
-import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
 import {
   agentPrincipalTable,
+  columnTable,
   executionPhaseCardTable,
   executionScheduleOccurrenceTable,
   executionScheduleTable,
@@ -26,6 +25,10 @@ import {
   workspaceUserTable,
 } from "../database/schema";
 import { publishEvent } from "../events";
+import { isTaskEffectivelyAgentHidden } from "../task/agent-hidden-visibility";
+import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
+import { lockProjectTaskLanes } from "../task/lock-project-task-lanes";
+import { assertFinalTaskStatusGate } from "./finalization-gate";
 import { EXECUTION_FLAGS, isExecutionFlagEnabled } from "./gates";
 import { enqueueNotificationEvent } from "./outbox";
 import {
@@ -54,6 +57,13 @@ export class DelegatedWorkActiveDispatchError extends Error {
   constructor() {
     super("delegated-work-active");
     this.name = "DelegatedWorkActiveDispatchError";
+  }
+}
+
+class DispatchFenceDriftError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DispatchFenceDriftError";
   }
 }
 
@@ -302,46 +312,61 @@ export async function createExecutionSchedule(input: CreateScheduleInput) {
     return existingByRequest;
   }
 
-  const [task] = await db
+  const [taskSnapshot] = await db
     .select({ id: taskTable.id, projectId: taskTable.projectId })
     .from(taskTable)
     .where(eq(taskTable.id, input.taskId))
     .limit(1);
-  if (!task) {
+  if (!taskSnapshot) {
     throw new HTTPException(404, { message: "task not found" });
   }
-  if (task.projectId !== input.projectId) {
+  if (taskSnapshot.projectId !== input.projectId) {
     throw new HTTPException(400, {
       message: "task does not belong to the given project",
     });
   }
 
-  const [createdSchedule] = await db
-    .insert(executionScheduleTable)
-    .values({
-      id: createId(),
-      taskId: input.taskId,
-      projectId: input.projectId,
-      createdByUserId: input.userId,
-      requestKey: input.requestKey,
-      notBefore: input.notBefore,
-      host: policy.host,
-      preferredModel,
-      fallbackModels: policy.fallbackModels,
-      fallbackMode: policy.fallbackMode,
-      maxRuntimeSeconds: policy.maxRuntimeSeconds,
-      retryPolicy,
-      concurrencyKey: policy.concurrencyKey,
-      dependencyPolicy,
-      notificationRoute,
-      telegramQuotaResume,
-      planHash,
-      nextDispatchAt: input.notBefore,
-    })
-    .onConflictDoNothing({ target: executionScheduleTable.requestKey })
-    .returning();
-  if (!createdSchedule) {
-    const [racedSchedule] = await db
+  const createdSchedule = await db.transaction(async (tx) => {
+    await lockProjectTaskLanes(tx, [taskSnapshot.projectId]);
+    const [task] = await tx
+      .select({ id: taskTable.id, projectId: taskTable.projectId })
+      .from(taskTable)
+      .where(eq(taskTable.id, input.taskId))
+      .limit(1)
+      .for("update");
+    if (!task || task.projectId !== taskSnapshot.projectId) {
+      throw new HTTPException(409, {
+        message: "task project changed while acquiring schedule locks",
+      });
+    }
+
+    const [created] = await tx
+      .insert(executionScheduleTable)
+      .values({
+        id: createId(),
+        taskId: input.taskId,
+        projectId: input.projectId,
+        createdByUserId: input.userId,
+        requestKey: input.requestKey,
+        notBefore: input.notBefore,
+        host: policy.host,
+        preferredModel,
+        fallbackModels: policy.fallbackModels,
+        fallbackMode: policy.fallbackMode,
+        maxRuntimeSeconds: policy.maxRuntimeSeconds,
+        retryPolicy,
+        concurrencyKey: policy.concurrencyKey,
+        dependencyPolicy,
+        notificationRoute,
+        telegramQuotaResume,
+        planHash,
+        nextDispatchAt: input.notBefore,
+      })
+      .onConflictDoNothing({ target: executionScheduleTable.requestKey })
+      .returning();
+    if (created) return created;
+
+    const [racedSchedule] = await tx
       .select()
       .from(executionScheduleTable)
       .where(eq(executionScheduleTable.requestKey, input.requestKey))
@@ -386,7 +411,7 @@ export async function createExecutionSchedule(input: CreateScheduleInput) {
     throw new HTTPException(409, {
       message: "Idempotency-Key was already used for another schedule",
     });
-  }
+  });
 
   await publishEvent("execution.schedule.created", {
     scheduleId: createdSchedule.id,
@@ -593,10 +618,10 @@ export async function markOccurrenceDispatched(
     taskRevision?: number | undefined;
     supervisorFenceHash?: string;
   },
-  transaction?: ExecutionTransaction,
+  transaction: ExecutionTransaction,
   ackToken?: string,
 ) {
-  const executor = transaction ?? db;
+  const executor = transaction;
   const values: {
     state: "dispatched";
     runId: string;
@@ -649,10 +674,10 @@ async function issueDispatchAckToken(
     runId: string;
     now?: Date;
   },
-  transaction?: ExecutionTransaction,
+  transaction: ExecutionTransaction,
 ) {
   const token = randomBytes(32).toString("base64url");
-  const executor = transaction ?? db;
+  const executor = transaction;
   const [updated] = await executor
     .update(executionScheduleOccurrenceTable)
     .set({
@@ -681,13 +706,16 @@ async function issueDispatchAckToken(
  * durable record; the raw token is returned only to the current dispatcher so
  * it can write the new local handoff file.
  */
-async function issueDispatchSupervisorFence(input: {
-  occurrenceId: string;
-  runId: string;
-  now?: Date;
-}) {
+async function issueDispatchSupervisorFence(
+  input: {
+    occurrenceId: string;
+    runId: string;
+    now?: Date;
+  },
+  transaction: ExecutionTransaction,
+) {
   const fence = randomBytes(32).toString("base64url");
-  const [updated] = await db
+  const [updated] = await transaction
     .update(executionScheduleOccurrenceTable)
     .set({
       supervisorFenceHash: stableHash(fence),
@@ -725,29 +753,25 @@ export async function acknowledgeScheduleDispatch(input: {
   ackToken: string;
 }) {
   return db.transaction(async (tx) => {
-    // SPEC-2026-12-06 T1 lock order: schedule row before occurrence row.
-    const [schedule] = await tx
+    const { schedule } = await lockScheduleTaskPrelude(tx, {
+      scheduleId: input.scheduleId,
+    });
+    const [run] = await tx
       .select({
-        id: executionScheduleTable.id,
-        host: executionScheduleTable.host,
-        scheduleRevision: executionScheduleTable.scheduleRevision,
+        agentPrincipalId: taskRunTable.agentPrincipalId,
+        hostId: taskRunTable.hostId,
       })
-      .from(executionScheduleTable)
-      .where(eq(executionScheduleTable.id, input.scheduleId))
+      .from(taskRunTable)
+      .where(
+        and(
+          eq(taskRunTable.id, input.runId),
+          eq(taskRunTable.scheduleId, input.scheduleId),
+        ),
+      )
       .limit(1)
       .for("update");
-    if (!schedule) {
-      throw new HTTPException(404, { message: "schedule not found" });
-    }
-
     const [occurrence] = await tx
-      .select({
-        id: executionScheduleOccurrenceTable.id,
-        scheduleId: executionScheduleOccurrenceTable.scheduleId,
-        state: executionScheduleOccurrenceTable.state,
-        runId: executionScheduleOccurrenceTable.runId,
-        ackTokenHash: executionScheduleOccurrenceTable.ackTokenHash,
-      })
+      .select()
       .from(executionScheduleOccurrenceTable)
       .where(eq(executionScheduleOccurrenceTable.id, input.occurrenceId))
       .limit(1)
@@ -763,20 +787,6 @@ export async function acknowledgeScheduleDispatch(input: {
           "schedule occurrence is not ready for dispatch acknowledgement",
       });
     }
-
-    const [run] = await tx
-      .select({
-        agentPrincipalId: taskRunTable.agentPrincipalId,
-        hostId: taskRunTable.hostId,
-      })
-      .from(taskRunTable)
-      .where(
-        and(
-          eq(taskRunTable.id, input.runId),
-          eq(taskRunTable.scheduleId, input.scheduleId),
-        ),
-      )
-      .limit(1);
     if (!run || run.agentPrincipalId !== input.agentPrincipalId) {
       throw new HTTPException(409, {
         message: "dispatch acknowledgement principal does not match the run",
@@ -819,7 +829,12 @@ export async function acknowledgeScheduleDispatch(input: {
 
     const [updated] = await tx
       .update(executionScheduleTable)
-      .set({ enabled: false, nextDispatchAt: null, updatedAt: new Date() })
+      .set({
+        enabled: false,
+        nextDispatchAt: null,
+        scheduleRevision: schedule.scheduleRevision + 1,
+        updatedAt: new Date(),
+      })
       .where(
         and(
           eq(executionScheduleTable.id, input.scheduleId),
@@ -843,26 +858,52 @@ export async function markOccurrenceFailed(input: {
   claimGeneration: number;
   claimedBy: string;
 }) {
-  const [updated] = await db
-    .update(executionScheduleOccurrenceTable)
-    .set({
-      state: "failed",
-      failureReason: input.reason,
-      updatedAt: new Date(),
-    })
-    .where(
-      and(
-        eq(executionScheduleOccurrenceTable.id, input.occurrenceId),
-        eq(executionScheduleOccurrenceTable.state, "claimed"),
-        eq(
-          executionScheduleOccurrenceTable.claimGeneration,
-          input.claimGeneration,
+  const [identity] = await db
+    .select({ scheduleId: executionScheduleOccurrenceTable.scheduleId })
+    .from(executionScheduleOccurrenceTable)
+    .where(eq(executionScheduleOccurrenceTable.id, input.occurrenceId))
+    .limit(1);
+  if (!identity) return null;
+  const [schedule] = await db
+    .select({ taskId: executionScheduleTable.taskId })
+    .from(executionScheduleTable)
+    .where(eq(executionScheduleTable.id, identity.scheduleId))
+    .limit(1);
+  if (!schedule) return null;
+
+  return db.transaction(async (tx) => {
+    await lockScheduleTaskPrelude(tx, {
+      scheduleId: identity.scheduleId,
+      taskId: schedule.taskId,
+    });
+    const [lockedOccurrence] = await tx
+      .select({ id: executionScheduleOccurrenceTable.id })
+      .from(executionScheduleOccurrenceTable)
+      .where(eq(executionScheduleOccurrenceTable.id, input.occurrenceId))
+      .limit(1)
+      .for("update");
+    if (!lockedOccurrence) return null;
+    const [updated] = await tx
+      .update(executionScheduleOccurrenceTable)
+      .set({
+        state: "failed",
+        failureReason: input.reason.slice(0, 500),
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(executionScheduleOccurrenceTable.id, input.occurrenceId),
+          eq(executionScheduleOccurrenceTable.state, "claimed"),
+          eq(
+            executionScheduleOccurrenceTable.claimGeneration,
+            input.claimGeneration,
+          ),
+          eq(executionScheduleOccurrenceTable.claimedBy, input.claimedBy),
         ),
-        eq(executionScheduleOccurrenceTable.claimedBy, input.claimedBy),
-      ),
-    )
-    .returning();
-  return updated ?? null;
+      )
+      .returning();
+    return updated ?? null;
+  });
 }
 
 export async function getOccurrenceByRun(runId: string) {
@@ -998,180 +1039,299 @@ async function getOccurrenceByKey(key: string) {
   return occurrence ?? null;
 }
 
-async function disableOneShotSchedule(scheduleId: string, now = new Date()) {
-  await db
+async function updateTaskToInProgressIfAllowed(
+  tx: ExecutionTransaction,
+  lockedTask: typeof taskTable.$inferSelect,
+  now: Date,
+): Promise<boolean> {
+  const [column] = await tx
+    .select({
+      id: columnTable.id,
+      slug: columnTable.slug,
+      isFinal: columnTable.isFinal,
+    })
+    .from(columnTable)
+    .where(
+      and(
+        eq(columnTable.projectId, lockedTask.projectId),
+        eq(columnTable.slug, "in-progress"),
+      ),
+    )
+    .limit(1);
+  if (!column) {
+    console.warn("schedule dispatch skipped missing in-progress column", {
+      taskId: lockedTask.id,
+      projectId: lockedTask.projectId,
+    });
+    return false;
+  }
+  try {
+    await assertFinalTaskStatusGate(tx, {
+      taskId: lockedTask.id,
+      status: column.slug,
+      isFinalColumn: column.isFinal,
+    });
+  } catch (error) {
+    if (error instanceof HTTPException && error.status === 409) {
+      console.warn("schedule dispatch skipped final lane move", {
+        taskId: lockedTask.id,
+        columnSlug: column.slug,
+      });
+      return false;
+    }
+    throw error;
+  }
+  if (lockedTask.status === column.slug && lockedTask.columnId === column.id) {
+    return true;
+  }
+  const [updated] = await tx
+    .update(taskTable)
+    .set({
+      status: column.slug,
+      columnId: column.id,
+      contentRevision: lockedTask.contentRevision + 1,
+      updatedAt: now,
+    })
+    .where(eq(taskTable.id, lockedTask.id))
+    .returning({ id: taskTable.id });
+  return Boolean(updated);
+}
+
+async function disableOneShotSchedule(
+  tx: ExecutionTransaction,
+  schedule: Pick<
+    typeof executionScheduleTable.$inferSelect,
+    "id" | "scheduleRevision"
+  >,
+  now = new Date(),
+): Promise<boolean> {
+  const [updated] = await tx
     .update(executionScheduleTable)
-    .set({ enabled: false, nextDispatchAt: null, updatedAt: now })
-    .where(eq(executionScheduleTable.id, scheduleId));
+    .set({
+      enabled: false,
+      nextDispatchAt: null,
+      scheduleRevision: schedule.scheduleRevision + 1,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(executionScheduleTable.id, schedule.id),
+        eq(executionScheduleTable.scheduleRevision, schedule.scheduleRevision),
+      ),
+    )
+    .returning({ id: executionScheduleTable.id });
+  return Boolean(updated);
 }
 
 async function retireMissingOccurrence(input: {
   scheduleId: string;
+  taskId: string;
   occurrenceId: string;
+  occurrenceKey: string;
+  runId: string | null;
   reason: string;
   now?: Date;
 }) {
   const now = input.now ?? new Date();
-  return db.transaction(async (tx) => {
-    // SPEC-2026-12-06 T1 lock order: schedule row before occurrence row,
-    // with a revision CAS so stale repair cannot overwrite a
-    // cancel/reschedule that landed after the dispatcher snapshot.
-    const [scheduleRow] = await tx
-      .select({
-        scheduleRevision: executionScheduleTable.scheduleRevision,
-      })
-      .from(executionScheduleTable)
-      .where(eq(executionScheduleTable.id, input.scheduleId))
-      .limit(1)
-      .for("update");
-    if (!scheduleRow) return false;
-    const [lockedOccurrence] = await tx
-      .select({ id: executionScheduleOccurrenceTable.id })
-      .from(executionScheduleOccurrenceTable)
-      .where(eq(executionScheduleOccurrenceTable.id, input.occurrenceId))
-      .limit(1)
-      .for("update");
-    if (!lockedOccurrence) return false;
-    const [updated] = await tx
-      .update(executionScheduleOccurrenceTable)
-      .set({
-        state: "failed",
-        runId: null,
-        failureReason: input.reason.slice(0, 500),
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(executionScheduleOccurrenceTable.id, input.occurrenceId),
-          eq(executionScheduleOccurrenceTable.scheduleId, input.scheduleId),
-          eq(executionScheduleOccurrenceTable.state, "dispatched"),
-        ),
-      )
-      .returning({ id: executionScheduleOccurrenceTable.id });
-    if (updated) {
-      await tx
-        .update(executionScheduleTable)
-        .set({ enabled: false, nextDispatchAt: null, updatedAt: now })
-        .where(
-          and(
-            eq(executionScheduleTable.id, input.scheduleId),
-            eq(
-              executionScheduleTable.scheduleRevision,
-              scheduleRow.scheduleRevision,
+  const retired = await retryDispatchFence(
+    { scheduleId: input.scheduleId, taskId: input.taskId },
+    () =>
+      db.transaction(async (tx) => {
+        const { schedule: scheduleRow } = await lockScheduleTaskPrelude(tx, {
+          scheduleId: input.scheduleId,
+          taskId: input.taskId,
+        });
+        const existingRuns = await tx
+          .select({ id: taskRunTable.id })
+          .from(taskRunTable)
+          .where(
+            input.runId
+              ? or(
+                  eq(taskRunTable.id, input.runId),
+                  eq(taskRunTable.requestKey, input.occurrenceKey),
+                )
+              : eq(taskRunTable.requestKey, input.occurrenceKey),
+          )
+          .orderBy(asc(taskRunTable.id))
+          .for("update");
+        if (existingRuns.length > 0) return false;
+        const [lockedOccurrence] = await tx
+          .select({
+            id: executionScheduleOccurrenceTable.id,
+            scheduleId: executionScheduleOccurrenceTable.scheduleId,
+            state: executionScheduleOccurrenceTable.state,
+            runId: executionScheduleOccurrenceTable.runId,
+          })
+          .from(executionScheduleOccurrenceTable)
+          .where(eq(executionScheduleOccurrenceTable.id, input.occurrenceId))
+          .limit(1)
+          .for("update");
+        if (
+          !lockedOccurrence ||
+          lockedOccurrence.scheduleId !== input.scheduleId ||
+          lockedOccurrence.state !== "dispatched" ||
+          lockedOccurrence.runId !== input.runId
+        ) {
+          return false;
+        }
+        const [updated] = await tx
+          .update(executionScheduleOccurrenceTable)
+          .set({
+            state: "failed",
+            runId: null,
+            failureReason: input.reason.slice(0, 500),
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(executionScheduleOccurrenceTable.id, input.occurrenceId),
+              eq(executionScheduleOccurrenceTable.scheduleId, input.scheduleId),
+              input.runId === null
+                ? isNull(executionScheduleOccurrenceTable.runId)
+                : eq(executionScheduleOccurrenceTable.runId, input.runId),
+              eq(executionScheduleOccurrenceTable.state, "dispatched"),
             ),
-          ),
-        );
-    }
-    return Boolean(updated);
-  });
+          )
+          .returning({ id: executionScheduleOccurrenceTable.id });
+        if (updated) {
+          const [disabled] = await tx
+            .update(executionScheduleTable)
+            .set({
+              enabled: false,
+              nextDispatchAt: null,
+              scheduleRevision: scheduleRow.scheduleRevision + 1,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(executionScheduleTable.id, input.scheduleId),
+                eq(
+                  executionScheduleTable.scheduleRevision,
+                  scheduleRow.scheduleRevision,
+                ),
+              ),
+            )
+            .returning({ id: executionScheduleTable.id });
+          if (!disabled) {
+            throw new HTTPException(409, {
+              message:
+                "schedule_revision_changed while retiring missing occurrence",
+            });
+          }
+        }
+        return Boolean(updated);
+      }),
+  );
+  return retired ?? false;
 }
 
-async function failOccurrenceAndMaybeDisable(input: {
-  scheduleId: string;
-  occurrenceId: string;
-  claimGeneration: number;
-  claimedBy: string;
-  reason: string;
-  disableSchedule: boolean;
-  retryAt?: Date;
-}) {
-  return db.transaction(async (tx) => {
-    // SPEC-2026-12-06 T1 lock order: schedule row before occurrence row,
-    // schedule updates CAS on the locked revision.
-    const [scheduleRow] = await tx
-      .select({
-        scheduleRevision: executionScheduleTable.scheduleRevision,
-      })
-      .from(executionScheduleTable)
-      .where(eq(executionScheduleTable.id, input.scheduleId))
-      .limit(1)
-      .for("update");
-    if (!scheduleRow) return false;
-    const [lockedOccurrence] = await tx
-      .select({ id: executionScheduleOccurrenceTable.id })
-      .from(executionScheduleOccurrenceTable)
-      .where(eq(executionScheduleOccurrenceTable.id, input.occurrenceId))
-      .limit(1)
-      .for("update");
-    if (!lockedOccurrence) return false;
-    const [failed] = await tx
-      .update(executionScheduleOccurrenceTable)
-      .set({
-        state: "failed",
-        failureReason: input.reason.slice(0, 500),
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(executionScheduleOccurrenceTable.id, input.occurrenceId),
-          eq(executionScheduleOccurrenceTable.state, "claimed"),
-          eq(
-            executionScheduleOccurrenceTable.claimGeneration,
-            input.claimGeneration,
-          ),
-          eq(executionScheduleOccurrenceTable.claimedBy, input.claimedBy),
-        ),
-      )
-      .returning({ id: executionScheduleOccurrenceTable.id });
-    if (failed) {
-      const scheduleWhere = and(
-        eq(executionScheduleTable.id, input.scheduleId),
+async function failOccurrenceAndMaybeDisable(
+  tx: ExecutionTransaction,
+  input: {
+    scheduleId: string;
+    scheduleRevision: number;
+    occurrenceId: string;
+    claimGeneration: number;
+    claimedBy: string;
+    reason: string;
+    disableSchedule: boolean;
+    retryAt?: Date;
+  },
+) {
+  const [failed] = await tx
+    .update(executionScheduleOccurrenceTable)
+    .set({
+      state: "failed",
+      failureReason: input.reason.slice(0, 500),
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(executionScheduleOccurrenceTable.id, input.occurrenceId),
+        eq(executionScheduleOccurrenceTable.state, "claimed"),
         eq(
-          executionScheduleTable.scheduleRevision,
-          scheduleRow.scheduleRevision,
+          executionScheduleOccurrenceTable.claimGeneration,
+          input.claimGeneration,
         ),
-      );
-      if (input.disableSchedule) {
-        await tx
-          .update(executionScheduleTable)
-          .set({ enabled: false, nextDispatchAt: null, updatedAt: new Date() })
-          .where(scheduleWhere);
-      } else if (input.retryAt) {
-        await tx
-          .update(executionScheduleTable)
-          .set({ nextDispatchAt: input.retryAt, updatedAt: new Date() })
-          .where(scheduleWhere);
+        eq(executionScheduleOccurrenceTable.claimedBy, input.claimedBy),
+      ),
+    )
+    .returning({ id: executionScheduleOccurrenceTable.id });
+  if (failed) {
+    const scheduleWhere = and(
+      eq(executionScheduleTable.id, input.scheduleId),
+      eq(executionScheduleTable.scheduleRevision, input.scheduleRevision),
+    );
+    if (input.disableSchedule) {
+      const [disabled] = await tx
+        .update(executionScheduleTable)
+        .set({
+          enabled: false,
+          nextDispatchAt: null,
+          scheduleRevision: input.scheduleRevision + 1,
+          updatedAt: new Date(),
+        })
+        .where(scheduleWhere)
+        .returning({ id: executionScheduleTable.id });
+      if (!disabled) {
+        throw new HTTPException(409, {
+          message:
+            "schedule_revision_changed while disabling terminal occurrence",
+        });
+      }
+    } else if (input.retryAt) {
+      const [backedOff] = await tx
+        .update(executionScheduleTable)
+        .set({ nextDispatchAt: input.retryAt, updatedAt: new Date() })
+        .where(scheduleWhere)
+        .returning({ id: executionScheduleTable.id });
+      if (!backedOff) {
+        throw new HTTPException(409, {
+          message:
+            "schedule_revision_changed while backing off failed occurrence",
+        });
       }
     }
-    return Boolean(failed);
-  });
+  }
+  return Boolean(failed);
 }
 
-async function markDispatchFailure(input: {
+async function markDispatchFailure(
+  tx: ExecutionTransaction,
+  input: {
+    scheduleId: string;
+    scheduleRevision: number;
+    occurrenceId: string;
+    claimGeneration: number;
+    claimedBy: string;
+    reason: string;
+    disableSchedule: boolean;
+    retryAt?: Date;
+  },
+): Promise<boolean> {
+  return failOccurrenceAndMaybeDisable(tx, input);
+}
+
+async function publishDispatchFailureAfterCommit(input: {
   scheduleId: string;
   occurrenceId: string;
-  claimGeneration: number;
-  claimedBy: string;
+  taskId: string;
   reason: string;
-  disableSchedule: boolean;
-  retryAt?: Date;
-}) {
-  const failed = await failOccurrenceAndMaybeDisable(input);
-  if (failed) {
-    await publishEvent("execution.schedule.failed", {
+}): Promise<void> {
+  await publishEvent("execution.schedule.failed", {
+    scheduleId: input.scheduleId,
+    occurrenceId: input.occurrenceId,
+    reason: input.reason.slice(0, 500),
+  });
+  await enqueueNotificationEvent(db, {
+    taskId: input.taskId,
+    kind: "failed",
+    payload: {
       scheduleId: input.scheduleId,
-      occurrenceId: input.occurrenceId,
-      reason: input.reason.slice(0, 500),
-    });
-    // SPEC-kaneo-wavefix-v0-2 (T6): permanent dispatch failures must reach
-    // the user via the durable outbox, not just the journal.
-    const [scheduleRow] = await db
-      .select({ taskId: executionScheduleTable.taskId })
-      .from(executionScheduleTable)
-      .where(eq(executionScheduleTable.id, input.scheduleId))
-      .limit(1);
-    if (scheduleRow) {
-      await enqueueNotificationEvent(db, {
-        taskId: scheduleRow.taskId,
-        kind: "failed",
-        payload: {
-          scheduleId: input.scheduleId,
-          outcome: "schedule_dispatch_failed",
-          reason: input.reason.slice(0, 300),
-        },
-      });
-    }
-  }
+      outcome: "schedule_dispatch_failed",
+      reason: input.reason.slice(0, 300),
+    },
+  });
 }
 
 type DispatchScheduleContext = {
@@ -1213,21 +1373,114 @@ function emptyClaim(): ClaimOccurrenceResult {
 }
 
 async function disableScheduleWithReason(
-  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  tx: ExecutionTransaction,
   scheduleId: string,
+  scheduleRevision: number,
   reason: string,
   now: Date,
 ) {
-  await tx
+  const [updated] = await tx
     .update(executionScheduleTable)
     .set({
       enabled: false,
       nextDispatchAt: null,
       disableReason: reason.slice(0, 500),
       lastFailureAt: now,
+      scheduleRevision: scheduleRevision + 1,
       updatedAt: now,
     })
-    .where(eq(executionScheduleTable.id, scheduleId));
+    .where(
+      and(
+        eq(executionScheduleTable.id, scheduleId),
+        eq(executionScheduleTable.scheduleRevision, scheduleRevision),
+      ),
+    )
+    .returning({ id: executionScheduleTable.id });
+  if (!updated) {
+    throw new HTTPException(409, { message: "schedule_revision_changed" });
+  }
+}
+
+async function retryDispatchFence<T>(
+  input: { scheduleId: string; taskId: string },
+  operation: () => Promise<T>,
+): Promise<T | null> {
+  let lastDrift: DispatchFenceDriftError | undefined;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!(error instanceof DispatchFenceDriftError)) throw error;
+      lastDrift = error;
+    }
+  }
+  console.warn("schedule dispatch fence retry exhausted", {
+    ...input,
+    reason: lastDrift?.message,
+  });
+  return null;
+}
+
+async function lockScheduleTaskPrelude(
+  tx: ExecutionTransaction,
+  input: { scheduleId: string; taskId?: string },
+) {
+  const [scheduleIdentity] = await tx
+    .select({
+      taskId: executionScheduleTable.taskId,
+      concurrencyKey: executionScheduleTable.concurrencyKey,
+    })
+    .from(executionScheduleTable)
+    .where(eq(executionScheduleTable.id, input.scheduleId))
+    .limit(1);
+  if (!scheduleIdentity) {
+    throw new HTTPException(404, { message: "schedule not found" });
+  }
+  if (input.taskId && input.taskId !== scheduleIdentity.taskId) {
+    throw new DispatchFenceDriftError(
+      "Schedule task identity changed before lock prelude",
+    );
+  }
+  const effectiveTaskId = input.taskId ?? scheduleIdentity.taskId;
+  const [taskSnapshot] = await tx
+    .select({ projectId: taskTable.projectId })
+    .from(taskTable)
+    .where(eq(taskTable.id, effectiveTaskId))
+    .limit(1);
+  if (!taskSnapshot) {
+    throw new DispatchFenceDriftError("scheduled task no longer exists");
+  }
+  await lockProjectTaskLanes(tx, [taskSnapshot.projectId]);
+  await lockBindingProjectScope(tx, [taskSnapshot.projectId]);
+  if (scheduleIdentity.concurrencyKey) {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtext(${scheduleIdentity.concurrencyKey}))`,
+    );
+  }
+  const [task] = await tx
+    .select()
+    .from(taskTable)
+    .where(eq(taskTable.id, effectiveTaskId))
+    .limit(1)
+    .for("update");
+  const [schedule] = await tx
+    .select()
+    .from(executionScheduleTable)
+    .where(eq(executionScheduleTable.id, input.scheduleId))
+    .limit(1)
+    .for("update");
+  if (
+    !task ||
+    !schedule ||
+    schedule.taskId !== task.id ||
+    task.projectId !== taskSnapshot.projectId ||
+    schedule.concurrencyKey !== scheduleIdentity.concurrencyKey
+  ) {
+    throw new DispatchFenceDriftError(
+      "Dispatch task/schedule identity changed while acquiring locks",
+    );
+  }
+  return { task, schedule };
 }
 
 async function dispatchNewOccurrenceAtomically(
@@ -1236,6 +1489,7 @@ async function dispatchNewOccurrenceAtomically(
   claim: ClaimOccurrenceResult;
   outcome?: DispatchOutcome;
   runId?: string;
+  terminalFailure?: { taskId: string; reason: string };
 }> {
   const modelPolicy: ScheduleRunModelPolicy = {
     preferredModel: input.schedule.preferredModel,
@@ -1246,9 +1500,40 @@ async function dispatchNewOccurrenceAtomically(
     retryPolicy: input.schedule.retryPolicy,
   };
   return db.transaction(async (tx) => {
-    // Lock order: schedule -> task -> dependency rows -> active runs ->
-    // occurrence unique key. The schedule lock doubles as the revision CAS
-    // fence against mid-flight policy edits.
+    // Lock order: sorted project rows -> task row -> schedule row ->
+    // occurrence/run. A plain identity read is allowed before the lock prelude.
+    const [scheduleIdentity] = await tx
+      .select({
+        taskId: executionScheduleTable.taskId,
+        concurrencyKey: executionScheduleTable.concurrencyKey,
+      })
+      .from(executionScheduleTable)
+      .where(eq(executionScheduleTable.id, input.schedule.id))
+      .limit(1);
+    if (!scheduleIdentity) {
+      throw new HTTPException(404, { message: "schedule not found" });
+    }
+    const [taskIdentity] = await tx
+      .select({ projectId: taskTable.projectId })
+      .from(taskTable)
+      .where(eq(taskTable.id, scheduleIdentity.taskId))
+      .limit(1);
+    if (!taskIdentity) {
+      throw new DispatchFenceDriftError("scheduled task no longer exists");
+    }
+    await lockProjectTaskLanes(tx, [taskIdentity.projectId]);
+    await lockBindingProjectScope(tx, [taskIdentity.projectId]);
+    if (scheduleIdentity.concurrencyKey) {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${scheduleIdentity.concurrencyKey}))`,
+      );
+    }
+    const [lockedTask] = await tx
+      .select()
+      .from(taskTable)
+      .where(eq(taskTable.id, scheduleIdentity.taskId))
+      .limit(1)
+      .for("update");
     const [scheduleRow] = await tx
       .select()
       .from(executionScheduleTable)
@@ -1258,18 +1543,17 @@ async function dispatchNewOccurrenceAtomically(
     if (!scheduleRow) {
       throw new HTTPException(404, { message: "schedule not found" });
     }
-    // SPEC-2026-12-06 H1: after the schedule row lock (first in this
-    // lane), take the common project-scope prelude before occurrence /
-    // concurrency / task locks so grant prepare serializes correctly.
-    {
-      const [dispatchTask] = await tx
-        .select({ projectId: taskTable.projectId })
-        .from(taskTable)
-        .where(eq(taskTable.id, scheduleRow.taskId))
-        .limit(1);
-      if (dispatchTask) {
-        await lockBindingProjectScope(tx, [dispatchTask.projectId]);
-      }
+    if (
+      !lockedTask ||
+      scheduleRow.taskId !== scheduleIdentity.taskId ||
+      scheduleRow.taskId !== input.schedule.taskId ||
+      scheduleRow.concurrencyKey !== scheduleIdentity.concurrencyKey ||
+      lockedTask.id !== scheduleRow.taskId ||
+      lockedTask.projectId !== taskIdentity.projectId
+    ) {
+      throw new DispatchFenceDriftError(
+        "Dispatch task/schedule identity changed while acquiring locks",
+      );
     }
     if (
       input.expectedScheduleRevision !== undefined &&
@@ -1297,6 +1581,12 @@ async function dispatchNewOccurrenceAtomically(
       input.schedule.id,
       input.schedule.notBefore,
     );
+    const [preexistingRun] = await tx
+      .select()
+      .from(taskRunTable)
+      .where(eq(taskRunTable.requestKey, scheduleOccurrenceKey))
+      .limit(1)
+      .for("update");
     const [preexistingOccurrence] = await tx
       .select({ id: executionScheduleOccurrenceTable.id })
       .from(executionScheduleOccurrenceTable)
@@ -1316,6 +1606,7 @@ async function dispatchNewOccurrenceAtomically(
         await disableScheduleWithReason(
           tx,
           input.schedule.id,
+          scheduleRow.scheduleRevision,
           reason,
           input.now,
         );
@@ -1351,6 +1642,39 @@ async function dispatchNewOccurrenceAtomically(
       tx,
     );
     if (!claim.newlyClaimed) return { claim };
+    if (
+      preexistingRun &&
+      preexistingRun.taskId === input.schedule.taskId &&
+      preexistingRun.scheduleId === input.schedule.id &&
+      TERMINAL_SCHEDULE_RUN_STATES.has(preexistingRun.state)
+    ) {
+      const reason = `scheduled run is already terminal: ${preexistingRun.state}`;
+      const failed = await markDispatchFailure(tx, {
+        scheduleId: input.schedule.id,
+        scheduleRevision: scheduleRow.scheduleRevision,
+        occurrenceId: claim.occurrenceId,
+        claimGeneration: claim.claimGeneration,
+        claimedBy: claim.claimedBy ?? "",
+        reason,
+        disableSchedule: true,
+      });
+      if (!failed) {
+        throw new HTTPException(409, {
+          message: "reclaimed occurrence failed CAS did not match",
+        });
+      }
+      return {
+        claim,
+        outcome: {
+          scheduleId: input.schedule.id,
+          occurrenceId: claim.occurrenceId,
+          runId: preexistingRun.id,
+          outcome: "no_op" as const,
+          reason,
+        },
+        terminalFailure: { taskId: input.schedule.taskId, reason },
+      };
+    }
 
     const failInsideTransaction = async (
       reason: string,
@@ -1365,42 +1689,22 @@ async function dispatchNewOccurrenceAtomically(
             input.now.getTime() +
               (input.schedule.retryPolicy.backoffSeconds ?? 60) * 1_000,
           );
-      const [failed] = await tx
-        .update(executionScheduleOccurrenceTable)
-        .set({
-          state: "failed",
-          failureReason: reason.slice(0, 500),
-          updatedAt: input.now,
-        })
-        .where(
-          and(
-            eq(executionScheduleOccurrenceTable.id, claim.occurrenceId),
-            eq(executionScheduleOccurrenceTable.state, "claimed"),
-            eq(
-              executionScheduleOccurrenceTable.claimGeneration,
-              claim.claimGeneration,
-            ),
-            eq(
-              executionScheduleOccurrenceTable.claimedBy,
-              claim.claimedBy ?? "",
-            ),
-          ),
-        )
-        .returning({ id: executionScheduleOccurrenceTable.id });
+      const failed = await markDispatchFailure(tx, {
+        scheduleId: input.schedule.id,
+        scheduleRevision: scheduleRow.scheduleRevision,
+        occurrenceId: claim.occurrenceId,
+        claimGeneration: claim.claimGeneration,
+        claimedBy: claim.claimedBy ?? "",
+        reason,
+        disableSchedule,
+        retryAt,
+      });
       if (!failed) {
         throw new HTTPException(409, {
           message:
             "occurrence changed before atomic dispatch failure was recorded",
         });
       }
-      await tx
-        .update(executionScheduleTable)
-        .set(
-          disableSchedule
-            ? { enabled: false, nextDispatchAt: null, updatedAt: input.now }
-            : { nextDispatchAt: retryAt, updatedAt: input.now },
-        )
-        .where(eq(executionScheduleTable.id, input.schedule.id));
       return {
         claim,
         outcome: {
@@ -1430,7 +1734,53 @@ async function dispatchNewOccurrenceAtomically(
           modelPolicy,
         },
         tx,
+        undefined,
+        true,
       );
+      const [fencedRun] = await tx
+        .select({ id: taskRunTable.id, state: taskRunTable.state })
+        .from(taskRunTable)
+        .where(
+          and(
+            eq(taskRunTable.id, run.id),
+            eq(taskRunTable.taskId, lockedTask.id),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      if (!fencedRun) {
+        throw new HTTPException(409, {
+          message: "scheduled run disappeared before dispatch fencing",
+        });
+      }
+      if (TERMINAL_SCHEDULE_RUN_STATES.has(fencedRun.state)) {
+        const reason = `scheduled run is already terminal: ${fencedRun.state}`;
+        const failed = await markDispatchFailure(tx, {
+          scheduleId: input.schedule.id,
+          scheduleRevision: scheduleRow.scheduleRevision,
+          occurrenceId: claim.occurrenceId,
+          claimGeneration: claim.claimGeneration,
+          claimedBy: claim.claimedBy ?? "",
+          reason,
+          disableSchedule: true,
+        });
+        if (!failed) {
+          throw new HTTPException(409, {
+            message:
+              "terminal run occurrence claim fence changed before disable",
+          });
+        }
+        return {
+          claim,
+          outcome: {
+            scheduleId: input.schedule.id,
+            occurrenceId: claim.occurrenceId,
+            runId: run.id,
+            outcome: "no_op" as const,
+            reason,
+          },
+        };
+      }
       const ackToken = randomBytes(32).toString("base64url");
       const supervisorFence = randomBytes(32).toString("base64url");
       await markOccurrenceDispatched(
@@ -1453,10 +1803,7 @@ async function dispatchNewOccurrenceAtomically(
         .where(eq(executionScheduleTable.id, input.schedule.id));
       // Kanban is presentation-only, but a dispatched run must be visible as
       // In Progress without waiting for the worker's first report.
-      await tx
-        .update(taskTable)
-        .set({ status: "in-progress", updatedAt: input.now })
-        .where(eq(taskTable.id, input.schedule.taskId));
+      await updateTaskToInProgressIfAllowed(tx, lockedTask, input.now);
       // Transactional outbox: exactly-once "started" notification. Emitted
       // only on the first atomic claim; reconciliation paths below never
       // re-notify, so a dispatcher retry cannot spam Telegram.
@@ -1502,6 +1849,339 @@ async function dispatchNewOccurrenceAtomically(
         error instanceof ScheduleEligibilityError,
       );
     }
+  });
+}
+
+async function reconcilePendingRunAtomically(
+  input: DispatchScheduleContext & { now: Date },
+  claim: ClaimOccurrenceResult,
+  pendingRunId: string,
+): Promise<{
+  outcome: DispatchOutcome;
+  terminalFailure?: { taskId: string; reason: string };
+}> {
+  const result = await db.transaction(async (tx) => {
+    const { task, schedule } = await lockScheduleTaskPrelude(tx, {
+      scheduleId: input.schedule.id,
+      taskId: input.schedule.taskId,
+    });
+    const [run] = await tx
+      .select()
+      .from(taskRunTable)
+      .where(
+        and(
+          eq(taskRunTable.id, pendingRunId),
+          eq(taskRunTable.taskId, task.id),
+          eq(taskRunTable.scheduleId, schedule.id),
+        ),
+      )
+      .limit(1)
+      .for("update");
+    const [occurrence] = await tx
+      .select()
+      .from(executionScheduleOccurrenceTable)
+      .where(eq(executionScheduleOccurrenceTable.id, claim.occurrenceId))
+      .limit(1)
+      .for("update");
+    if (
+      occurrence?.state !== "claimed" ||
+      occurrence.runId !== null ||
+      occurrence.claimGeneration !== claim.claimGeneration ||
+      occurrence.claimedBy !== (claim.claimedBy ?? "")
+    ) {
+      throw new HTTPException(409, {
+        message: "pending occurrence claim fence changed",
+      });
+    }
+    if (!run) {
+      return {
+        outcome: {
+          scheduleId: schedule.id,
+          occurrenceId: occurrence.id,
+          runId: null,
+          outcome: "no_op" as const,
+          reason: "pending run no longer matches the occurrence request key",
+        },
+      };
+    }
+    if (TERMINAL_SCHEDULE_RUN_STATES.has(run.state)) {
+      const reason = `scheduled run is already terminal: ${run.state}`;
+      const failed = await markDispatchFailure(tx, {
+        scheduleId: schedule.id,
+        scheduleRevision: schedule.scheduleRevision,
+        occurrenceId: occurrence.id,
+        claimGeneration: occurrence.claimGeneration,
+        claimedBy: occurrence.claimedBy ?? "",
+        reason,
+        disableSchedule: true,
+      });
+      if (!failed) {
+        throw new HTTPException(409, {
+          message: "pending occurrence failed CAS did not match",
+        });
+      }
+      return {
+        outcome: {
+          scheduleId: schedule.id,
+          occurrenceId: occurrence.id,
+          runId: run.id,
+          outcome: "no_op" as const,
+          reason,
+        },
+        terminalFailure: { taskId: task.id, reason },
+      };
+    }
+
+    const supervisorFence = randomBytes(32).toString("base64url");
+    await markOccurrenceDispatched(
+      {
+        occurrenceId: occurrence.id,
+        runId: run.id,
+        claimGeneration: occurrence.claimGeneration,
+        claimedBy: occurrence.claimedBy ?? "",
+        scheduleRevision: schedule.scheduleRevision,
+        planHash: schedule.planHash,
+        taskRevision: run.taskRevisionAtClaim,
+        supervisorFenceHash: stableHash(supervisorFence),
+      },
+      tx,
+    );
+    const ackToken = await issueDispatchAckToken(
+      { occurrenceId: occurrence.id, runId: run.id, now: input.now },
+      tx,
+    );
+    await updateTaskToInProgressIfAllowed(tx, task, input.now);
+    const [updatedSchedule] = await tx
+      .update(executionScheduleTable)
+      .set({ lastDispatchAt: input.now })
+      .where(
+        and(
+          eq(executionScheduleTable.id, schedule.id),
+          eq(
+            executionScheduleTable.scheduleRevision,
+            schedule.scheduleRevision,
+          ),
+        ),
+      )
+      .returning({ id: executionScheduleTable.id });
+    if (!updatedSchedule) {
+      throw new HTTPException(409, {
+        message: "schedule revision changed during pending-run recovery",
+      });
+    }
+    return {
+      outcome: {
+        scheduleId: schedule.id,
+        occurrenceId: occurrence.id,
+        runId: run.id,
+        outcome: "reconciled_existing_run" as const,
+        ackToken,
+        runnerSupervisorFence: supervisorFence,
+      },
+    };
+  });
+  if (result.terminalFailure) {
+    await publishDispatchFailureAfterCommit({
+      scheduleId: result.outcome.scheduleId,
+      occurrenceId: result.outcome.occurrenceId,
+      ...result.terminalFailure,
+    });
+  }
+  return result;
+}
+
+async function reconcileExistingRunAtomically(
+  input: DispatchScheduleContext & { now: Date },
+  claim: ClaimOccurrenceResult,
+  modelPolicy: ScheduleRunModelPolicy,
+): Promise<DispatchOutcome> {
+  return db.transaction(async (tx) => {
+    const { task, schedule } = await lockScheduleTaskPrelude(tx, {
+      scheduleId: input.schedule.id,
+      taskId: input.schedule.taskId,
+    });
+    const [lockedRun] = await tx
+      .select()
+      .from(taskRunTable)
+      .where(
+        and(
+          eq(taskRunTable.id, claim.runId ?? ""),
+          eq(taskRunTable.taskId, task.id),
+        ),
+      )
+      .limit(1)
+      .for("update");
+    const [occurrence] = await tx
+      .select()
+      .from(executionScheduleOccurrenceTable)
+      .where(eq(executionScheduleOccurrenceTable.id, claim.occurrenceId))
+      .limit(1)
+      .for("update");
+    if (
+      occurrence?.state !== "dispatched" ||
+      occurrence.runId !== claim.runId ||
+      occurrence.claimGeneration !== claim.claimGeneration
+    ) {
+      throw new HTTPException(409, {
+        message: "existing occurrence fence changed",
+      });
+    }
+    if (
+      !lockedRun ||
+      lockedRun.scheduleId !== schedule.id ||
+      lockedRun.requestKey !== claim.occurrenceKey
+    ) {
+      throw new HTTPException(409, {
+        message: "scheduled run no longer matches occurrence request key",
+      });
+    }
+    if (TERMINAL_SCHEDULE_RUN_STATES.has(lockedRun.state)) {
+      const disabled = await disableOneShotSchedule(tx, schedule, input.now);
+      if (!disabled) {
+        throw new HTTPException(409, {
+          message: "terminal schedule disable CAS failed",
+        });
+      }
+      return {
+        scheduleId: schedule.id,
+        occurrenceId: occurrence.id,
+        runId: lockedRun.id,
+        outcome: "no_op",
+        reason: `scheduled run is already terminal: ${lockedRun.state}`,
+      };
+    }
+
+    const claimSavepoint = "schedule_existing_run_claim";
+    await tx.execute(sql.raw(`SAVEPOINT ${claimSavepoint}`));
+    let run: typeof taskRunTable.$inferSelect;
+    try {
+      const claimed = await claimTaskRun(
+        {
+          taskId: task.id,
+          userId: input.dispatcherIdentity.userId,
+          agentPrincipalId: input.dispatcherIdentity.agentPrincipalId,
+          scope: input.scope,
+          requestKey: claim.occurrenceKey,
+          expectedHostId: schedule.host,
+          scheduleDispatch: true,
+          scheduleId: schedule.id,
+          concurrencyKey: schedule.concurrencyKey,
+          modelPolicy,
+        },
+        tx,
+        undefined,
+        true,
+      );
+      run = claimed.run;
+      await tx.execute(sql.raw(`RELEASE SAVEPOINT ${claimSavepoint}`));
+    } catch (error) {
+      await tx.execute(sql.raw(`ROLLBACK TO SAVEPOINT ${claimSavepoint}`));
+      await tx.execute(sql.raw(`RELEASE SAVEPOINT ${claimSavepoint}`));
+      if (
+        error instanceof ScheduleEligibilityError ||
+        error instanceof HTTPException
+      ) {
+        await disableOneShotSchedule(tx, schedule, input.now);
+        return {
+          scheduleId: schedule.id,
+          occurrenceId: occurrence.id,
+          runId: claim.runId,
+          outcome: "no_op",
+          reason: error.message,
+        };
+      }
+      const reason = error instanceof Error ? error.message : String(error);
+      const retryPolicy = schedule.retryPolicy as Record<
+        string,
+        unknown
+      > | null;
+      const backoffSeconds =
+        typeof retryPolicy?.backoffSeconds === "number"
+          ? retryPolicy.backoffSeconds
+          : 60;
+      const [backedOff] = await tx
+        .update(executionScheduleTable)
+        .set({
+          nextDispatchAt: new Date(
+            input.now.getTime() + backoffSeconds * 1_000,
+          ),
+          updatedAt: input.now,
+        })
+        .where(
+          and(
+            eq(executionScheduleTable.id, schedule.id),
+            eq(
+              executionScheduleTable.scheduleRevision,
+              schedule.scheduleRevision,
+            ),
+            eq(executionScheduleTable.enabled, true),
+          ),
+        )
+        .returning({ id: executionScheduleTable.id });
+      if (!backedOff) {
+        throw new HTTPException(409, {
+          message: "schedule revision changed during existing-run backoff",
+        });
+      }
+      return {
+        scheduleId: schedule.id,
+        occurrenceId: occurrence.id,
+        runId: claim.runId,
+        outcome: "no_op",
+        reason,
+      };
+    }
+
+    if (TERMINAL_SCHEDULE_RUN_STATES.has(run.state)) {
+      const disabled = await disableOneShotSchedule(tx, schedule, input.now);
+      if (!disabled) {
+        throw new HTTPException(409, {
+          message: "terminal schedule disable CAS failed",
+        });
+      }
+      return {
+        scheduleId: schedule.id,
+        occurrenceId: occurrence.id,
+        runId: run.id,
+        outcome: "no_op",
+        reason: `scheduled run is already terminal: ${run.state}`,
+      };
+    }
+    const supervisorFence = await issueDispatchSupervisorFence(
+      { occurrenceId: occurrence.id, runId: run.id, now: input.now },
+      tx,
+    );
+    const ackToken = await issueDispatchAckToken(
+      { occurrenceId: occurrence.id, runId: run.id, now: input.now },
+      tx,
+    );
+    await updateTaskToInProgressIfAllowed(tx, task, input.now);
+    const [updatedSchedule] = await tx
+      .update(executionScheduleTable)
+      .set({ lastDispatchAt: input.now })
+      .where(
+        and(
+          eq(executionScheduleTable.id, schedule.id),
+          eq(
+            executionScheduleTable.scheduleRevision,
+            schedule.scheduleRevision,
+          ),
+        ),
+      )
+      .returning({ id: executionScheduleTable.id });
+    if (!updatedSchedule) {
+      throw new HTTPException(409, {
+        message: "schedule revision changed during existing-run recovery",
+      });
+    }
+    return {
+      scheduleId: schedule.id,
+      occurrenceId: occurrence.id,
+      runId: run.id,
+      outcome: "reconciled_existing_run",
+      ackToken,
+      runnerSupervisorFence: supervisorFence,
+    };
   });
 }
 
@@ -1555,14 +2235,22 @@ export async function dispatchScheduleOnce(
       message: "schedule is not due yet",
     });
   }
-  let atomic: Awaited<ReturnType<typeof dispatchNewOccurrenceAtomically>>;
-  try {
-    atomic = await dispatchNewOccurrenceAtomically({ ...input, now });
-  } catch (error) {
-    if (isDelegatedWorkActiveError(error)) {
+  let atomic:
+    | Awaited<ReturnType<typeof dispatchNewOccurrenceAtomically>>
+    | undefined;
+  let fenceDrift: DispatchFenceDriftError | undefined;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      atomic = await dispatchNewOccurrenceAtomically({ ...input, now });
+      break;
+    } catch (error) {
+      if (error instanceof DispatchFenceDriftError) {
+        fenceDrift = error;
+        continue;
+      }
+      if (!isDelegatedWorkActiveError(error)) throw error;
       // Outside the rolled-back transaction: CAS nextDispatchAt with the
-      // existing backoff while keeping the schedule enabled. No terminal
-      // failure event and no started notification for this conflict.
+      // existing backoff while keeping the schedule enabled.
       const backoffAt = new Date(
         now.getTime() +
           (input.schedule.retryPolicy.backoffSeconds ?? 60) * 1_000,
@@ -1594,10 +2282,31 @@ export async function dispatchScheduleOnce(
         reason: "delegated-work-active",
       };
     }
-    throw error;
+  }
+  if (!atomic) {
+    console.warn("schedule dispatch fence drift exhausted", {
+      scheduleId: input.schedule.id,
+      taskId: input.schedule.taskId,
+      error: fenceDrift?.message,
+    });
+    return {
+      scheduleId: input.schedule.id,
+      occurrenceId: "",
+      runId: null,
+      outcome: "no_op" as const,
+      reason: "dispatch_fence_drift",
+    };
   }
   const claim = atomic.claim;
   if (atomic.outcome) {
+    if (atomic.terminalFailure) {
+      await publishDispatchFailureAfterCommit({
+        scheduleId: atomic.outcome.scheduleId,
+        occurrenceId: atomic.outcome.occurrenceId,
+        ...atomic.terminalFailure,
+      });
+      return atomic.outcome;
+    }
     if (atomic.outcome.outcome === "dispatched" && atomic.runId) {
       await publishTaskRunUpdated(
         input.schedule.taskId,
@@ -1635,7 +2344,10 @@ export async function dispatchScheduleOnce(
     if (!claim.runId && claim.state === "dispatched") {
       await retireMissingOccurrence({
         scheduleId: input.schedule.id,
+        taskId: input.schedule.taskId,
         occurrenceId: claim.occurrenceId,
+        occurrenceKey: claim.occurrenceKey,
+        runId: claim.runId,
         reason: "dispatched occurrence points to a missing run",
         now,
       });
@@ -1649,57 +2361,27 @@ export async function dispatchScheduleOnce(
     }
 
     if (!claim.runId && claim.state === "claimed") {
-      // A crash may have committed the run before the occurrence binding.
-      // Repair that split-brain state immediately from the occurrence request
-      // key instead of waiting for the stale-claim timeout.
+      // A crash may have committed the run before occurrence binding.
       const pendingRun = await getRunByRequestKey(claim.occurrenceKey);
       if (pendingRun && pendingRun.scheduleId === input.schedule.id) {
-        if (TERMINAL_SCHEDULE_RUN_STATES.has(pendingRun.state)) {
-          await markDispatchFailure({
-            scheduleId: input.schedule.id,
-            occurrenceId: claim.occurrenceId,
-            claimGeneration: claim.claimGeneration,
-            claimedBy: claim.claimedBy ?? "",
-            reason: `scheduled run is already terminal: ${pendingRun.state}`,
-            disableSchedule: true,
-          });
-          return {
+        const reconciled = await retryDispatchFence(
+          { scheduleId: input.schedule.id, taskId: input.schedule.taskId },
+          () =>
+            reconcilePendingRunAtomically(
+              { ...input, now },
+              claim,
+              pendingRun.id,
+            ),
+        );
+        return (
+          reconciled?.outcome ?? {
             scheduleId: input.schedule.id,
             occurrenceId: claim.occurrenceId,
             runId: pendingRun.id,
             outcome: "no_op",
-            reason: `scheduled run is already terminal: ${pendingRun.state}`,
-          };
-        }
-        const supervisorFence = randomBytes(32).toString("base64url");
-        await markOccurrenceDispatched({
-          occurrenceId: claim.occurrenceId,
-          runId: pendingRun.id,
-          claimGeneration: claim.claimGeneration,
-          claimedBy: claim.claimedBy ?? "",
-          supervisorFenceHash: stableHash(supervisorFence),
-        });
-        const ackToken = await issueDispatchAckToken({
-          occurrenceId: claim.occurrenceId,
-          runId: pendingRun.id,
-          now,
-        });
-        await db
-          .update(taskTable)
-          .set({ status: "in-progress", updatedAt: now })
-          .where(eq(taskTable.id, input.schedule.taskId));
-        await db
-          .update(executionScheduleTable)
-          .set({ lastDispatchAt: now })
-          .where(eq(executionScheduleTable.id, input.schedule.id));
-        return {
-          scheduleId: input.schedule.id,
-          occurrenceId: claim.occurrenceId,
-          runId: pendingRun.id,
-          outcome: "reconciled_existing_run",
-          ackToken,
-          runnerSupervisorFence: supervisorFence,
-        };
+            reason: "dispatch_fence_drift",
+          }
+        );
       }
     }
 
@@ -1708,7 +2390,10 @@ export async function dispatchScheduleOnce(
       if (!existingRun) {
         await retireMissingOccurrence({
           scheduleId: input.schedule.id,
+          taskId: input.schedule.taskId,
           occurrenceId: claim.occurrenceId,
+          occurrenceKey: claim.occurrenceKey,
+          runId: claim.runId,
           reason: "dispatched occurrence points to a missing run",
           now,
         });
@@ -1720,113 +2405,23 @@ export async function dispatchScheduleOnce(
           reason: "dispatched occurrence points to a missing run",
         };
       }
-      if (TERMINAL_SCHEDULE_RUN_STATES.has(existingRun.state)) {
-        await disableOneShotSchedule(input.schedule.id, now);
-        return {
+      return (
+        (await retryDispatchFence(
+          { scheduleId: input.schedule.id, taskId: input.schedule.taskId },
+          () =>
+            reconcileExistingRunAtomically(
+              { ...input, now },
+              claim,
+              modelPolicy,
+            ),
+        )) ?? {
           scheduleId: input.schedule.id,
           occurrenceId: claim.occurrenceId,
           runId: claim.runId,
           outcome: "no_op",
-          reason: `scheduled run is already terminal: ${existingRun.state}`,
-        };
-      }
-
-      // Re-enter the normal schedule claim path. If the dispatcher died and
-      // the lease expired (or was revoked), claimTaskRun recovers the same run
-      // with a new fencing epoch; it never creates a second run for this key.
-      try {
-        const { run } = await claimTaskRun({
-          taskId: input.schedule.taskId,
-          userId: input.dispatcherIdentity.userId,
-          agentPrincipalId: input.dispatcherIdentity.agentPrincipalId,
-          scope: input.scope,
-          requestKey: claim.occurrenceKey,
-          expectedHostId: input.schedule.host,
-          scheduleDispatch: true,
-          scheduleId: input.schedule.id,
-          concurrencyKey: input.schedule.concurrencyKey,
-          modelPolicy,
-        });
-        const supervisorFence = await issueDispatchSupervisorFence({
-          occurrenceId: claim.occurrenceId,
-          runId: run.id,
-          now,
-        });
-        const ackToken = await issueDispatchAckToken({
-          occurrenceId: claim.occurrenceId,
-          runId: run.id,
-          now,
-        });
-        await db
-          .update(taskTable)
-          .set({ status: "in-progress", updatedAt: now })
-          .where(eq(taskTable.id, input.schedule.taskId));
-        await db
-          .update(executionScheduleTable)
-          .set({ lastDispatchAt: now })
-          .where(eq(executionScheduleTable.id, input.schedule.id));
-        return {
-          scheduleId: input.schedule.id,
-          occurrenceId: claim.occurrenceId,
-          runId: run.id,
-          outcome: "reconciled_existing_run",
-          ackToken,
-          runnerSupervisorFence: supervisorFence,
-        };
-      } catch (error) {
-        if (isDelegatedWorkActiveError(error)) {
-          // SPEC-2026-12-06 T1: existing-run recovery is transient under a
-          // live grant — preserve occurrence/run/checkpoint, keep the
-          // schedule enabled, and retry the same run after grant release.
-          await db
-            .update(executionScheduleTable)
-            .set({
-              nextDispatchAt: new Date(
-                now.getTime() +
-                  (input.schedule.retryPolicy.backoffSeconds ?? 60) * 1_000,
-              ),
-              updatedAt: now,
-            })
-            .where(
-              and(
-                eq(executionScheduleTable.id, input.schedule.id),
-                eq(executionScheduleTable.enabled, true),
-                ...(input.expectedScheduleRevision !== undefined &&
-                input.expectedScheduleRevision !== null
-                  ? [
-                      eq(
-                        executionScheduleTable.scheduleRevision,
-                        input.expectedScheduleRevision,
-                      ),
-                    ]
-                  : []),
-              ),
-            );
-        } else if (
-          error instanceof ScheduleEligibilityError ||
-          error instanceof HTTPException
-        ) {
-          await disableOneShotSchedule(input.schedule.id, now);
-        } else {
-          await db
-            .update(executionScheduleTable)
-            .set({
-              nextDispatchAt: new Date(
-                now.getTime() +
-                  (input.schedule.retryPolicy.backoffSeconds ?? 60) * 1_000,
-              ),
-              updatedAt: now,
-            })
-            .where(eq(executionScheduleTable.id, input.schedule.id));
+          reason: "dispatch_fence_drift",
         }
-        return {
-          scheduleId: input.schedule.id,
-          occurrenceId: claim.occurrenceId,
-          runId: claim.runId,
-          outcome: "no_op",
-          reason: error instanceof Error ? error.message : String(error),
-        };
-      }
+      );
     }
     return {
       scheduleId: input.schedule.id,

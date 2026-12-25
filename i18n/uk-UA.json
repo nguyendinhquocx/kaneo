@@ -1784,6 +1784,15 @@
         "review": {
           "approvalHint": "Approval still requires the guarded review workflow and verification evidence.",
           "error": "Unable to review execution run.",
+          "commitShaRequired": "У цього запуску немає коректного commit SHA. Review не надіслано.",
+          "recoveryProgress": "Звіряємо проєкції (ланцюг {{chain}}, крок {{tick}}/{{maxTicks}})…",
+          "recoveryStopped": "Відновлення безпечно зупинено ({{reason}}). Онови завдання й спробуй review ще раз.",
+          "recoveryStopNetwork": "дві неоднозначні мережеві відповіді",
+          "recoveryStopChains": "три ланцюги відновлення",
+          "recoveryStopReviewRetries": "дві повторні спроби review",
+          "recoveryStopTicks": "десять кроків звірки",
+          "recoveryStopNoProgress": "стан проєкцій перестав змінюватися",
+          "recoveryStopDrift": "розбіжність проєкцій тривала два кроки",
           "hint": "This run is waiting for an independent parent decision.",
           "reasonLabel": "Rejection reason",
           "reasonPlaceholder": "Explain what must be fixed before review can continue...",
@@ -1933,7 +1942,9 @@
       "statusHintAdjust": "Оберіть статус для використання в цільовому проєкті.",
       "action": "Перемістити завдання",
       "success": "Завдання успішно переміщено",
-      "error": "Не вдалося перемістити завдання"
+      "error": "Не вдалося перемістити завдання",
+      "reorderChanged": "Ця колонка змінилася. Перезавантаж дошку й спробуй ще раз.",
+      "reorderDataUnavailable": "Дані завдання неповні. Перезавантаж дошку перед переміщенням."
     },
     "popover": {
       "assignee": {

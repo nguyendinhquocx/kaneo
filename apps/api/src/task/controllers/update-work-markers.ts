@@ -6,6 +6,7 @@ import { HTTPException } from "hono/http-exception";
 import db from "../../database";
 import { taskTable } from "../../database/schema";
 import { assertTaskContentRevision } from "../content-revision";
+import { lockProjectTaskLanes } from "../lock-project-task-lanes";
 import { normalizeWorkMarkerCounts } from "../work-marker-counts";
 
 async function updateWorkMarkers({
@@ -17,7 +18,14 @@ async function updateWorkMarkers({
   workMarkerCounts: unknown;
   expectedContentRevision: number;
 }) {
+  const [snapshot] = await db
+    .select({ projectId: taskTable.projectId })
+    .from(taskTable)
+    .where(eq(taskTable.id, id))
+    .limit(1);
+  if (!snapshot) throw new HTTPException(404, { message: "Task not found" });
   const updatedTask = await db.transaction(async (tx) => {
+    await lockProjectTaskLanes(tx, [snapshot.projectId]);
     const [lockedTask] = await tx
       .select()
       .from(taskTable)
@@ -25,10 +33,8 @@ async function updateWorkMarkers({
       .limit(1)
       .for("update");
 
-    if (!lockedTask) {
-      throw new HTTPException(404, {
-        message: "Task not found",
-      });
+    if (!lockedTask || lockedTask.projectId !== snapshot.projectId) {
+      throw new HTTPException(409, { message: "Task project changed; reload" });
     }
 
     // The full map write is guarded by the content CAS: a stale JSONB map

@@ -11,6 +11,7 @@ import {
 } from "../../storage/cleanup-assets";
 import { parseMentionIds } from "../../utils/parse-mentions";
 import { assertTaskContentRevision } from "../content-revision";
+import { lockProjectTaskLanes } from "../lock-project-task-lanes";
 
 async function updateTaskDescription({
   id,
@@ -23,11 +24,15 @@ async function updateTaskDescription({
   currentUserId: string;
   expectedContentRevision: number;
 }) {
-  // Keep the FULL mapping check and description write under the same task
-  // lock. A check-then-update against the global db executor would leave a
-  // race where a concurrent mapping change could still overwrite the worker
-  // contract after the guard passed.
+  // Lock project before task so content-only writes serialize with lane edits.
+  const [snapshot] = await db
+    .select({ projectId: taskTable.projectId })
+    .from(taskTable)
+    .where(eq(taskTable.id, id))
+    .limit(1);
+  if (!snapshot) throw new HTTPException(404, { message: "Task not found" });
   const { existingTask, updatedTask } = await db.transaction(async (tx) => {
+    await lockProjectTaskLanes(tx, [snapshot.projectId]);
     const [lockedTask] = await tx
       .select()
       .from(taskTable)
@@ -35,10 +40,8 @@ async function updateTaskDescription({
       .limit(1)
       .for("update");
 
-    if (!lockedTask) {
-      throw new HTTPException(404, {
-        message: "Task not found",
-      });
+    if (!lockedTask || lockedTask.projectId !== snapshot.projectId) {
+      throw new HTTPException(409, { message: "Task project changed; reload" });
     }
 
     await assertTaskContentRevision(tx, id, expectedContentRevision);

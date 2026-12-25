@@ -1,8 +1,8 @@
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
+import { fenceBindingForRunClaim } from "../../apps/api/src/agent-session/card-tools";
 import db, { schema } from "../../apps/api/src/database";
 import { createApp } from "../../apps/api/src/index";
-import { fenceBindingForRunClaim } from "../../apps/api/src/agent-session/card-tools";
 import { mockAuthenticatedSession } from "./helpers/auth";
 import { resetTestDatabase } from "./helpers/database";
 import {
@@ -158,7 +158,10 @@ describe("API integration: scoped agent delegation", () => {
       rootTaskId: setup.childA.id,
       targetSessionId: "child-session-1",
     });
-    const body = (await prepared.json()) as { grantId: string; inviteToken: string };
+    const body = (await prepared.json()) as {
+      grantId: string;
+      inviteToken: string;
+    };
     await db
       .update(schema.agentDelegationGrantTable)
       .set({ inviteExpiresAt: new Date(Date.now() - 1_000) })
@@ -234,7 +237,10 @@ describe("API integration: scoped agent delegation", () => {
       },
     );
     expect(released.status).toBe(200);
-    await released.clone?.().text?.().catch(() => "");
+    await released
+      .clone?.()
+      .text?.()
+      .catch(() => "");
 
     const outside = await createDelegationTask({
       projectId: setup.world.project.id,
@@ -323,7 +329,9 @@ describe("API integration: scoped agent delegation", () => {
       path: "/api/agent-session/delegations/me/update",
       body: {
         taskId: setup.parentTask.id,
-        expectedContentRevision: await getTaskContentRevision(setup.parentTask.id),
+        expectedContentRevision: await getTaskContentRevision(
+          setup.parentTask.id,
+        ),
         title: "should not happen",
       },
     });
@@ -388,7 +396,9 @@ describe("API integration: scoped agent delegation", () => {
       body: {
         parentTaskId: setup.childA.id,
         title: "Delegated nested",
-        expectedParentContentRevision: await getTaskContentRevision(setup.childA.id),
+        expectedParentContentRevision: await getTaskContentRevision(
+          setup.childA.id,
+        ),
       },
     });
     expect(created.status).toBe(200);
@@ -407,6 +417,33 @@ describe("API integration: scoped agent delegation", () => {
       },
     });
     expect(genericCreate.status).toBe(403);
+  });
+
+  it("bumps the surviving delegated parent revision when deleting a descendant", async () => {
+    const setup = await setupFamily();
+    const claimed = await claimForChild(setup, setup.childA.id);
+    const parentRevision = await getTaskContentRevision(setup.childA.id);
+    const deleted = await delegatedRequest({
+      app: setup.app,
+      world: setup.world,
+      token: claimed.capabilityToken,
+      sessionId: claimed.sessionId,
+      path: "/api/agent-session/delegations/me/delete-descendant",
+      body: {
+        taskId: setup.grandA.id,
+        expectedContentRevision: await getTaskContentRevision(setup.grandA.id),
+      },
+    });
+
+    expect(deleted.status).toBe(200);
+    expect(await getTaskContentRevision(setup.childA.id)).toBe(
+      parentRevision + 1,
+    );
+    await expect(
+      db.query.taskTable.findFirst({
+        where: eq(schema.taskTable.id, setup.grandA.id),
+      }),
+    ).resolves.toBeUndefined();
   });
 
   it("checkpoint -> request changes -> accept lifecycle; capability dies on accept", async () => {
@@ -467,12 +504,9 @@ describe("API integration: scoped agent delegation", () => {
     const setup = await setupFamily();
     await claimForChild(setup, setup.childA.id);
     mockAuthenticatedSession(setup.world.user);
-    const response = await setup.app.request(
-      `/api/task/${setup.childA.id}`,
-      {
-        headers: { "X-Kaneo-Pi-Session-Id": "child-session-1" },
-      },
-    );
+    const response = await setup.app.request(`/api/task/${setup.childA.id}`, {
+      headers: { "X-Kaneo-Pi-Session-Id": "child-session-1" },
+    });
     expect(response.status).toBe(403);
     expect(await response.text()).toContain("stale_delegation");
   });
@@ -532,7 +566,10 @@ describe("API integration: scoped agent delegation", () => {
       .select()
       .from(schema.agentSessionMessageTable)
       .where(
-        eq(schema.agentSessionMessageTable.recipientSessionId, "child-session-1"),
+        eq(
+          schema.agentSessionMessageTable.recipientSessionId,
+          "child-session-1",
+        ),
       );
     expect(messages).toHaveLength(1);
     expect(messages[0]?.state).toBe("stale");

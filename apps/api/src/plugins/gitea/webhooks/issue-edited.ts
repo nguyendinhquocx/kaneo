@@ -3,6 +3,7 @@ import db from "../../../database";
 import { taskTable } from "../../../database/schema";
 import { assertContentAssetReferencesAvailable } from "../../../storage/cleanup-assets";
 import { lockBindingProjectScope } from "../../../task/lock-binding-project-scope";
+import { lockProjectTaskLanes } from "../../../task/lock-project-task-lanes";
 import {
   findExternalLink,
   updateExternalLink,
@@ -147,6 +148,7 @@ export async function handleGiteaIssueEdited(
 
     if (Object.keys(updateData).length > 0) {
       await db.transaction(async (tx) => {
+        await lockProjectTaskLanes(tx, [task.projectId]);
         await lockBindingProjectScope(tx, [task.projectId]);
         const [lockedTask] = await tx
           .select({ projectId: taskTable.projectId })

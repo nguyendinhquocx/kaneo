@@ -4,6 +4,7 @@ import db from "../../database";
 import { taskReminderSentTable, taskTable } from "../../database/schema";
 import { publishEvent } from "../../events";
 import { assertTaskContentRevision } from "../content-revision";
+import { lockProjectTaskLanes } from "../lock-project-task-lanes";
 
 async function updateTaskDueDate({
   id,
@@ -16,7 +17,14 @@ async function updateTaskDueDate({
   currentUserId: string;
   expectedContentRevision: number;
 }) {
+  const [snapshot] = await db
+    .select({ projectId: taskTable.projectId })
+    .from(taskTable)
+    .where(eq(taskTable.id, id))
+    .limit(1);
+  if (!snapshot) throw new HTTPException(404, { message: "Task not found" });
   const updatedTask = await db.transaction(async (tx) => {
+    await lockProjectTaskLanes(tx, [snapshot.projectId]);
     const [lockedTask] = await tx
       .select()
       .from(taskTable)
@@ -24,10 +32,8 @@ async function updateTaskDueDate({
       .limit(1)
       .for("update");
 
-    if (!lockedTask) {
-      throw new HTTPException(404, {
-        message: "Task not found",
-      });
+    if (!lockedTask || lockedTask.projectId !== snapshot.projectId) {
+      throw new HTTPException(409, { message: "Task project changed; reload" });
     }
 
     await assertTaskContentRevision(tx, id, expectedContentRevision);
@@ -39,7 +45,10 @@ async function updateTaskDueDate({
 
     const [row] = await tx
       .update(taskTable)
-      .set({ dueDate: dueDate || null, contentRevision: lockedTask.contentRevision + 1 })
+      .set({
+        dueDate: dueDate || null,
+        contentRevision: lockedTask.contentRevision + 1,
+      })
       .where(eq(taskTable.id, id))
       .returning();
 

@@ -6,7 +6,10 @@ import { publishEvent } from "../../events";
 import { assertNoAssetReferencesOnNewOwner } from "../../storage/cleanup-assets";
 import { lockProjectTaskLanes } from "../lock-project-task-lanes";
 import { assertTaskAssigneeInWorkspace } from "../validate-task-assignee";
-import { assertValidTaskStatus } from "../validate-task-fields";
+import {
+  assertValidTaskStatus,
+  VIRTUAL_STATUSES,
+} from "../validate-task-fields";
 import { claimTaskNumber } from "./claim-task-numbers";
 
 async function createTask({
@@ -46,7 +49,6 @@ async function createTask({
   const createdTask = await db.transaction(async (tx) => {
     await lockProjectTaskLanes(tx, [projectId]);
     await assertTaskAssigneeInWorkspace(tx, userId, workspaceId);
-    const taskNumber = await claimTaskNumber(projectId, tx);
     const [column] = await tx
       .select({ id: columnTable.id })
       .from(columnTable)
@@ -57,6 +59,15 @@ async function createTask({
         ),
       )
       .limit(1);
+    if (
+      !column &&
+      !(VIRTUAL_STATUSES as readonly string[]).includes(resolvedStatus)
+    ) {
+      throw new HTTPException(409, {
+        message: "Task status column changed while acquiring project lock",
+      });
+    }
+    const taskNumber = await claimTaskNumber(projectId, tx);
     const [maxPositionResult] = await tx
       .select({ maxPosition: max(taskTable.position) })
       .from(taskTable)

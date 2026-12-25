@@ -825,18 +825,60 @@ const execution = new Hono<{
           description: "Reconcile outcome",
           content: {
             "application/json": {
-              schema: resolver(v.record(v.string(), v.unknown())),
+              schema: resolver(
+                v.object({
+                  displayPending: v.boolean(),
+                  eligible: v.number(),
+                  terminalFailed: v.number(),
+                  drifted: v.number(),
+                  applied: v.number(),
+                  claimed: v.number(),
+                  failed: v.number(),
+                  rows: v.array(
+                    v.object({
+                      identity: v.string(),
+                      state: v.string(),
+                      attempts: v.number(),
+                      resetOccurred: v.boolean(),
+                    }),
+                  ),
+                }),
+              ),
             },
           },
         },
       },
     }),
     validator("param", v.object({ taskId: v.string() })),
+    validator(
+      "json",
+      v.optional(
+        v.object({
+          resetFailed: v.optional(v.boolean()),
+          excludeReset: v.optional(v.array(v.string())),
+        }),
+      ),
+    ),
     workspaceAccess.fromTask("taskId"),
     requireWorkspacePermission({ execution: ["review"] }),
     async (c) => {
       const { taskId } = c.req.valid("param");
-      return c.json(await reconcilePhaseProjections({ fullTaskId: taskId }));
+      const body = c.req.valid("json") ?? {};
+      const result = await reconcilePhaseProjections({
+        fullTaskId: taskId,
+        resetFailed: body.resetFailed,
+        excludeReset: body.excludeReset,
+      });
+      return c.json({
+        displayPending: result.displayPending,
+        eligible: result.eligible,
+        terminalFailed: result.terminalFailed,
+        drifted: result.drifted,
+        applied: result.applied,
+        claimed: result.claimed,
+        failed: result.failed,
+        rows: result.rows,
+      });
     },
   )
   .post(

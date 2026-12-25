@@ -48,13 +48,10 @@ async function updateTask(
       message: "Use the task move endpoint to move tasks between projects",
     });
   }
-  const changesLaneOrder =
-    snapshot.status !== status || snapshot.position !== position;
-
   const { existingTask, updatedTask } = await db.transaction(async (tx) => {
-    if (changesLaneOrder) {
-      await lockProjectTaskLanes(tx, [projectId]);
-    }
+    // Every content mutation joins the project serialization point before
+    // locking its task, even when status/position are unchanged.
+    await lockProjectTaskLanes(tx, [projectId]);
     const [lockedTask] = await tx
       .select()
       .from(taskTable)

@@ -49,6 +49,7 @@ import getTasks from "./controllers/get-tasks";
 import importTasks from "./controllers/import-tasks";
 import moveTask from "./controllers/move-task";
 import reorderProjectTasks, {
+  type ReorderLaneSnapshot,
   type ReorderTaskDelta,
 } from "./controllers/reorder-project-tasks";
 import updateTask from "./controllers/update-task";
@@ -87,6 +88,25 @@ const contentRevisionField = v.pipe(
 );
 
 export { contentRevisionField };
+
+// Reorder stores both values in PostgreSQL `integer` columns. Reject values
+// outside that storage domain as malformed instead of surfacing a DB 500.
+const reorderPositionField = v.pipe(
+  v.number(),
+  v.integer("position must be an integer"),
+  v.minValue(
+    -2_147_483_648,
+    "position is outside the PostgreSQL integer range",
+  ),
+  v.maxValue(2_147_483_647, "position is outside the PostgreSQL integer range"),
+);
+const reorderContentRevisionField = v.pipe(
+  contentRevisionField,
+  v.maxValue(
+    2_147_483_647,
+    "expectedContentRevision is outside the PostgreSQL integer range",
+  ),
+);
 
 const task = new Hono<{
   Variables: {
@@ -570,15 +590,36 @@ const task = new Hono<{
     validator(
       "json",
       v.object({
+        snapshot: v.pipe(
+          v.array(
+            v.object({
+              slug: v.string(),
+              isFinal: v.boolean(),
+              cards: v.pipe(
+                v.array(
+                  v.object({
+                    id: v.string(),
+                    position: v.nullable(reorderPositionField),
+                    expectedContentRevision: reorderContentRevisionField,
+                  }),
+                ),
+                v.maxLength(5000),
+              ),
+            }),
+          ),
+          v.maxLength(8),
+        ),
         tasks: v.pipe(
           v.array(
             v.object({
               id: v.string(),
               status: v.string(),
-              position: v.number(),
+              position: reorderPositionField,
+              expectedContentRevision: reorderContentRevisionField,
+              expectedSourceStatus: v.pipe(v.string(), v.minLength(1)),
             }),
           ),
-          v.maxLength(200),
+          v.maxLength(5000),
         ),
       }),
     ),
@@ -586,11 +627,12 @@ const task = new Hono<{
     requireWorkspacePermission({ task: ["update"] }),
     async (c) => {
       const { projectId } = c.req.valid("param");
-      const { tasks } = c.req.valid("json");
+      const { snapshot, tasks } = c.req.valid("json");
       const currentUserId = c.get("userId");
 
       const result = await reorderProjectTasks(
         projectId,
+        snapshot as ReorderLaneSnapshot[],
         tasks as ReorderTaskDelta[],
         currentUserId,
       );

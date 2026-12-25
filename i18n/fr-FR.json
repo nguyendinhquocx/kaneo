@@ -1782,6 +1782,15 @@
         "review": {
           "approvalHint": "Approval still requires the guarded review workflow and verification evidence.",
           "error": "Unable to review execution run.",
+          "commitShaRequired": "Ce run n’a pas de commit SHA valide. La review n’a pas été envoyée.",
+          "recoveryProgress": "Synchronisation des projections (chaîne {{chain}}, étape {{tick}}/{{maxTicks}})…",
+          "recoveryStopped": "La récupération s’est arrêtée en sécurité ({{reason}}). Actualise la tâche et réessaie.",
+          "recoveryStopNetwork": "deux réponses réseau ambiguës",
+          "recoveryStopChains": "trois chaînes de récupération",
+          "recoveryStopReviewRetries": "deux nouvelles tentatives de review",
+          "recoveryStopTicks": "dix étapes de réconciliation",
+          "recoveryStopNoProgress": "l’état des projections n’a plus progressé",
+          "recoveryStopDrift": "l’écart de projection a persisté deux étapes",
           "hint": "This run is waiting for an independent parent decision.",
           "reasonLabel": "Rejection reason",
           "reasonPlaceholder": "Explain what must be fixed before review can continue...",
@@ -1931,7 +1940,9 @@
       "statusHintAdjust": "Choisissez le statut à utiliser dans le projet de destination.",
       "action": "Déplacer la tâche",
       "success": "Tâche déplacée avec succès",
-      "error": "Échec du déplacement de la tâche"
+      "error": "Échec du déplacement de la tâche",
+      "reorderChanged": "Cette colonne a changé. Recharge le tableau et réessaie.",
+      "reorderDataUnavailable": "Les données de la tâche sont incomplètes. Recharge le tableau avant de la déplacer."
     },
     "popover": {
       "assignee": {

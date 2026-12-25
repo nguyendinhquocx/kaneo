@@ -40,13 +40,13 @@ import {
   getPrivateObjectPrefix,
   validateFullLinkUploadInput,
 } from "../storage/s3";
-import { assertTaskContentRevision } from "../task/content-revision";
-import { claimTaskNumber } from "../task/controllers/claim-task-numbers";
 import {
   getEffectivelyHiddenTaskIdsInProject,
   isCommentEffectivelyAgentHidden,
   isTaskEffectivelyAgentHidden,
 } from "../task/agent-hidden-visibility";
+import { assertTaskContentRevision } from "../task/content-revision";
+import { claimTaskNumber } from "../task/controllers/claim-task-numbers";
 import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
 import { lockProjectTaskLanes } from "../task/lock-project-task-lanes";
 import {
@@ -480,9 +480,7 @@ export async function bindingCardUpdate(
   }
 
   const result = await db.transaction(async (tx) => {
-    if (updates.status !== undefined) {
-      await lockProjectTaskLanes(tx, [scope.projectId]);
-    }
+    await lockProjectTaskLanes(tx, [scope.projectId]);
     await lockBindingScope(tx, ctx, binding, task.id);
     const [locked] = await tx
       .select()
@@ -744,9 +742,7 @@ export async function bindingCardUpdateSubtask(
   }
 
   const result = await db.transaction(async (tx) => {
-    if (updates.status !== undefined) {
-      await lockProjectTaskLanes(tx, [scope.projectId]);
-    }
+    await lockProjectTaskLanes(tx, [scope.projectId]);
     await lockBindingScope(tx, ctx, binding, task.id);
     const [locked] = await tx
       .select()
@@ -1359,20 +1355,28 @@ async function taskAncestorChain(
   return chain;
 }
 
-export async function fenceBindingForRunClaim(
+export type PreparedBindingRunClaimFence = {
+  taskId: string;
+  projectId: string;
+  bindings: Array<typeof schema.agentSessionBindingTable.$inferSelect>;
+  grantIds: string[];
+  deliveryIds: string[];
+  messageIds: string[];
+};
+
+export async function prepareBindingRunClaimFence(
   tx: ShareTransaction,
   taskId: string,
-) {
-  const [claimedTask] = await tx
+): Promise<PreparedBindingRunClaimFence> {
+  const [task] = await tx
     .select({ projectId: schema.taskTable.projectId })
     .from(schema.taskTable)
     .where(eq(schema.taskTable.id, taskId))
     .limit(1);
-  if (!claimedTask) return;
-
+  if (!task) throw notFound();
   const bindingTaskIds = [
     taskId,
-    ...(await taskAncestorChain(tx, taskId, claimedTask.projectId)),
+    ...(await taskAncestorChain(tx, taskId, task.projectId)),
   ];
   const bindings = await tx
     .select()
@@ -1381,70 +1385,210 @@ export async function fenceBindingForRunClaim(
       and(
         inArray(schema.agentSessionBindingTable.taskId, bindingTaskIds),
         eq(schema.agentSessionBindingTable.status, "active"),
-        eq(schema.agentSessionBindingTable.projectId, claimedTask.projectId),
+        eq(schema.agentSessionBindingTable.projectId, task.projectId),
       ),
     )
+    .orderBy(asc(schema.agentSessionBindingTable.id))
     .for("update");
+  const bindingIds = bindings.map((binding) => binding.id);
+  const grants = bindingIds.length
+    ? await tx
+        .select()
+        .from(schema.agentDelegationGrantTable)
+        .where(
+          and(
+            inArray(
+              schema.agentDelegationGrantTable.parentBindingId,
+              bindingIds,
+            ),
+            inArray(schema.agentDelegationGrantTable.status, [
+              "prepared",
+              "active",
+              "ready_for_review",
+            ]),
+          ),
+        )
+        .orderBy(asc(schema.agentDelegationGrantTable.id))
+        .for("update")
+    : [];
+  const recipients = [
+    ...new Set([
+      ...bindings.map((binding) => binding.sessionId),
+      ...grants
+        .map((grant) => grant.claimedSessionId ?? grant.targetSessionId)
+        .filter((sessionId): sessionId is string => Boolean(sessionId)),
+    ]),
+  ];
+  const deliveries = bindingIds.length
+    ? await tx
+        .select({
+          id: schema.agentSessionDeliveryTable.id,
+          state: schema.agentSessionDeliveryTable.state,
+          claimedLeaseExpiresAt:
+            schema.agentSessionDeliveryTable.claimedLeaseExpiresAt,
+        })
+        .from(schema.agentSessionDeliveryTable)
+        .where(
+          and(
+            inArray(schema.agentSessionDeliveryTable.bindingId, bindingIds),
+            inArray(schema.agentSessionDeliveryTable.state, [
+              "queued",
+              "claimed",
+            ]),
+          ),
+        )
+        .orderBy(asc(schema.agentSessionDeliveryTable.id))
+        .for("update")
+    : [];
+  if (
+    deliveries.some(
+      (delivery) =>
+        delivery.state === "claimed" &&
+        delivery.claimedLeaseExpiresAt !== null &&
+        delivery.claimedLeaseExpiresAt > new Date(),
+    )
+  ) {
+    throw new HTTPException(409, { message: "ad-hoc-delivery-in-flight" });
+  }
+  const messages = recipients.length
+    ? await tx
+        .select({ id: schema.agentSessionMessageTable.id })
+        .from(schema.agentSessionMessageTable)
+        .where(
+          and(
+            inArray(
+              schema.agentSessionMessageTable.recipientSessionId,
+              recipients,
+            ),
+            inArray(schema.agentSessionMessageTable.state, [
+              "queued",
+              "claimed",
+            ]),
+          ),
+        )
+        .orderBy(asc(schema.agentSessionMessageTable.id))
+        .for("update")
+    : [];
+  return {
+    taskId,
+    projectId: task.projectId,
+    bindings,
+    grantIds: grants.map((grant) => grant.id),
+    deliveryIds: deliveries.map((delivery) => delivery.id),
+    messageIds: messages.map((message) => message.id),
+  };
+}
+
+export async function fenceBindingForRunClaim(
+  tx: ShareTransaction,
+  taskId: string,
+  prepared?: PreparedBindingRunClaimFence,
+) {
+  const [claimedTask] = await tx
+    .select({ projectId: schema.taskTable.projectId })
+    .from(schema.taskTable)
+    .where(eq(schema.taskTable.id, taskId))
+    .limit(1);
+  if (!claimedTask) return;
+
+  const bindings = prepared
+    ? prepared.taskId === taskId && prepared.projectId === claimedTask.projectId
+      ? prepared.bindings
+      : []
+    : await tx
+        .select()
+        .from(schema.agentSessionBindingTable)
+        .where(
+          and(
+            inArray(schema.agentSessionBindingTable.taskId, [
+              taskId,
+              ...(await taskAncestorChain(tx, taskId, claimedTask.projectId)),
+            ]),
+            eq(schema.agentSessionBindingTable.status, "active"),
+            eq(
+              schema.agentSessionBindingTable.projectId,
+              claimedTask.projectId,
+            ),
+          ),
+        )
+        .for("update");
   if (bindings.length === 0) return;
 
-  // Check every candidate binding for an in-flight delivery BEFORE staling
-  // anything, so a 409 never leaves a half-fenced set.
-  for (const binding of bindings) {
-    // A claimed delivery inside its 60s lease blocks the claim: the Pi side
-    // may be mid-send and must ack or time out first.
-    const [inFlight] = await tx
-      .select({ id: schema.agentSessionDeliveryTable.id })
-      .from(schema.agentSessionDeliveryTable)
-      .where(
-        and(
-          eq(schema.agentSessionDeliveryTable.bindingId, binding.id),
-          eq(schema.agentSessionDeliveryTable.state, "claimed"),
-          gt(
-            schema.agentSessionDeliveryTable.claimedLeaseExpiresAt,
-            new Date(),
+  if (!prepared) {
+    // Check every candidate binding for an in-flight delivery BEFORE staling
+    // anything, so a 409 never leaves a half-fenced set.
+    for (const binding of bindings) {
+      const [inFlight] = await tx
+        .select({ id: schema.agentSessionDeliveryTable.id })
+        .from(schema.agentSessionDeliveryTable)
+        .where(
+          and(
+            eq(schema.agentSessionDeliveryTable.bindingId, binding.id),
+            eq(schema.agentSessionDeliveryTable.state, "claimed"),
+            gt(
+              schema.agentSessionDeliveryTable.claimedLeaseExpiresAt,
+              new Date(),
+            ),
           ),
-        ),
-      )
-      .limit(1);
-    if (inFlight) {
-      throw new HTTPException(409, {
-        message: "ad-hoc-delivery-in-flight",
-      });
+        )
+        .limit(1);
+      if (inFlight) {
+        throw new HTTPException(409, { message: "ad-hoc-delivery-in-flight" });
+      }
     }
   }
 
   // Queue/claimed deliveries beyond the lease die with the binding.
-  await tx
-    .update(schema.agentSessionDeliveryTable)
-    .set({ state: "stale", updatedAt: new Date() })
-    .where(
-      and(
-        inArray(
-          schema.agentSessionDeliveryTable.bindingId,
-          bindings.map((binding) => binding.id),
+  const bindingIds = bindings.map((binding) => binding.id);
+  if (prepared) {
+    const deliveries = prepared.deliveryIds;
+    if (deliveries.length > 0) {
+      await tx
+        .update(schema.agentSessionDeliveryTable)
+        .set({ state: "stale", updatedAt: new Date() })
+        .where(
+          and(
+            inArray(schema.agentSessionDeliveryTable.id, deliveries),
+            eq(schema.agentSessionDeliveryTable.state, "queued"),
+          ),
+        );
+      await tx
+        .update(schema.agentSessionDeliveryTable)
+        .set({ state: "unknown", updatedAt: new Date() })
+        .where(
+          and(
+            inArray(schema.agentSessionDeliveryTable.id, deliveries),
+            eq(schema.agentSessionDeliveryTable.state, "claimed"),
+          ),
+        );
+    }
+  } else {
+    await tx
+      .update(schema.agentSessionDeliveryTable)
+      .set({ state: "stale", updatedAt: new Date() })
+      .where(
+        and(
+          inArray(schema.agentSessionDeliveryTable.bindingId, bindingIds),
+          eq(schema.agentSessionDeliveryTable.state, "queued"),
         ),
-        eq(schema.agentSessionDeliveryTable.state, "queued"),
-      ),
-    );
-  await tx
-    .update(schema.agentSessionDeliveryTable)
-    .set({ state: "unknown", updatedAt: new Date() })
-    .where(
-      and(
-        inArray(
-          schema.agentSessionDeliveryTable.bindingId,
-          bindings.map((binding) => binding.id),
-        ),
-        eq(schema.agentSessionDeliveryTable.state, "claimed"),
-        or(
-          isNull(schema.agentSessionDeliveryTable.claimedLeaseExpiresAt),
-          lte(
-            schema.agentSessionDeliveryTable.claimedLeaseExpiresAt,
-            new Date(),
+      );
+    await tx
+      .update(schema.agentSessionDeliveryTable)
+      .set({ state: "unknown", updatedAt: new Date() })
+      .where(
+        and(
+          inArray(schema.agentSessionDeliveryTable.bindingId, bindingIds),
+          eq(schema.agentSessionDeliveryTable.state, "claimed"),
+          or(
+            isNull(schema.agentSessionDeliveryTable.claimedLeaseExpiresAt),
+            lte(
+              schema.agentSessionDeliveryTable.claimedLeaseExpiresAt,
+              new Date(),
+            ),
           ),
         ),
-      ),
-    );
+      );
+  }
   // SPEC-2026-12-06 H2: fence delegation grants and session messages tied
   // to the revoked bindings, or zombie grants would poison the scope.
   // Owner UAT 2026-12-12: the session-message fence is RECIPIENT-scoped —
@@ -1462,57 +1606,75 @@ export async function fenceBindingForRunClaim(
         })
         .from(schema.agentDelegationGrantTable)
         .where(
-          and(
-            eq(schema.agentDelegationGrantTable.parentBindingId, binding.id),
-            inArray(schema.agentDelegationGrantTable.status, [
-              "prepared",
-              "active",
-              "ready_for_review",
-            ]),
-          ),
+          prepared
+            ? inArray(schema.agentDelegationGrantTable.id, prepared.grantIds)
+            : and(
+                eq(
+                  schema.agentDelegationGrantTable.parentBindingId,
+                  binding.id,
+                ),
+                inArray(schema.agentDelegationGrantTable.status, [
+                  "prepared",
+                  "active",
+                  "ready_for_review",
+                ]),
+              ),
         )
     )
       .map((row) => row.claimedSessionId ?? row.targetSessionId)
       .filter((sessionId): sessionId is string => Boolean(sessionId));
-    const fencedRecipientIds = [...new Set([binding.sessionId, ...childGrantSessions])];
-    await tx
-      .update(schema.agentDelegationGrantTable)
-      .set({
-        status: "stale",
-        capabilityHash: null,
-        inviteHash: null,
-        generation: sql`${schema.agentDelegationGrantTable.generation} + 1`,
-        revision: sql`${schema.agentDelegationGrantTable.revision} + 1`,
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
+    const fencedRecipientIds = [
+      ...new Set([binding.sessionId, ...childGrantSessions]),
+    ];
+    const grantFilter = prepared
+      ? inArray(schema.agentDelegationGrantTable.id, prepared.grantIds)
+      : and(
           eq(schema.agentDelegationGrantTable.parentBindingId, binding.id),
           inArray(schema.agentDelegationGrantTable.status, [
             "prepared",
             "active",
             "ready_for_review",
           ]),
-        ),
-      );
-    await tx
-      .update(schema.agentSessionMessageTable)
-      .set({ state: "stale", updatedAt: new Date() })
-      .where(
-        and(
-          inArray(schema.agentSessionMessageTable.recipientSessionId, fencedRecipientIds),
-          eq(schema.agentSessionMessageTable.state, "queued"),
-        ),
-      );
-    await tx
-      .update(schema.agentSessionMessageTable)
-      .set({ state: "unknown", updatedAt: new Date() })
-      .where(
-        and(
-          inArray(schema.agentSessionMessageTable.recipientSessionId, fencedRecipientIds),
-          eq(schema.agentSessionMessageTable.state, "claimed"),
-        ),
-      );
+        );
+    if (!prepared || prepared.grantIds.length > 0) {
+      await tx
+        .update(schema.agentDelegationGrantTable)
+        .set({
+          status: "stale",
+          capabilityHash: null,
+          inviteHash: null,
+          generation: sql`${schema.agentDelegationGrantTable.generation} + 1`,
+          revision: sql`${schema.agentDelegationGrantTable.revision} + 1`,
+          updatedAt: new Date(),
+        })
+        .where(grantFilter);
+    }
+    const messageFilter = prepared
+      ? inArray(schema.agentSessionMessageTable.id, prepared.messageIds)
+      : inArray(
+          schema.agentSessionMessageTable.recipientSessionId,
+          fencedRecipientIds,
+        );
+    if (!prepared || prepared.messageIds.length > 0) {
+      await tx
+        .update(schema.agentSessionMessageTable)
+        .set({ state: "stale", updatedAt: new Date() })
+        .where(
+          and(
+            messageFilter,
+            eq(schema.agentSessionMessageTable.state, "queued"),
+          ),
+        );
+      await tx
+        .update(schema.agentSessionMessageTable)
+        .set({ state: "unknown", updatedAt: new Date() })
+        .where(
+          and(
+            messageFilter,
+            eq(schema.agentSessionMessageTable.state, "claimed"),
+          ),
+        );
+    }
   }
   for (const binding of bindings) {
     await tx
@@ -2021,7 +2183,10 @@ export async function canBindingReadDeliveredHiddenCommentAsset(input: {
     .where(
       and(
         eq(schema.agentSessionDeliveryTable.bindingId, input.bindingId),
-        eq(schema.agentSessionDeliveryTable.bindingGeneration, input.generation),
+        eq(
+          schema.agentSessionDeliveryTable.bindingGeneration,
+          input.generation,
+        ),
         eq(schema.agentSessionDeliveryTable.commentId, comment.id),
       ),
     );

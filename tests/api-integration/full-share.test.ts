@@ -1070,7 +1070,7 @@ describe("API integration: full project share capability", () => {
           }),
         },
       );
-      await waitForSqlLockWaiter("FOR KEY SHARE", await deletePid.promise);
+      await waitForSqlLockWaiter("FOR UPDATE", await deletePid.promise);
       releaseDelete.resolve();
       await deleting;
       const finalized = await finalizeRequest;
@@ -1149,7 +1149,7 @@ describe("API integration: full project share capability", () => {
           }),
         },
       );
-      await waitForSqlLockWaiter("pg_advisory_xact_lock", blockerPid);
+      await waitForSqlLockWaiter("FOR UPDATE", blockerPid);
       releaseComment.resolve();
       const [comment, finalized] = await Promise.all([
         commentRequest,
@@ -1280,10 +1280,7 @@ describe("API integration: full project share capability", () => {
           }),
         },
       );
-      await waitForSqlLockWaiter(
-        "pg_advisory_xact_lock",
-        await blockerPid.promise,
-      );
+      await waitForSqlLockWaiter("FOR UPDATE", await blockerPid.promise);
       await db
         .update(schema.shareLinkTable)
         .set({ revokedAt: new Date() })
@@ -1890,10 +1887,7 @@ describe("API integration: full project share capability", () => {
       });
       await detachReady.promise;
       releaseMeta.resolve();
-      await waitForSqlLockWaiter(
-        "pg_advisory_xact_lock",
-        await detachPid.promise,
-      );
+      await waitForSqlLockWaiter("FOR UPDATE", await detachPid.promise);
       releaseDetach.resolve();
       await detaching;
       const response = await finalizeRequest;
@@ -2148,7 +2142,7 @@ describe("API integration: full project share capability", () => {
     ]);
   });
 
-  it("serializes a guest reindex against an owner lane-status update", async () => {
+  it("serializes a guest reindex and rejects stale sibling status writes", async () => {
     const admin = await createWorkspaceMember({ role: "admin" });
     const { project } = await createProjectFixture({
       workspaceId: admin.workspace.id,
@@ -2177,6 +2171,7 @@ describe("API integration: full project share capability", () => {
     ({ app } = createApp());
     const guestApp = app;
 
+    const ownerRevisionBeforeMove = await getTaskContentRevision(ownerTask.id);
     const barrier = createProjectLaneLockBarrier();
     try {
       const guestMove = guestApp.request(
@@ -2200,7 +2195,7 @@ describe("API integration: full project share capability", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           status: "in-progress",
-          expectedContentRevision: await getTaskContentRevision(ownerTask.id),
+          expectedContentRevision: ownerRevisionBeforeMove,
         }),
       });
       await barrier.secondAttempted;
@@ -2211,7 +2206,10 @@ describe("API integration: full project share capability", () => {
         ownerMove,
       ]);
       expect(guestResponse.status).toBe(200);
-      expect(ownerResponse.status).toBe(200);
+      expect(ownerResponse.status).toBe(409);
+      expect(await getTaskContentRevision(ownerTask.id)).toBe(
+        ownerRevisionBeforeMove + 1,
+      );
     } finally {
       barrier.release();
       barrier.reset();
@@ -2227,12 +2225,17 @@ describe("API integration: full project share capability", () => {
         ),
       )
       .orderBy(asc(schema.taskTable.position));
-    expect(rows.map((row) => row.id)).toEqual([
-      guestTask.id,
-      destination.id,
-      ownerTask.id,
-    ]);
-    expect(rows.map((row) => row.position)).toEqual([0, 1, 2]);
+    expect(rows.map((row) => row.id)).toEqual([guestTask.id, destination.id]);
+    expect(rows.map((row) => row.position)).toEqual([0, 1]);
+    const [ownerAfter] = await db
+      .select({
+        status: schema.taskTable.status,
+        position: schema.taskTable.position,
+      })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.id, ownerTask.id))
+      .limit(1);
+    expect(ownerAfter).toEqual({ status: "to-do", position: 0 });
   });
 
   it("locks every project lane touched by cross-project subtask reordering", async () => {

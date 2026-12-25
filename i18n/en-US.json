@@ -1736,7 +1736,16 @@
           "reject": "Reject run",
           "approved": "Execution run approved.",
           "rejected": "Execution run rejected.",
-          "error": "Unable to review execution run."
+          "error": "Unable to review execution run.",
+          "commitShaRequired": "This run has no valid commit SHA. Review was not sent.",
+          "recoveryProgress": "Reconciling projections (chain {{chain}}, tick {{tick}}/{{maxTicks}})…",
+          "recoveryStopped": "Recovery stopped safely ({{reason}}). Refresh the task and try the review again.",
+          "recoveryStopNetwork": "two ambiguous network responses",
+          "recoveryStopChains": "three recovery chains",
+          "recoveryStopReviewRetries": "two review retries",
+          "recoveryStopTicks": "ten reconciliation ticks",
+          "recoveryStopNoProgress": "projection state stopped progressing",
+          "recoveryStopDrift": "projection drift persisted for two ticks"
         },
         "toggle": "Toggle execution state",
         "retry": "Retry"
@@ -1942,7 +1951,9 @@
       "statusHintAdjust": "Choose the status to use in the destination project.",
       "action": "Move task",
       "success": "Task moved successfully",
-      "error": "Failed to move task"
+      "error": "Failed to move task",
+      "reorderChanged": "This lane changed. Reload the board and try again.",
+      "reorderDataUnavailable": "Task data is incomplete. Reload the board before moving it."
     },
     "popover": {
       "assignee": {

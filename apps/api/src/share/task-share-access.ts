@@ -8,7 +8,18 @@
 // This module owns the explicit allowlisted task DTO. It must never reuse
 // `fullGetTaskDetail` or any project share payload, and it never exposes
 // blocks/related edges, assignee identity, workspace ids, or execution state.
-import { and, asc, desc, eq, inArray, lt, max, or, sql, type SQL } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  lt,
+  max,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import { reducedShareExcludesAgentComment } from "../agent-session/agent-actor";
 import { assertNoActiveBindingTreeTouchesTasks } from "../agent-session/binding-scope-guard";
@@ -26,9 +37,9 @@ import {
   isImageContentType,
   validateFullLinkUploadInput,
 } from "../storage/s3";
+import { getEffectivelyHiddenTaskIdsInProject } from "../task/agent-hidden-visibility";
 import { assertTaskContentRevision } from "../task/content-revision";
 import { claimTaskNumber } from "../task/controllers/claim-task-numbers";
-import { getEffectivelyHiddenTaskIdsInProject } from "../task/agent-hidden-visibility";
 import { lockBindingProjectScope } from "../task/lock-binding-project-scope";
 import { lockProjectTaskLanes } from "../task/lock-project-task-lanes";
 import {
@@ -152,7 +163,11 @@ export async function resolveTaskShareScope(
     .where(eq(schema.taskTable.id, link.resourceId))
     .limit(1);
   if (!root) throw notFound();
-  const scope = await resolveTaskSubtreeScope(root.id, root.projectId, executor);
+  const scope = await resolveTaskSubtreeScope(
+    root.id,
+    root.projectId,
+    executor,
+  );
   // SPEC-2026-12-02-kaneo-agent-hidden-context-items: bearer holders are an
   // unverified audience. The shared projection drops effectively hidden
   // branches on EVERY request — including tokens issued before the hidden
@@ -444,7 +459,8 @@ async function loadCommentsPage(
   let sourceExhausted = false;
   let windowsScanned = 0;
   for (
-    ; visibleRows.length <= limit && windowsScanned < MAX_FILTER_SCAN_WINDOWS;
+    ;
+    visibleRows.length <= limit && windowsScanned < MAX_FILTER_SCAN_WINDOWS;
     windowsScanned += 1
   ) {
     const windowConditions = scanCursor
@@ -486,9 +502,7 @@ async function loadCommentsPage(
     const [remaining] = await db
       .select({ id: schema.activityTable.id })
       .from(schema.activityTable)
-      .where(
-        and(...baseConditions, beforeShareCommentCursor(scanCursor)),
-      )
+      .where(and(...baseConditions, beforeShareCommentCursor(scanCursor)))
       .limit(1);
     scanTruncated = Boolean(remaining);
   }
@@ -509,15 +523,16 @@ async function loadCommentsPage(
     };
   });
   const last = page[page.length - 1];
-  const nextCursor = pageHasMore && last
-    ? serializeShareCommentCursor({
-        createdAt: last.createdAt,
-        exactCreatedAt: last.createdAtCursor,
-        id: last.id,
-      })
-    : scanTruncated && scanCursor
-      ? serializeShareCommentCursor(scanCursor)
-      : null;
+  const nextCursor =
+    pageHasMore && last
+      ? serializeShareCommentCursor({
+          createdAt: last.createdAt,
+          exactCreatedAt: last.createdAtCursor,
+          id: last.id,
+        })
+      : scanTruncated && scanCursor
+        ? serializeShareCommentCursor(scanCursor)
+        : null;
   return { items, nextCursor, scanTruncated };
 }
 
@@ -665,6 +680,7 @@ async function lockTaskShareScopeForWrite(
   link: ResolvedShareLink,
   expectedProjectId: string,
 ): Promise<TaskShareScope> {
+  await lockProjectTaskLanes(tx, [expectedProjectId]);
   await lockBindingProjectScope(tx, [expectedProjectId]);
   const currentLink = await lockCurrentShareLinkForWrite(tx, link, "edit");
   if (currentLink.permission !== "edit") throw notFound();
@@ -900,6 +916,11 @@ export async function taskShareCreateSubtask(
         ),
       )
       .limit(1);
+    if (!column && !(VIRTUAL_STATUSES as readonly string[]).includes(status)) {
+      throw new HTTPException(409, {
+        message: "Task status column changed while acquiring project lock",
+      });
+    }
     const [maxPositionResult] = await tx
       .select({ maxPosition: max(schema.taskTable.position) })
       .from(schema.taskTable)

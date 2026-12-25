@@ -1,15 +1,25 @@
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { HTTPException } from "hono/http-exception";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import db, { schema } from "../../apps/api/src/database";
-import { createApp } from "../../apps/api/src/index";
+import db, {
+  getDatabase,
+  getDatabasePool,
+  schema,
+} from "../../apps/api/src/database";
+import * as phaseProgress from "../../apps/api/src/execution/phase-progress";
+import {
+  discoverPhaseProjectionSet,
+  lockProjectionProjectsAndTasks,
+} from "../../apps/api/src/execution/phase-projection";
 import {
   canonicalSha256,
   computeGraphId,
+  computeSourcePhaseMapHash,
   createLeaseToken,
   validatePhaseMapInput,
-  computeSourcePhaseMapHash,
 } from "../../apps/api/src/execution/validation";
+import { createApp } from "../../apps/api/src/index";
 import { mockAuthenticatedSessions } from "./helpers/auth";
 import { resetTestDatabase } from "./helpers/database";
 import {
@@ -17,6 +27,7 @@ import {
   createWorkspaceMember,
   getTaskContentRevision,
 } from "./helpers/fixtures";
+import { mockGithubAppReceipts } from "./helpers/github-app";
 
 const WORKER_SCOPES = [
   "agent:read",
@@ -115,6 +126,77 @@ function graphPublishBody(overrides?: Record<string, unknown>) {
 }
 
 type Fixture = Awaited<ReturnType<typeof buildFullRunFixture>>;
+type IntegrationTransaction = Parameters<
+  Parameters<typeof db.transaction>[0]
+>[0];
+
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function transactionBackendPid(tx: IntegrationTransaction) {
+  const result = await tx.execute(sql`select pg_backend_pid()::int as pid`);
+  const rows = (result as { rows?: Array<{ pid: number }> }).rows ?? [];
+  if (!rows[0]) throw new Error("Could not read transaction PID");
+  return Number(rows[0].pid);
+}
+
+function injectExternalWritesBeforeTransactions(
+  count: number,
+  write: (attempt: number) => Promise<void>,
+) {
+  const database = getDatabase();
+  const originalTransaction = database.transaction.bind(database);
+  let attempts = 0;
+  let transactionCalls = 0;
+  const spy = vi
+    .spyOn(database, "transaction")
+    .mockImplementation((transaction, config) => {
+      transactionCalls += 1;
+      if (attempts >= count) return originalTransaction(transaction, config);
+      const attempt = attempts++;
+      return write(attempt).then(() =>
+        originalTransaction(transaction, config),
+      );
+    });
+  return {
+    spy,
+    attempts: () => attempts,
+    transactionCalls: () => transactionCalls,
+  };
+}
+
+async function waitForProjectLockWaiters(blockerPid: number, expected: number) {
+  const pool = getDatabasePool();
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    const result = await pool.query<{ direct: number; total: number }>(
+      `SELECT
+         count(*) FILTER (
+           WHERE $1::int = ANY(pg_blocking_pids(waiter.pid))
+         )::int AS direct,
+         count(*)::int AS total
+       FROM pg_stat_activity AS waiter
+       WHERE waiter.wait_event_type = 'Lock'
+         AND waiter.pid <> $1::int`,
+      [blockerPid],
+    );
+    if (
+      Number(result.rows[0]?.direct ?? 0) >= 1 &&
+      Number(result.rows[0]?.total ?? 0) >= expected
+    ) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(
+    `Postgres did not report ${expected} phase-progress lock waiters`,
+  );
+}
 
 async function buildFullRunFixture() {
   const workerOwner = await createWorkspaceMember({
@@ -141,6 +223,7 @@ async function buildFullRunFixture() {
     projectId: project.id,
     repositoryOwner: "owner",
     repositoryName: "repository",
+    installationId: 1,
     isActive: true,
   });
 
@@ -327,6 +410,90 @@ async function createPhaseCheckpointApi(
   );
 }
 
+async function completeFullRunAndReportInReview(
+  fixture: Fixture,
+  prefix: string,
+) {
+  let previousBase = SHA_A;
+  for (const [index, card] of fixture.receipt.phaseCards.entries()) {
+    const commitSha = sha40(`b${index + 1}`);
+    const begin = await postPhaseProgress(
+      fixture,
+      { phaseId: card.phaseId, action: "begin" },
+      `${prefix}-begin-${card.phaseId}`,
+    );
+    expect(begin.status).toBe(200);
+    const checkpoint = await createPhaseCheckpointApi(
+      fixture,
+      card.phaseId,
+      commitSha,
+      previousBase,
+      `${prefix}-checkpoint-${card.phaseId}`,
+    );
+    expect(checkpoint.status).toBe(200);
+    const checkpointBody = (await checkpoint.json()) as {
+      checkpointId: string;
+    };
+    const complete = await postPhaseProgress(
+      fixture,
+      {
+        phaseId: card.phaseId,
+        action: "complete",
+        checkpointId: checkpointBody.checkpointId,
+      },
+      `${prefix}-complete-${card.phaseId}`,
+    );
+    expect(complete.status).toBe(200);
+    previousBase = commitSha;
+  }
+
+  const report = await fixture.app.request(
+    `/api/execution/task/${fixture.receipt.fullTaskId}/runs/${fixture.run.id}/report`,
+    {
+      method: "POST",
+      headers: baseHeaders(fixture, `${prefix}-report`, fixture.run.leaseToken),
+      body: JSON.stringify({
+        leaseEpoch: fixture.run.leaseEpoch,
+        state: "in_review",
+        baseSha: SHA_A,
+        commitSha: sha40("b3"),
+      }),
+    },
+  );
+  expect(report.status).toBe(200);
+}
+
+async function insertPendingProjection(input: {
+  fullTaskId: string;
+  phaseId: string;
+  childTaskId: string;
+  ledgerVersion: number;
+  id?: string;
+  projectionKind?: string;
+  desiredColumnSlug?: string | null;
+  markerPayload?: Record<string, unknown>;
+}) {
+  const [row] = await db
+    .insert(schema.executionPhaseProjectionTable)
+    .values({
+      ...(input.id ? { id: input.id } : {}),
+      fullTaskId: input.fullTaskId,
+      phaseId: input.phaseId,
+      projectionKind: input.projectionKind ?? "kanban_column",
+      ledgerVersion: input.ledgerVersion,
+      childTaskId: input.childTaskId,
+      desiredColumnSlug:
+        input.desiredColumnSlug === undefined
+          ? "to-do"
+          : input.desiredColumnSlug,
+      markerPayload: input.markerPayload ?? {},
+      markerHash: `hash-${input.phaseId}`,
+    })
+    .returning({ id: schema.executionPhaseProjectionTable.id });
+  if (!row) throw new Error(`Projection ${input.phaseId} fixture missing`);
+  return row;
+}
+
 async function createAgentApiKeyFixture(
   member: typeof schema.userTable.$inferSelect,
 ) {
@@ -352,7 +519,1424 @@ async function createAgentApiKeyFixture(
 
 describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run-server-v0-1)", () => {
   beforeEach(async () => {
+    vi.restoreAllMocks();
+    mockGithubAppReceipts({
+      mergeShaByPullNumber: { 41: sha40("c1"), 42: sha40("c9") },
+    });
     await resetTestDatabase();
+  });
+
+  it("returns the standalone projection reconciliation wire contract", async () => {
+    const fixture = await buildFullRunFixture();
+    const response = await fixture.app.request(
+      `/api/execution/task/${fixture.receipt.fullTaskId}/phase-projections/reconcile`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: "Bearer parent-token",
+        },
+        body: JSON.stringify({ resetFailed: true, excludeReset: [] }),
+      },
+    );
+
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(Object.keys(body).sort()).toEqual([
+      "applied",
+      "claimed",
+      "displayPending",
+      "drifted",
+      "eligible",
+      "failed",
+      "rows",
+      "terminalFailed",
+    ]);
+    expect(body).toMatchObject({
+      displayPending: false,
+      eligible: 0,
+      terminalFailed: 0,
+      drifted: 0,
+      applied: 6,
+      claimed: 6,
+      failed: 0,
+    });
+    expect(body.rows).toHaveLength(6);
+    expect(
+      body.rows.every(
+        (row: { state: string; resetOccurred: boolean }) =>
+          row.state === "applied" && row.resetOccurred === false,
+      ),
+    ).toBe(true);
+    expect(
+      body.rows.every(
+        (row: Record<string, unknown>) =>
+          Object.keys(row).sort().join(",") ===
+          "attempts,identity,resetOccurred,state",
+      ),
+    ).toBe(true);
+  });
+
+  it("reports a 51-row backlog over two real reconciliation HTTP ticks", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    await db.insert(schema.executionPhaseProjectionTable).values(
+      Array.from({ length: 51 }, (_, index) => ({
+        fullTaskId,
+        phaseId: `v34-backlog-${index}`,
+        projectionKind: "kanban_column",
+        ledgerVersion: index + 100,
+        childTaskId,
+        desiredColumnSlug: "to-do",
+        markerPayload: {},
+        markerHash: `v34-backlog-${index}`,
+      })),
+    );
+
+    const reconcile = () =>
+      fixture.app.request(
+        `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+          },
+          body: JSON.stringify({ resetFailed: false, excludeReset: [] }),
+        },
+      );
+    const first = await reconcile();
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({
+      displayPending: true,
+      eligible: 1,
+      applied: 50,
+      claimed: 50,
+      failed: 0,
+    });
+    const second = await reconcile();
+    expect(second.status).toBe(200);
+    expect(await second.json()).toMatchObject({
+      displayPending: false,
+      eligible: 0,
+      applied: 1,
+      claimed: 1,
+      failed: 0,
+    });
+  });
+
+  it.each([48, 49, 50])(
+    "selects a tied projection batch by row rank with %i earlier rows",
+    async (beforeCount) => {
+      const fixture = await buildFullRunFixture();
+      const fullTaskId = fixture.receipt.fullTaskId;
+      const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+      if (!childTaskId) throw new Error("phase child fixture missing");
+      await db
+        .update(schema.executionPhaseProjectionTable)
+        .set({ state: "applied", appliedAt: new Date() })
+        .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+
+      const newAId = "v34-rank-new-a";
+      const newBId = "v34-rank-new-b";
+      const beforeRows = Array.from({ length: beforeCount }, (_, index) => {
+        const suffix = String(index).padStart(3, "0");
+        return {
+          id: `v34-rank-before-${suffix}`,
+          fullTaskId,
+          phaseId: `v34-rank-before-${suffix}`,
+          projectionKind: "kanban_column",
+          ledgerVersion: 900,
+          childTaskId,
+          desiredColumnSlug: "to-do",
+          markerPayload: {},
+          markerHash: `v34-rank-before-${suffix}`,
+        };
+      });
+      const newRows = [newAId, newBId].map((id) => ({
+        id,
+        fullTaskId,
+        phaseId: id,
+        projectionKind: "kanban_column",
+        ledgerVersion: 900,
+        childTaskId,
+        desiredColumnSlug: "to-do",
+        markerPayload: {},
+        markerHash: id,
+      }));
+      const afterRows = Array.from({ length: 49 - beforeCount }, (_, index) => {
+        const suffix = String(index).padStart(3, "0");
+        return {
+          id: `v34-rank-z-after-${suffix}`,
+          fullTaskId,
+          phaseId: `v34-rank-z-after-${suffix}`,
+          projectionKind: "kanban_column",
+          ledgerVersion: 900,
+          childTaskId,
+          desiredColumnSlug: "to-do",
+          markerPayload: {},
+          markerHash: `v34-rank-z-after-${suffix}`,
+        };
+      });
+      await db
+        .insert(schema.executionPhaseProjectionTable)
+        .values([...beforeRows, ...newRows, ...afterRows]);
+
+      const response = await fixture.app.request(
+        `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+          },
+          body: JSON.stringify({ resetFailed: false, excludeReset: [] }),
+        },
+      );
+      expect(response.status).toBe(200);
+      const persisted = await db
+        .select({
+          id: schema.executionPhaseProjectionTable.id,
+          state: schema.executionPhaseProjectionTable.state,
+        })
+        .from(schema.executionPhaseProjectionTable)
+        .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+      const stateById = new Map(persisted.map((row) => [row.id, row.state]));
+      expect(stateById.get(newAId)).toBe(
+        beforeCount < 50 ? "applied" : "pending",
+      );
+      expect(stateById.get(newBId)).toBe(
+        beforeCount < 49 ? "applied" : "pending",
+      );
+    },
+  );
+
+  it("returns more than 50 reset projection rows with exact row fields", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    await db.insert(schema.executionPhaseProjectionTable).values(
+      Array.from({ length: 51 }, (_, index) => ({
+        fullTaskId,
+        phaseId: `v34-reset-${index}`,
+        projectionKind: "kanban_column",
+        ledgerVersion: index + 200,
+        childTaskId,
+        desiredColumnSlug: "to-do",
+        markerPayload: {},
+        markerHash: `v34-reset-${index}`,
+        state: "failed",
+        attempts: 5,
+        lastError: "fixture terminal failure",
+      })),
+    );
+
+    const response = await fixture.app.request(
+      `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: "Bearer parent-token",
+        },
+        body: JSON.stringify({ resetFailed: true, excludeReset: [] }),
+      },
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      rows: Array<{
+        identity: string;
+        state: string;
+        attempts: number;
+        resetOccurred: boolean;
+      }>;
+    };
+    expect(body.rows).toHaveLength(51);
+    expect(body.rows.filter((row) => row.state === "applied")).toHaveLength(50);
+    expect(body.rows.filter((row) => row.state === "pending")).toHaveLength(1);
+    expect(
+      body.rows
+        .filter((row) => row.state === "applied")
+        .every((row) => row.attempts === 1),
+    ).toBe(true);
+    expect(
+      body.rows
+        .filter((row) => row.state === "pending")
+        .every((row) => row.attempts === 0),
+    ).toBe(true);
+    expect(body.rows.every((row) => row.resetOccurred)).toBe(true);
+    expect(
+      body.rows.every(
+        (row) =>
+          Object.keys(row).sort().join(",") ===
+          "attempts,identity,resetOccurred,state",
+      ),
+    ).toBe(true);
+  });
+
+  it("rolls back a 50-row finalization attempt until a 51-row backlog is reconciled", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    await completeFullRunAndReportInReview(fixture, "v34-backlog-finalize");
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    await db.insert(schema.executionPhaseProjectionTable).values(
+      Array.from({ length: 51 }, (_, index) => ({
+        fullTaskId,
+        phaseId: `v34-final-backlog-${index}`,
+        projectionKind: "kanban_column",
+        ledgerVersion: index + 300,
+        childTaskId,
+        desiredColumnSlug: "to-do",
+        markerPayload: {},
+        markerHash: `v34-final-backlog-${index}`,
+      })),
+    );
+
+    const reviewKey = "v34-final-backlog-review";
+    const review = () =>
+      fixture.app.request(
+        `/api/execution/task/${fullTaskId}/runs/${fixture.run.id}/review`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+            "Idempotency-Key": reviewKey,
+          },
+          body: JSON.stringify({
+            decision: "approve",
+            action: "merge",
+            reviewHeadSha: sha40("b3"),
+            verification: {
+              verificationProfile: "kaneo-api-test",
+              baseSha: SHA_A,
+              commitSha: sha40("b3"),
+              changedFiles: UNION_FILES,
+              commands: ["pnpm test"],
+              diffWithinScope: true,
+              branchValid: true,
+              testsPassed: true,
+            },
+            prResult: {
+              status: "PASS",
+              operation: "merge",
+              prNumber: 42,
+              prUrl: "https://github.com/owner/repository/pull/42",
+              prState: "merged",
+              mergeCommitSha: sha40("c9"),
+            },
+          }),
+        },
+      );
+
+    const blocked = await review();
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toEqual({
+      code: "projection_backlog",
+      message: expect.any(String),
+      snapshot: { eligible: 51, terminalFailed: 0 },
+    });
+    const [afterRollback] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(schema.executionPhaseProjectionTable)
+      .where(
+        and(
+          eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId),
+          eq(schema.executionPhaseProjectionTable.state, "pending"),
+        ),
+      );
+    expect(Number(afterRollback?.count ?? 0)).toBe(51);
+
+    const reconcile = () =>
+      fixture.app.request(
+        `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+          },
+          body: JSON.stringify({ resetFailed: false, excludeReset: [] }),
+        },
+      );
+    const firstTick = await reconcile();
+    expect(firstTick.status).toBe(200);
+    expect(await firstTick.json()).toMatchObject({
+      displayPending: true,
+      eligible: 1,
+      applied: 50,
+    });
+    const secondTick = await reconcile();
+    expect(secondTick.status).toBe(200);
+    expect(await secondTick.json()).toMatchObject({
+      displayPending: false,
+      eligible: 0,
+      applied: 1,
+    });
+
+    const finalized = await review();
+    expect(finalized.status).toBe(200);
+    expect(await finalized.json()).toMatchObject({
+      id: fixture.run.id,
+      state: "finalized",
+    });
+  });
+
+  it("drains backlog before resetting a terminal projection exactly once in mixed recovery", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    await completeFullRunAndReportInReview(
+      fixture,
+      "v34-mixed-backlog-terminal",
+    );
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    await db.insert(schema.executionPhaseProjectionTable).values(
+      Array.from({ length: 51 }, (_, index) => ({
+        fullTaskId,
+        phaseId: `v34-mixed-backlog-${index}`,
+        projectionKind: "kanban_column",
+        ledgerVersion: index + 300,
+        childTaskId,
+        desiredColumnSlug: "to-do",
+        markerPayload: {},
+        markerHash: `v34-mixed-backlog-${index}`,
+      })),
+    );
+    const [terminalProjection] = await db
+      .insert(schema.executionPhaseProjectionTable)
+      .values({
+        fullTaskId,
+        phaseId: "v34-mixed-terminal",
+        projectionKind: "kanban_column",
+        ledgerVersion: 9999,
+        childTaskId,
+        desiredColumnSlug: "to-do",
+        markerPayload: {},
+        markerHash: "v34-mixed-terminal",
+        state: "failed",
+        attempts: 5,
+        lastError: "fixture terminal failure",
+      })
+      .returning({ id: schema.executionPhaseProjectionTable.id });
+    if (!terminalProjection)
+      throw new Error("terminal projection fixture missing");
+
+    const reviewKey = "v34-mixed-backlog-terminal-review";
+    const review = () =>
+      fixture.app.request(
+        `/api/execution/task/${fullTaskId}/runs/${fixture.run.id}/review`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+            "Idempotency-Key": reviewKey,
+          },
+          body: JSON.stringify({
+            decision: "approve",
+            action: "merge",
+            reviewHeadSha: sha40("b3"),
+            verification: {
+              verificationProfile: "kaneo-api-test",
+              baseSha: SHA_A,
+              commitSha: sha40("b3"),
+              changedFiles: UNION_FILES,
+              commands: ["pnpm test"],
+              diffWithinScope: true,
+              branchValid: true,
+              testsPassed: true,
+            },
+            prResult: {
+              status: "PASS",
+              operation: "merge",
+              prNumber: 42,
+              prUrl: "https://github.com/owner/repository/pull/42",
+              prState: "merged",
+              mergeCommitSha: sha40("c9"),
+            },
+          }),
+        },
+      );
+    const reconcile = (resetFailed: boolean, excludeReset: string[]) =>
+      fixture.app.request(
+        `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+          },
+          body: JSON.stringify({ resetFailed, excludeReset }),
+        },
+      );
+
+    const blockedReview = await review();
+    expect(blockedReview.status).toBe(409);
+    expect(await blockedReview.json()).toMatchObject({
+      code: "projection_backlog",
+      snapshot: { eligible: 51, terminalFailed: 1 },
+    });
+
+    const firstTick = await reconcile(false, []);
+    expect(firstTick.status).toBe(200);
+    expect(await firstTick.json()).toMatchObject({
+      displayPending: true,
+      eligible: 1,
+      terminalFailed: 1,
+      applied: 50,
+    });
+    const secondTick = await reconcile(false, []);
+    expect(secondTick.status).toBe(200);
+    expect(await secondTick.json()).toMatchObject({
+      displayPending: false,
+      eligible: 0,
+      terminalFailed: 1,
+      applied: 1,
+    });
+
+    const thirdTick = await reconcile(true, []);
+    expect(thirdTick.status).toBe(200);
+    const thirdTickBody = await thirdTick.json();
+    expect(thirdTickBody).toMatchObject({
+      displayPending: false,
+      eligible: 0,
+      terminalFailed: 0,
+      applied: 1,
+    });
+    expect(thirdTickBody.rows).toContainEqual({
+      identity: terminalProjection.id,
+      state: "applied",
+      attempts: 1,
+      resetOccurred: true,
+    });
+    const excludeReset = thirdTickBody.rows
+      .filter((row: { resetOccurred: boolean }) => row.resetOccurred)
+      .map((row: { identity: string }) => row.identity);
+    expect(excludeReset).toEqual([terminalProjection.id]);
+    const [storedTerminal] = await db
+      .select({
+        state: schema.executionPhaseProjectionTable.state,
+        attempts: schema.executionPhaseProjectionTable.attempts,
+      })
+      .from(schema.executionPhaseProjectionTable)
+      .where(
+        eq(schema.executionPhaseProjectionTable.id, terminalProjection.id),
+      );
+    expect(storedTerminal).toEqual({ state: "applied", attempts: 1 });
+
+    const finalized = await review();
+    expect(finalized.status).toBe(200);
+    expect(await finalized.json()).toMatchObject({
+      id: fixture.run.id,
+      state: "finalized",
+    });
+  });
+
+  it("returns the projection 409 with null snapshot counters when count queries exceed five seconds", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    await completeFullRunAndReportInReview(fixture, "v34-slow-snapshot");
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    await db.insert(schema.executionPhaseProjectionTable).values({
+      fullTaskId,
+      phaseId: "v34-slow-snapshot-terminal",
+      projectionKind: "kanban_column",
+      ledgerVersion: 9999,
+      childTaskId,
+      desiredColumnSlug: "to-do",
+      markerPayload: {},
+      markerHash: "v34-slow-snapshot-terminal",
+      state: "failed",
+      attempts: 5,
+      lastError: "fixture terminal failure",
+    });
+
+    const database = getDatabase();
+    const realSelect = database.select.bind(database) as (
+      ...args: unknown[]
+    ) => unknown;
+    let delayedQueryTimer: ReturnType<typeof setTimeout> | undefined;
+    const delayedCountQuery = {
+      from: () => ({
+        where: () =>
+          new Promise((resolve) => {
+            delayedQueryTimer = setTimeout(
+              () => resolve([{ count: 0 }]),
+              6_000,
+            );
+          }),
+      }),
+    };
+    const selectSpy = vi.spyOn(database, "select").mockImplementation(((
+      fields?: unknown,
+    ) => {
+      if (
+        fields &&
+        typeof fields === "object" &&
+        Object.hasOwn(fields, "count")
+      ) {
+        return delayedCountQuery;
+      }
+      return realSelect(fields);
+    }) as typeof database.select);
+    try {
+      const startedAt = Date.now();
+      const response = await fixture.app.request(
+        `/api/execution/task/${fullTaskId}/runs/${fixture.run.id}/review`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+            "Idempotency-Key": "v34-slow-snapshot-review",
+          },
+          body: JSON.stringify({
+            decision: "approve",
+            action: "merge",
+            reviewHeadSha: sha40("b3"),
+            verification: {
+              verificationProfile: "kaneo-api-test",
+              baseSha: SHA_A,
+              commitSha: sha40("b3"),
+              changedFiles: UNION_FILES,
+              commands: ["pnpm test"],
+              diffWithinScope: true,
+              branchValid: true,
+              testsPassed: true,
+            },
+            prResult: {
+              status: "PASS",
+              operation: "merge",
+              prNumber: 42,
+              prUrl: "https://github.com/owner/repository/pull/42",
+              prState: "merged",
+              mergeCommitSha: sha40("c9"),
+            },
+          }),
+        },
+      );
+      expect(Date.now() - startedAt).toBeLessThan(5_800);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({
+        code: "projection_terminal_failed",
+        message: expect.any(String),
+        snapshot: { eligible: null, terminalFailed: null },
+      });
+    } finally {
+      if (delayedQueryTimer) clearTimeout(delayedQueryTimer);
+      selectSpy.mockRestore();
+    }
+  });
+
+  it("continues the projection batch after recoverable missing-column and asset-guard failures", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    const insertedRows = await db
+      .insert(schema.executionPhaseProjectionTable)
+      .values([
+        {
+          fullTaskId,
+          phaseId: "v34-missing-column",
+          projectionKind: "kanban_column",
+          ledgerVersion: 800,
+          childTaskId,
+          desiredColumnSlug: "does-not-exist",
+          markerPayload: {},
+          markerHash: "v34-missing-column",
+        },
+        {
+          fullTaskId,
+          phaseId: "v34-asset-guard",
+          projectionKind: "phase_marker",
+          ledgerVersion: 801,
+          childTaskId,
+          desiredColumnSlug: null,
+          markerPayload: {
+            marker: "⭕",
+            title: "asset /api/share/asset-ticket/test-token",
+          },
+          markerHash: "v34-asset-guard",
+        },
+        {
+          fullTaskId,
+          phaseId: "v34-valid-after-errors",
+          projectionKind: "kanban_column",
+          ledgerVersion: 802,
+          childTaskId,
+          desiredColumnSlug: "to-do",
+          markerPayload: {},
+          markerHash: "v34-valid-after-errors",
+        },
+      ])
+      .returning({
+        id: schema.executionPhaseProjectionTable.id,
+        phaseId: schema.executionPhaseProjectionTable.phaseId,
+      });
+    const missingColumn = insertedRows.find(
+      (row) => row.phaseId === "v34-missing-column",
+    );
+    const assetGuard = insertedRows.find(
+      (row) => row.phaseId === "v34-asset-guard",
+    );
+    const validRow = insertedRows.find(
+      (row) => row.phaseId === "v34-valid-after-errors",
+    );
+    if (!missingColumn || !assetGuard || !validRow) {
+      throw new Error("projection failure-injection fixtures missing");
+    }
+
+    const response = await fixture.app.request(
+      `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: "Bearer parent-token",
+        },
+        body: JSON.stringify({ resetFailed: false, excludeReset: [] }),
+      },
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      displayPending: true,
+      eligible: 2,
+      applied: 1,
+      claimed: 3,
+      failed: 2,
+    });
+    const persisted = await db
+      .select({
+        id: schema.executionPhaseProjectionTable.id,
+        state: schema.executionPhaseProjectionTable.state,
+        attempts: schema.executionPhaseProjectionTable.attempts,
+      })
+      .from(schema.executionPhaseProjectionTable)
+      .where(
+        inArray(schema.executionPhaseProjectionTable.id, [
+          missingColumn.id,
+          assetGuard.id,
+          validRow.id,
+        ]),
+      );
+    expect(persisted).toEqual(
+      expect.arrayContaining([
+        { id: missingColumn.id, state: "pending", attempts: 1 },
+        { id: assetGuard.id, state: "pending", attempts: 1 },
+        { id: validRow.id, state: "applied", attempts: 1 },
+      ]),
+    );
+  });
+
+  it("unwraps a real 23505 from a projection row and continues at its savepoint", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    const rows = await db
+      .insert(schema.executionPhaseProjectionTable)
+      .values([
+        {
+          fullTaskId,
+          phaseId: "v34-23505-first",
+          projectionKind: "phase_marker",
+          ledgerVersion: 910,
+          childTaskId,
+          desiredColumnSlug: null,
+          markerPayload: { marker: "⭕", title: "first unique comment" },
+          markerHash: "v34-23505-first",
+        },
+        {
+          fullTaskId,
+          phaseId: "v34-23505-duplicate",
+          projectionKind: "phase_marker",
+          ledgerVersion: 911,
+          childTaskId,
+          desiredColumnSlug: null,
+          markerPayload: { marker: "⭕", title: "second unique comment" },
+          markerHash: "v34-23505-duplicate",
+        },
+        {
+          fullTaskId,
+          phaseId: "v34-23505-after",
+          projectionKind: "kanban_column",
+          ledgerVersion: 912,
+          childTaskId,
+          desiredColumnSlug: "to-do",
+          markerPayload: {},
+          markerHash: "v34-23505-after",
+        },
+      ])
+      .returning({
+        id: schema.executionPhaseProjectionTable.id,
+        phaseId: schema.executionPhaseProjectionTable.phaseId,
+      });
+    const duplicateRow = rows.find(
+      (row) => row.phaseId === "v34-23505-duplicate",
+    );
+    if (!duplicateRow) throw new Error("23505 projection row missing");
+
+    const suffix = randomUUID().replaceAll("-", "");
+    const triggerName = `v34_activity_23505_${suffix}`;
+    const functionName = `v34_activity_23505_fn_${suffix}`;
+    await db.execute(
+      sql.raw(
+        `CREATE FUNCTION "${functionName}"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.external_url := 'v34-projection-unique-key'; RETURN NEW; END; $$`,
+      ),
+    );
+    await db.execute(
+      sql.raw(
+        `CREATE TRIGGER "${triggerName}" BEFORE INSERT ON "activity" FOR EACH ROW WHEN (NEW.external_source = 'kaneo-phase-projection') EXECUTE FUNCTION "${functionName}"()`,
+      ),
+    );
+    try {
+      const response = await fixture.app.request(
+        `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+          },
+          body: JSON.stringify({ resetFailed: false, excludeReset: [] }),
+        },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        displayPending: true,
+        eligible: 1,
+        applied: 2,
+        claimed: 3,
+        failed: 1,
+      });
+      const [failedRow] = await db
+        .select({
+          state: schema.executionPhaseProjectionTable.state,
+          attempts: schema.executionPhaseProjectionTable.attempts,
+        })
+        .from(schema.executionPhaseProjectionTable)
+        .where(eq(schema.executionPhaseProjectionTable.id, duplicateRow.id));
+      expect(failedRow).toEqual({ state: "pending", attempts: 1 });
+    } finally {
+      await db.execute(
+        sql.raw(`DROP TRIGGER IF EXISTS "${triggerName}" ON "activity"`),
+      );
+      await db.execute(sql.raw(`DROP FUNCTION IF EXISTS "${functionName}"()`));
+    }
+  });
+
+  it("rolls back the whole batch for an unclassified SQL failure", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    const [firstRow, fatalRow] = await db
+      .insert(schema.executionPhaseProjectionTable)
+      .values([
+        {
+          fullTaskId,
+          phaseId: "v34-fatal-first",
+          projectionKind: "kanban_column",
+          ledgerVersion: 920,
+          childTaskId,
+          desiredColumnSlug: "in-progress",
+          markerPayload: {},
+          markerHash: "v34-fatal-first",
+        },
+        {
+          fullTaskId,
+          phaseId: "v34-fatal-marker",
+          projectionKind: "phase_marker",
+          ledgerVersion: 921,
+          childTaskId,
+          desiredColumnSlug: null,
+          markerPayload: { marker: "⭕", title: "v34 fatal marker" },
+          markerHash: "v34-fatal-marker",
+        },
+      ])
+      .returning({ id: schema.executionPhaseProjectionTable.id });
+    if (!firstRow || !fatalRow)
+      throw new Error("fatal projection fixtures missing");
+
+    const suffix = randomUUID().replaceAll("-", "");
+    const triggerName = `v34_activity_fatal_${suffix}`;
+    const functionName = `v34_activity_fatal_fn_${suffix}`;
+    await db.execute(
+      sql.raw(
+        `CREATE FUNCTION "${functionName}"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.content LIKE '%v34 fatal marker%' THEN RAISE EXCEPTION 'unclassified projection failure' USING ERRCODE = '22000'; END IF; RETURN NEW; END; $$`,
+      ),
+    );
+    await db.execute(
+      sql.raw(
+        `CREATE TRIGGER "${triggerName}" BEFORE INSERT ON "activity" FOR EACH ROW WHEN (NEW.external_source = 'kaneo-phase-projection') EXECUTE FUNCTION "${functionName}"()`,
+      ),
+    );
+    const [childBefore] = await db
+      .select({
+        status: schema.taskTable.status,
+        contentRevision: schema.taskTable.contentRevision,
+      })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.id, childTaskId));
+    try {
+      const response = await fixture.app.request(
+        `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+          },
+          body: JSON.stringify({ resetFailed: false, excludeReset: [] }),
+        },
+      );
+      expect(response.status).toBe(500);
+      const [childAfter] = await db
+        .select({
+          status: schema.taskTable.status,
+          contentRevision: schema.taskTable.contentRevision,
+        })
+        .from(schema.taskTable)
+        .where(eq(schema.taskTable.id, childTaskId));
+      expect(childAfter).toEqual(childBefore);
+      const projectionRows = await db
+        .select({
+          id: schema.executionPhaseProjectionTable.id,
+          state: schema.executionPhaseProjectionTable.state,
+          attempts: schema.executionPhaseProjectionTable.attempts,
+        })
+        .from(schema.executionPhaseProjectionTable)
+        .where(
+          inArray(schema.executionPhaseProjectionTable.id, [
+            firstRow.id,
+            fatalRow.id,
+          ]),
+        );
+      expect(projectionRows).toEqual(
+        expect.arrayContaining([
+          { id: firstRow.id, state: "pending", attempts: 0 },
+          { id: fatalRow.id, state: "pending", attempts: 0 },
+        ]),
+      );
+    } finally {
+      await db.execute(
+        sql.raw(`DROP TRIGGER IF EXISTS "${triggerName}" ON "activity"`),
+      );
+      await db.execute(sql.raw(`DROP FUNCTION IF EXISTS "${functionName}"()`));
+    }
+  });
+
+  it("fails closed when the SQL savepoint rollback itself fails", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    const [projection] = await db
+      .insert(schema.executionPhaseProjectionTable)
+      .values({
+        fullTaskId,
+        phaseId: "v34-savepoint-rollback-failure",
+        projectionKind: "kanban_column",
+        ledgerVersion: 940,
+        childTaskId,
+        desiredColumnSlug: "missing-column-for-savepoint-failure",
+        markerPayload: {},
+        markerHash: "v34-savepoint-rollback-failure",
+      })
+      .returning({ id: schema.executionPhaseProjectionTable.id });
+    if (!projection) throw new Error("savepoint failure projection missing");
+    const [childBefore] = await db
+      .select({
+        status: schema.taskTable.status,
+        contentRevision: schema.taskTable.contentRevision,
+      })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.id, childTaskId));
+
+    const database = getDatabase();
+    const originalTransaction = database.transaction.bind(database);
+    let rollbackAttempts = 0;
+    const transactionSpy = vi
+      .spyOn(database, "transaction")
+      .mockImplementation((transaction, config) =>
+        originalTransaction(async (tx) => {
+          const originalExecute = tx.execute.bind(tx);
+          vi.spyOn(tx, "execute").mockImplementation((query) => {
+            const chunks =
+              (query as { queryChunks?: Array<{ value?: unknown }> })
+                .queryChunks ?? [];
+            const sqlText = chunks
+              .flatMap((chunk) =>
+                Array.isArray(chunk.value) ? chunk.value : [],
+              )
+              .join("");
+            if (sqlText.includes("ROLLBACK TO SAVEPOINT")) {
+              rollbackAttempts += 1;
+              throw new Error("injected ROLLBACK TO SAVEPOINT failure");
+            }
+            return originalExecute(query);
+          });
+          return transaction(tx);
+        }, config),
+      );
+    try {
+      const response = await fixture.app.request(
+        `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+          },
+          body: JSON.stringify({ resetFailed: false, excludeReset: [] }),
+        },
+      );
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({
+        message: "Internal Server Error",
+      });
+      expect(rollbackAttempts).toBe(1);
+      const [childAfter] = await db
+        .select({
+          status: schema.taskTable.status,
+          contentRevision: schema.taskTable.contentRevision,
+        })
+        .from(schema.taskTable)
+        .where(eq(schema.taskTable.id, childTaskId));
+      expect(childAfter).toEqual(childBefore);
+      const [storedProjection] = await db
+        .select({
+          state: schema.executionPhaseProjectionTable.state,
+          attempts: schema.executionPhaseProjectionTable.attempts,
+        })
+        .from(schema.executionPhaseProjectionTable)
+        .where(eq(schema.executionPhaseProjectionTable.id, projection.id));
+      expect(storedProjection).toEqual({ state: "pending", attempts: 0 });
+    } finally {
+      transactionSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("treats an unrelated HTTP 409 as fatal rather than a recoverable row failure", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    const rows = await db
+      .insert(schema.executionPhaseProjectionTable)
+      .values([
+        {
+          fullTaskId,
+          phaseId: "v34-409-first",
+          projectionKind: "kanban_column",
+          ledgerVersion: 930,
+          childTaskId,
+          desiredColumnSlug: "in-progress",
+          markerPayload: {},
+          markerHash: "v34-409-first",
+        },
+        {
+          fullTaskId,
+          phaseId: "v34-409-unrelated",
+          projectionKind: "phase_marker",
+          ledgerVersion: 931,
+          childTaskId,
+          desiredColumnSlug: null,
+          markerPayload: { marker: "⭕", title: "unrelated error" },
+          markerHash: "v34-409-unrelated",
+        },
+      ])
+      .returning({ id: schema.executionPhaseProjectionTable.id });
+    if (rows.length !== 2) throw new Error("projection 409 fixtures missing");
+    vi.spyOn(phaseProgress, "renderPhaseMarker").mockImplementation(() => {
+      throw new HTTPException(409, {
+        message: "unrelated marker render conflict",
+      });
+    });
+    const [childBefore] = await db
+      .select({
+        status: schema.taskTable.status,
+        contentRevision: schema.taskTable.contentRevision,
+      })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.id, childTaskId));
+
+    const response = await fixture.app.request(
+      `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: "Bearer parent-token",
+        },
+        body: JSON.stringify({ resetFailed: false, excludeReset: [] }),
+      },
+    );
+    expect(response.status).toBe(409);
+    expect(await response.text()).toContain("unrelated marker render conflict");
+    const [childAfter] = await db
+      .select({
+        status: schema.taskTable.status,
+        contentRevision: schema.taskTable.contentRevision,
+      })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.id, childTaskId));
+    expect(childAfter).toEqual(childBefore);
+    const persisted = await db
+      .select({
+        state: schema.executionPhaseProjectionTable.state,
+        attempts: schema.executionPhaseProjectionTable.attempts,
+      })
+      .from(schema.executionPhaseProjectionTable)
+      .where(
+        inArray(
+          schema.executionPhaseProjectionTable.id,
+          rows.map((row) => row.id),
+        ),
+      );
+    expect(persisted).toEqual([
+      { state: "pending", attempts: 0 },
+      { state: "pending", attempts: 0 },
+    ]);
+  });
+
+  it("keeps inline phase progress committed after a recoverable projection row failure", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    const [projection] = await db
+      .insert(schema.executionPhaseProjectionTable)
+      .values({
+        fullTaskId,
+        phaseId: "v34-inline-missing-column",
+        projectionKind: "kanban_column",
+        ledgerVersion: 950,
+        childTaskId,
+        desiredColumnSlug: "missing-inline-column",
+        markerPayload: {},
+        markerHash: "v34-inline-missing-column",
+      })
+      .returning({ id: schema.executionPhaseProjectionTable.id });
+    if (!projection) throw new Error("inline projection fixture missing");
+
+    const response = await postPhaseProgress(
+      fixture,
+      { phaseId: "P1", action: "begin" },
+      `v34-inline-recoverable-${randomUUID()}`,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      phaseId: "P1",
+      state: "in_progress",
+      displayPending: true,
+    });
+    const [ledger] = await db
+      .select({ state: schema.executionPhaseProgressTable.state })
+      .from(schema.executionPhaseProgressTable)
+      .where(
+        and(
+          eq(schema.executionPhaseProgressTable.fullTaskId, fullTaskId),
+          eq(schema.executionPhaseProgressTable.phaseId, "P1"),
+        ),
+      );
+    const [storedProjection] = await db
+      .select({
+        state: schema.executionPhaseProjectionTable.state,
+        attempts: schema.executionPhaseProjectionTable.attempts,
+      })
+      .from(schema.executionPhaseProjectionTable)
+      .where(eq(schema.executionPhaseProjectionTable.id, projection.id));
+    expect(ledger?.state).toBe("in_progress");
+    expect(storedProjection).toEqual({ state: "pending", attempts: 1 });
+  });
+
+  it("rolls back inline phase progress for an unclassified projection SQL error", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    const [projection] = await db
+      .insert(schema.executionPhaseProjectionTable)
+      .values({
+        fullTaskId,
+        phaseId: "v34-inline-fatal-marker",
+        projectionKind: "phase_marker",
+        ledgerVersion: 960,
+        childTaskId,
+        desiredColumnSlug: null,
+        markerPayload: { marker: "⭕", title: "v34 inline fatal" },
+        markerHash: "v34-inline-fatal-marker",
+      })
+      .returning({ id: schema.executionPhaseProjectionTable.id });
+    if (!projection) throw new Error("inline fatal projection fixture missing");
+    const suffix = randomUUID().replaceAll("-", "");
+    const triggerName = `v34_inline_fatal_${suffix}`;
+    const functionName = `v34_inline_fatal_fn_${suffix}`;
+    await db.execute(
+      sql.raw(
+        `CREATE FUNCTION "${functionName}"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.content LIKE '%v34 inline fatal%' THEN RAISE EXCEPTION 'injected inline projection failure' USING ERRCODE = '22000'; END IF; RETURN NEW; END; $$`,
+      ),
+    );
+    await db.execute(
+      sql.raw(
+        `CREATE TRIGGER "${triggerName}" BEFORE INSERT ON "activity" FOR EACH ROW WHEN (NEW.external_source = 'kaneo-phase-projection') EXECUTE FUNCTION "${functionName}"()`,
+      ),
+    );
+    const [ledgerBefore] = await db
+      .select({
+        state: schema.executionPhaseProgressTable.state,
+        ledgerVersion: schema.executionPhaseProgressTable.ledgerVersion,
+      })
+      .from(schema.executionPhaseProgressTable)
+      .where(
+        and(
+          eq(schema.executionPhaseProgressTable.fullTaskId, fullTaskId),
+          eq(schema.executionPhaseProgressTable.phaseId, "P1"),
+        ),
+      );
+    try {
+      const response = await postPhaseProgress(
+        fixture,
+        { phaseId: "P1", action: "begin" },
+        `v34-inline-fatal-${randomUUID()}`,
+      );
+      expect(response.status).toBe(500);
+      const [ledgerAfter] = await db
+        .select({
+          state: schema.executionPhaseProgressTable.state,
+          ledgerVersion: schema.executionPhaseProgressTable.ledgerVersion,
+        })
+        .from(schema.executionPhaseProgressTable)
+        .where(
+          and(
+            eq(schema.executionPhaseProgressTable.fullTaskId, fullTaskId),
+            eq(schema.executionPhaseProgressTable.phaseId, "P1"),
+          ),
+        );
+      const [storedProjection] = await db
+        .select({
+          state: schema.executionPhaseProjectionTable.state,
+          attempts: schema.executionPhaseProjectionTable.attempts,
+        })
+        .from(schema.executionPhaseProjectionTable)
+        .where(eq(schema.executionPhaseProjectionTable.id, projection.id));
+      expect(ledgerAfter).toEqual(ledgerBefore);
+      expect(storedProjection).toEqual({ state: "pending", attempts: 0 });
+    } finally {
+      await db.execute(
+        sql.raw(`DROP TRIGGER IF EXISTS "${triggerName}" ON "activity"`),
+      );
+      await db.execute(sql.raw(`DROP FUNCTION IF EXISTS "${functionName}"()`));
+    }
+  });
+
+  it("rolls back a finalization parent transaction when a recoverable projection remains pending", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    await completeFullRunAndReportInReview(
+      fixture,
+      "v34-final-recoverable-row",
+    );
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    const [projection] = await db
+      .insert(schema.executionPhaseProjectionTable)
+      .values({
+        fullTaskId,
+        phaseId: "v34-final-missing-column",
+        projectionKind: "kanban_column",
+        ledgerVersion: 970,
+        childTaskId,
+        desiredColumnSlug: "missing-final-column",
+        markerPayload: {},
+        markerHash: "v34-final-missing-column",
+      })
+      .returning({ id: schema.executionPhaseProjectionTable.id });
+    if (!projection)
+      throw new Error("final recoverable projection fixture missing");
+
+    const response = await fixture.app.request(
+      `/api/execution/task/${fullTaskId}/runs/${fixture.run.id}/review`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: "Bearer parent-token",
+          "Idempotency-Key": "v34-final-recoverable-row-review",
+        },
+        body: JSON.stringify({
+          decision: "approve",
+          action: "merge",
+          reviewHeadSha: sha40("b3"),
+          verification: {
+            verificationProfile: "kaneo-api-test",
+            baseSha: SHA_A,
+            commitSha: sha40("b3"),
+            changedFiles: UNION_FILES,
+            commands: ["pnpm test"],
+            diffWithinScope: true,
+            branchValid: true,
+            testsPassed: true,
+          },
+          prResult: {
+            status: "PASS",
+            operation: "merge",
+            prNumber: 42,
+            prUrl: "https://github.com/owner/repository/pull/42",
+          },
+        }),
+      },
+    );
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      code: "projection_backlog",
+      snapshot: { eligible: 1, terminalFailed: 0 },
+    });
+    const [storedRun] = await db
+      .select({ state: schema.taskRunTable.state })
+      .from(schema.taskRunTable)
+      .where(eq(schema.taskRunTable.id, fixture.run.id));
+    const [storedProjection] = await db
+      .select({
+        state: schema.executionPhaseProjectionTable.state,
+        attempts: schema.executionPhaseProjectionTable.attempts,
+      })
+      .from(schema.executionPhaseProjectionTable)
+      .where(eq(schema.executionPhaseProjectionTable.id, projection.id));
+    expect(storedRun?.state).toBe("in_review");
+    expect(storedProjection).toEqual({ state: "pending", attempts: 0 });
+  });
+
+  it("does not reset terminal projection rows whose child left the phase map", async () => {
+    const fixture = await buildFullRunFixture();
+    const [todoColumn] = await db
+      .select({ id: schema.columnTable.id })
+      .from(schema.columnTable)
+      .where(
+        and(
+          eq(schema.columnTable.projectId, fixture.project.id),
+          eq(schema.columnTable.slug, "to-do"),
+        ),
+      )
+      .limit(1);
+    if (!todoColumn) throw new Error("todo column fixture missing");
+    const [orphanChild] = await db
+      .insert(schema.taskTable)
+      .values({
+        projectId: fixture.project.id,
+        title: "Unmapped projection child",
+        status: "to-do",
+        columnId: todoColumn.id,
+        priority: "medium",
+        number: 9999,
+        position: 99,
+      })
+      .returning({ id: schema.taskTable.id });
+    if (!orphanChild) throw new Error("orphan child fixture missing");
+    const [terminal] = await db
+      .insert(schema.executionPhaseProjectionTable)
+      .values({
+        fullTaskId: fixture.receipt.fullTaskId,
+        phaseId: "orphan-phase",
+        projectionKind: "kanban_column",
+        ledgerVersion: 9998,
+        childTaskId: orphanChild.id,
+        desiredColumnSlug: "to-do",
+        markerPayload: {},
+        markerHash: "orphan-terminal",
+        state: "failed",
+        attempts: 5,
+        lastError: "child is no longer mapped",
+      })
+      .returning({ id: schema.executionPhaseProjectionTable.id });
+    if (!terminal) throw new Error("terminal projection fixture missing");
+
+    const response = await fixture.app.request(
+      `/api/execution/task/${fixture.receipt.fullTaskId}/phase-projections/reconcile`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: "Bearer parent-token",
+        },
+        body: JSON.stringify({ resetFailed: true, excludeReset: [] }),
+      },
+    );
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.terminalFailed).toBe(1);
+    expect(body.rows).toContainEqual({
+      identity: terminal.id,
+      state: "failed",
+      attempts: 5,
+      resetOccurred: false,
+    });
+    const [persisted] = await db
+      .select({ attempts: schema.executionPhaseProjectionTable.attempts })
+      .from(schema.executionPhaseProjectionTable)
+      .where(eq(schema.executionPhaseProjectionTable.id, terminal.id));
+    expect(persisted?.attempts).toBe(5);
   });
 
   it("publishes the graph transactionally with a self-hashing receipt and replays it idempotently", async () => {
@@ -490,6 +2074,7 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
       projectId: project.id,
       repositoryOwner: "owner",
       repositoryName: "repository",
+      installationId: 1,
       isActive: true,
     });
     const [principal] = await db
@@ -637,6 +2222,7 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
       projectId: project.id,
       repositoryOwner: "owner",
       repositoryName: "repository",
+      installationId: 1,
       isActive: true,
     });
     const [principal] = await db
@@ -1416,7 +3002,7 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
     expect(commentChild.status).toBe(409);
 
     // Relation forging to a child -> 409.
-    const relation = await fixture.app.request(`/api/task-relation`, {
+    const relation = await fixture.app.request("/api/task-relation", {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -1454,7 +3040,7 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
     expect(attachLabel.status).toBe(409);
 
     // Bulk operation touching a child -> 409.
-    const bulk = await fixture.app.request(`/api/task/bulk`, {
+    const bulk = await fixture.app.request("/api/task/bulk", {
       method: "PATCH",
       headers: {
         "content-type": "application/json",
@@ -1640,8 +3226,8 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
     const fullTaskId = fixture.receipt.fullTaskId;
 
     // Complete all three phases with a valid checkpoint chain.
-    let token = fixture.run.leaseToken;
-    let epoch = fixture.run.leaseEpoch;
+    const token = fixture.run.leaseToken;
+    const epoch = fixture.run.leaseEpoch;
     let previousBase = SHA_A;
     for (const [index, card] of fixture.receipt.phaseCards.entries()) {
       const commitSha = sha40(`b${index + 1}`);
@@ -1873,46 +3459,163 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
       },
     );
     expect(reportReview.status).toBe(200);
+    const firstCard = fixture.receipt.phaseCards[0];
+    if (!firstCard) throw new Error("phase-card fixture missing");
+    const [terminalProjection] = await db
+      .insert(schema.executionPhaseProjectionTable)
+      .values({
+        fullTaskId,
+        phaseId: firstCard.phaseId,
+        projectionKind: "kanban_column",
+        ledgerVersion: 9999,
+        childTaskId: firstCard.childTaskId,
+        desiredColumnSlug: "done",
+        markerPayload: { marker: "✅ DONE", phaseId: firstCard.phaseId },
+        markerHash: "fixture-terminal-projection",
+        state: "failed",
+        attempts: 5,
+        lastError: "fixture terminal failure",
+      })
+      .returning({ id: schema.executionPhaseProjectionTable.id });
+    if (!terminalProjection)
+      throw new Error("terminal projection fixture missing");
 
-    const approve = await fixture.app.request(
-      `/api/execution/task/${fullTaskId}/runs/${fixture.run.id}/review`,
+    const reviewKey = `approve-final-${randomUUID()}`;
+    const review = () =>
+      fixture.app.request(
+        `/api/execution/task/${fullTaskId}/runs/${fixture.run.id}/review`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+            "Idempotency-Key": reviewKey,
+          },
+          body: JSON.stringify({
+            decision: "approve",
+            action: "merge",
+            reviewHeadSha: sha40("b3"),
+            verification: {
+              verificationProfile: "kaneo-api-test",
+              baseSha: SHA_A,
+              commitSha: sha40("b3"),
+              changedFiles: UNION_FILES,
+              commands: ["pnpm test"],
+              diffWithinScope: true,
+              branchValid: true,
+              testsPassed: true,
+            },
+            prResult: {
+              status: "PASS",
+              operation: "merge",
+              prNumber: 42,
+              prUrl: "https://github.com/owner/repository/pull/42",
+              prState: "merged",
+              mergeCommitSha: sha40("c9"),
+            },
+          }),
+        },
+      );
+
+    const blockedReview = await review();
+    expect(blockedReview.status).toBe(409);
+    const projectionError = await blockedReview.json();
+    expect(projectionError).toEqual({
+      code: "projection_terminal_failed",
+      message: expect.any(String),
+      snapshot: { eligible: 0, terminalFailed: 1 },
+    });
+    expect(Object.keys(projectionError.snapshot).sort()).toEqual([
+      "eligible",
+      "terminalFailed",
+    ]);
+
+    const reconcile = await fixture.app.request(
+      `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
       {
         method: "POST",
         headers: {
           "content-type": "application/json",
           Authorization: "Bearer parent-token",
-          "Idempotency-Key": `approve-final-${randomUUID()}`,
         },
-        body: JSON.stringify({
-          decision: "approve",
-          action: "merge",
-          reviewHeadSha: sha40("b3"),
-          verification: {
-            verificationProfile: "kaneo-api-test",
-            baseSha: SHA_A,
-            commitSha: sha40("b3"),
-            changedFiles: UNION_FILES,
-            commands: ["pnpm test"],
-            diffWithinScope: true,
-            branchValid: true,
-            testsPassed: true,
-          },
-          prResult: {
-            status: "PASS",
-            operation: "merge",
-            prNumber: 42,
-            prUrl: "https://github.com/owner/repository/pull/42",
-            prState: "merged",
-            mergeCommitSha: sha40("c9"),
-          },
-        }),
+        body: JSON.stringify({ resetFailed: true, excludeReset: [] }),
       },
     );
+    expect(reconcile.status).toBe(200);
+    const reconcileBody = await reconcile.json();
+    expect(reconcileBody.rows).toContainEqual({
+      identity: terminalProjection.id,
+      state: "applied",
+      attempts: 1,
+      resetOccurred: true,
+    });
+
+    const approve = await review();
     expect(approve.status).toBe(200);
-    expect(await approve.json()).toMatchObject({
+    const approvedBody = (await approve.json()) as Record<string, unknown>;
+    expect(approvedBody).toMatchObject({
       id: fixture.run.id,
       state: "finalized",
+      retryAt: null,
     });
+    expect(Object.keys(approvedBody).sort()).toEqual(
+      [
+        "agentPrincipalId",
+        "attempt",
+        "baseBranch",
+        "baseSha",
+        "blocker",
+        "branchName",
+        "commitSha",
+        "createdAt",
+        "evidence",
+        "failureKind",
+        "finalizationReceipt",
+        "hostId",
+        "id",
+        "lastCheckpointSha",
+        "lastCommitSha",
+        "lastHeartbeatAt",
+        "leaseActive",
+        "leaseEpoch",
+        "leaseExpiresAt",
+        "logicalSessionId",
+        "manifestId",
+        "manifestVersion",
+        "manualRecoveryRequired",
+        "maxAttempts",
+        "modelFailed",
+        "nextAction",
+        "parentRunId",
+        "prNumber",
+        "prState",
+        "prUrl",
+        "protocolVersion",
+        "repositoryName",
+        "repositoryOwner",
+        "retryAt",
+        "role",
+        "runRevision",
+        "scheduleId",
+        "scheduleRevision",
+        "scope",
+        "state",
+        "taskId",
+        "taskRevisionAtClaim",
+        "updatedAt",
+      ].sort(),
+    );
+    expect("leaseToken" in approvedBody).toBe(false);
+    for (const key of [
+      "createdAt",
+      "updatedAt",
+      "leaseExpiresAt",
+      "lastHeartbeatAt",
+    ]) {
+      const value = approvedBody[key];
+      expect(typeof value).toBe("string");
+      expect(new Date(String(value)).toISOString()).toBe(value);
+    }
     const [task] = await db
       .select()
       .from(schema.taskTable)
@@ -2219,5 +3922,822 @@ describe("API integration: FULL-run phase cards (SPEC-kaneo-phase-cards-full-run
       .where(eq(schema.taskRunTable.id, fixture.run.id));
     expect(run?.commitSha).toBe(sha40("e"));
     expect(run?.lastCommitSha).toBe(sha40("d"));
+  });
+
+  it("ranks inline enqueue rows together with the preexisting projection backlog", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    const oldRows = Array.from({ length: 49 }, (_, index) => {
+      const id = `v34-inline-rank-${String(index).padStart(3, "0")}`;
+      return {
+        id,
+        fullTaskId,
+        phaseId: id,
+        projectionKind: "kanban_column",
+        ledgerVersion: 100,
+        childTaskId,
+        desiredColumnSlug: "to-do",
+        markerPayload: {},
+        markerHash: id,
+      };
+    });
+    await db.insert(schema.executionPhaseProjectionTable).values(oldRows);
+
+    const response = await postPhaseProgress(
+      fixture,
+      { phaseId: "P1", action: "begin" },
+      `v34-inline-rank-${randomUUID()}`,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      phaseId: "P1",
+      state: "in_progress",
+      displayPending: true,
+    });
+    const persistedOldRows = await db
+      .select({
+        id: schema.executionPhaseProjectionTable.id,
+        state: schema.executionPhaseProjectionTable.state,
+      })
+      .from(schema.executionPhaseProjectionTable)
+      .where(
+        inArray(
+          schema.executionPhaseProjectionTable.id,
+          oldRows.map((row) => row.id),
+        ),
+      );
+    expect(
+      persistedOldRows.filter((row) => row.state === "applied"),
+    ).toHaveLength(48);
+    expect(persistedOldRows.filter((row) => row.state === "pending")).toEqual([
+      { id: oldRows[48]?.id, state: "pending" },
+    ]);
+    const newRows = await db
+      .select({
+        projectionKind: schema.executionPhaseProjectionTable.projectionKind,
+        state: schema.executionPhaseProjectionTable.state,
+      })
+      .from(schema.executionPhaseProjectionTable)
+      .where(
+        and(
+          eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId),
+          eq(schema.executionPhaseProjectionTable.phaseId, "P1"),
+          eq(schema.executionPhaseProjectionTable.ledgerVersion, 2),
+        ),
+      );
+    expect(newRows).toEqual(
+      expect.arrayContaining([
+        { projectionKind: "kanban_column", state: "applied" },
+        { projectionKind: "phase_marker", state: "applied" },
+      ]),
+    );
+    expect(
+      persistedOldRows.filter((row) => row.state === "applied").length +
+        newRows.length,
+    ).toBe(50);
+  });
+
+  it("retries a real HTTP projection reconcile after external insertion between discovery and validation", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    const base = await insertPendingProjection({
+      fullTaskId,
+      phaseId: "v34-external-insert-base",
+      childTaskId,
+      ledgerVersion: 950,
+    });
+    let late: { id: string } | undefined;
+    const injector = injectExternalWritesBeforeTransactions(1, async () => {
+      late = await insertPendingProjection({
+        fullTaskId,
+        phaseId: "v34-external-insert-late",
+        childTaskId,
+        ledgerVersion: 951,
+      });
+    });
+    try {
+      const response = await fixture.app.request(
+        `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+          },
+          body: JSON.stringify({ resetFailed: false, excludeReset: [] }),
+        },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        displayPending: false,
+        eligible: 0,
+        drifted: 0,
+        applied: 2,
+        claimed: 2,
+        failed: 0,
+      });
+      expect(injector.transactionCalls()).toBe(2);
+    } finally {
+      injector.spy.mockRestore();
+    }
+    expect(late).toBeDefined();
+    const persisted = await db
+      .select({
+        id: schema.executionPhaseProjectionTable.id,
+        state: schema.executionPhaseProjectionTable.state,
+        attempts: schema.executionPhaseProjectionTable.attempts,
+      })
+      .from(schema.executionPhaseProjectionTable)
+      .where(
+        inArray(schema.executionPhaseProjectionTable.id, [
+          base.id,
+          late?.id ?? "",
+        ]),
+      );
+    expect(persisted).toHaveLength(2);
+    expect(
+      persisted.every((row) => row.state === "applied" && row.attempts === 1),
+    ).toBe(true);
+  });
+
+  it("retries after a discovered projection is externally deleted before validation", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    const base = await insertPendingProjection({
+      fullTaskId,
+      phaseId: "v34-external-delete-base",
+      childTaskId,
+      ledgerVersion: 960,
+    });
+    const injector = injectExternalWritesBeforeTransactions(1, async () => {
+      await db
+        .delete(schema.executionPhaseProjectionTable)
+        .where(eq(schema.executionPhaseProjectionTable.id, base.id));
+    });
+    try {
+      const response = await fixture.app.request(
+        `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+          },
+          body: JSON.stringify({ resetFailed: false, excludeReset: [] }),
+        },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        displayPending: false,
+        eligible: 0,
+        drifted: 0,
+        applied: 0,
+        claimed: 0,
+        failed: 0,
+      });
+      expect(injector.transactionCalls()).toBe(2);
+    } finally {
+      injector.spy.mockRestore();
+    }
+    const [deleted] = await db
+      .select({ id: schema.executionPhaseProjectionTable.id })
+      .from(schema.executionPhaseProjectionTable)
+      .where(eq(schema.executionPhaseProjectionTable.id, base.id));
+    expect(deleted).toBeUndefined();
+  });
+
+  it("retries a real HTTP projection reconcile after same-key external replacement", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    const original = await insertPendingProjection({
+      id: "v34-external-replacement-original",
+      fullTaskId,
+      phaseId: "v34-external-replacement",
+      childTaskId,
+      ledgerVersion: 965,
+    });
+    let replacement: { id: string } | undefined;
+    const injector = injectExternalWritesBeforeTransactions(1, async () => {
+      await db
+        .delete(schema.executionPhaseProjectionTable)
+        .where(eq(schema.executionPhaseProjectionTable.id, original.id));
+      replacement = await insertPendingProjection({
+        id: "v34-external-replacement-new",
+        fullTaskId,
+        phaseId: "v34-external-replacement",
+        childTaskId,
+        ledgerVersion: 965,
+      });
+    });
+    try {
+      const response = await fixture.app.request(
+        `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+          },
+          body: JSON.stringify({ resetFailed: false, excludeReset: [] }),
+        },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        displayPending: false,
+        eligible: 0,
+        drifted: 0,
+        applied: 1,
+        claimed: 1,
+        failed: 0,
+      });
+      expect(injector.transactionCalls()).toBe(2);
+    } finally {
+      injector.spy.mockRestore();
+    }
+    expect(replacement).toBeDefined();
+    const [oldRow] = await db
+      .select({ id: schema.executionPhaseProjectionTable.id })
+      .from(schema.executionPhaseProjectionTable)
+      .where(eq(schema.executionPhaseProjectionTable.id, original.id));
+    const [newRow] = await db
+      .select({
+        state: schema.executionPhaseProjectionTable.state,
+        attempts: schema.executionPhaseProjectionTable.attempts,
+      })
+      .from(schema.executionPhaseProjectionTable)
+      .where(
+        eq(schema.executionPhaseProjectionTable.id, replacement?.id ?? ""),
+      );
+    expect(oldRow).toBeUndefined();
+    expect(newRow).toEqual({ state: "applied", attempts: 1 });
+  });
+
+  it("stops after three external discovery drifts without incrementing attempts", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    const base = await insertPendingProjection({
+      fullTaskId,
+      phaseId: "v34-exhaustion-base",
+      childTaskId,
+      ledgerVersion: 970,
+    });
+    const injector = injectExternalWritesBeforeTransactions(
+      3,
+      async (attempt) => {
+        await insertPendingProjection({
+          fullTaskId,
+          phaseId: `v34-exhaustion-${attempt}`,
+          childTaskId,
+          ledgerVersion: 971 + attempt,
+        });
+      },
+    );
+    try {
+      const response = await fixture.app.request(
+        `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+          },
+          body: JSON.stringify({ resetFailed: false, excludeReset: [] }),
+        },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        displayPending: true,
+        eligible: 4,
+        drifted: 1,
+        applied: 0,
+        claimed: 0,
+        failed: 0,
+        rows: [],
+      });
+      expect(injector.transactionCalls()).toBe(3);
+    } finally {
+      injector.spy.mockRestore();
+    }
+    const rows = await db
+      .select({
+        id: schema.executionPhaseProjectionTable.id,
+        state: schema.executionPhaseProjectionTable.state,
+        attempts: schema.executionPhaseProjectionTable.attempts,
+      })
+      .from(schema.executionPhaseProjectionTable)
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    const pendingRaceRows = rows.filter((row) => row.state === "pending");
+    expect(pendingRaceRows).toHaveLength(4);
+    expect(pendingRaceRows.map((row) => row.id)).toContain(base.id);
+    expect(pendingRaceRows.every((row) => row.attempts === 0)).toBe(true);
+  });
+
+  it("re-ranks a tie-version batch after an external insert splits the boundary", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    await db.insert(schema.executionPhaseProjectionTable).values(
+      Array.from({ length: 49 }, (_, index) => {
+        const id = `v34-rank-a-before-${String(index).padStart(3, "0")}`;
+        return {
+          id,
+          fullTaskId,
+          phaseId: id,
+          projectionKind: "kanban_column",
+          ledgerVersion: 980,
+          childTaskId,
+          desiredColumnSlug: "to-do",
+          markerPayload: {},
+          markerHash: id,
+        };
+      }),
+    );
+    const newA = await insertPendingProjection({
+      id: "v34-rank-m-new-a",
+      fullTaskId,
+      phaseId: "v34-rank-m-new-a",
+      childTaskId,
+      ledgerVersion: 980,
+    });
+    const newC = await insertPendingProjection({
+      id: "v34-rank-m-new-c",
+      fullTaskId,
+      phaseId: "v34-rank-m-new-c",
+      childTaskId,
+      ledgerVersion: 980,
+    });
+    let interleaved: { id: string } | undefined;
+    const injector = injectExternalWritesBeforeTransactions(1, async () => {
+      interleaved = await insertPendingProjection({
+        id: "v34-rank-m-new-b",
+        fullTaskId,
+        phaseId: "v34-rank-m-new-b",
+        childTaskId,
+        ledgerVersion: 980,
+      });
+    });
+    try {
+      const response = await fixture.app.request(
+        `/api/execution/task/${fullTaskId}/phase-projections/reconcile`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            Authorization: "Bearer parent-token",
+          },
+          body: JSON.stringify({ resetFailed: false, excludeReset: [] }),
+        },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        eligible: 2,
+        applied: 50,
+        claimed: 50,
+        failed: 0,
+      });
+      expect(injector.transactionCalls()).toBe(2);
+    } finally {
+      injector.spy.mockRestore();
+    }
+    expect(interleaved).toBeDefined();
+    const ranked = await db
+      .select({
+        id: schema.executionPhaseProjectionTable.id,
+        state: schema.executionPhaseProjectionTable.state,
+      })
+      .from(schema.executionPhaseProjectionTable)
+      .where(
+        inArray(schema.executionPhaseProjectionTable.id, [
+          newA.id,
+          newC.id,
+          interleaved?.id ?? "",
+        ]),
+      );
+    const stateById = new Map(ranked.map((row) => [row.id, row.state]));
+    expect(stateById.get(newA.id)).toBe("applied");
+    expect(stateById.get(interleaved.id)).toBe("pending");
+    expect(stateById.get(newC.id)).toBe("pending");
+  });
+
+  it("counts one projection replacement as one discovery drift", async () => {
+    const fixture = await buildFullRunFixture();
+    const discovery = await discoverPhaseProjectionSet(
+      fixture.receipt.fullTaskId,
+      true,
+    );
+    const original = discovery.projectionRows.find(
+      (row) => row.projectionKind === "kanban_column",
+    );
+    if (!original) throw new Error("pending projection fixture missing");
+    await db
+      .delete(schema.executionPhaseProjectionTable)
+      .where(eq(schema.executionPhaseProjectionTable.id, original.id));
+    await db.insert(schema.executionPhaseProjectionTable).values({
+      fullTaskId: original.fullTaskId,
+      phaseId: original.phaseId,
+      projectionKind: original.projectionKind,
+      ledgerVersion: original.ledgerVersion,
+      childTaskId: original.childTaskId,
+      desiredColumnSlug: original.desiredColumnSlug,
+      markerPayload: original.markerPayload,
+      markerHash: original.markerHash,
+    });
+
+    const preparation = await db.transaction((tx) =>
+      lockProjectionProjectsAndTasks(tx, discovery),
+    );
+    expect(preparation.drifted).toBe(1);
+  });
+
+  it("counts a projection replacement plus child change as two discovery drifts", async () => {
+    const fixture = await buildFullRunFixture();
+    const discovery = await discoverPhaseProjectionSet(
+      fixture.receipt.fullTaskId,
+      true,
+    );
+    const original = discovery.projectionRows.find(
+      (row) => row.projectionKind === "kanban_column",
+    );
+    if (!original) throw new Error("pending projection fixture missing");
+    await db
+      .delete(schema.executionPhaseProjectionTable)
+      .where(eq(schema.executionPhaseProjectionTable.id, original.id));
+    await db.insert(schema.executionPhaseProjectionTable).values({
+      fullTaskId: original.fullTaskId,
+      phaseId: original.phaseId,
+      projectionKind: original.projectionKind,
+      ledgerVersion: original.ledgerVersion,
+      childTaskId: original.childTaskId,
+      desiredColumnSlug: original.desiredColumnSlug,
+      markerPayload: original.markerPayload,
+      markerHash: original.markerHash,
+    });
+    const child = discovery.taskRows.find(
+      (row) => row.id === original.childTaskId,
+    );
+    if (!child) throw new Error("projection child fixture missing");
+    await db
+      .update(schema.taskTable)
+      .set({
+        position: (child.position ?? 0) + 1,
+        contentRevision: child.contentRevision + 1,
+      })
+      .where(eq(schema.taskTable.id, child.id));
+
+    const preparation = await db.transaction((tx) =>
+      lockProjectionProjectsAndTasks(tx, discovery),
+    );
+    expect(preparation.drifted).toBe(2);
+  });
+
+  it("counts a newly mapped child plus its two projection rows as four drifts", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const discovery = await discoverPhaseProjectionSet(fullTaskId, true);
+    const sourceMapping = discovery.mappingRows[0];
+    if (!sourceMapping) throw new Error("phase mapping fixture missing");
+    const [child] = await db
+      .insert(schema.taskTable)
+      .values({
+        projectId: fixture.project.id,
+        title: "P4 child",
+        status: "to-do",
+        columnId: fixture.columns.todo.id,
+        priority: "medium",
+        number: 999,
+        position: 99,
+      })
+      .returning();
+    if (!child) throw new Error("P4 child fixture missing");
+    await db.insert(schema.executionPhaseCardTable).values({
+      projectId: sourceMapping.projectId,
+      fullTaskId,
+      childTaskId: child.id,
+      phaseId: "P4",
+      parserTaskId: "T4",
+      ordinal: 4,
+      required: true,
+      graphId: sourceMapping.graphId,
+      specSha256: sourceMapping.specSha256,
+      sourcePhaseMapSha256: sourceMapping.sourcePhaseMapSha256,
+      graphMapSha256: sourceMapping.graphMapSha256,
+      planHash: sourceMapping.planHash,
+      changeSetId: sourceMapping.changeSetId,
+    });
+    await db.insert(schema.executionPhaseProjectionTable).values([
+      {
+        fullTaskId,
+        phaseId: "P4",
+        projectionKind: "kanban_column",
+        ledgerVersion: 4,
+        childTaskId: child.id,
+        desiredColumnSlug: "to-do",
+        markerPayload: {},
+        markerHash: "p4-kanban",
+      },
+      {
+        fullTaskId,
+        phaseId: "P4",
+        projectionKind: "phase_marker",
+        ledgerVersion: 4,
+        childTaskId: child.id,
+        desiredColumnSlug: null,
+        markerPayload: { marker: "⭕", title: "Phase 4" },
+        markerHash: "p4-marker",
+      },
+    ]);
+
+    const preparation = await db.transaction((tx) =>
+      lockProjectionProjectsAndTasks(tx, discovery),
+    );
+    expect(preparation.drifted).toBe(4);
+  });
+
+  it("detects marker payload drift even when markerHash is unchanged", async () => {
+    const fixture = await buildFullRunFixture();
+    const discovery = await discoverPhaseProjectionSet(
+      fixture.receipt.fullTaskId,
+      true,
+    );
+    const marker = discovery.projectionRows.find(
+      (row) => row.projectionKind === "phase_marker",
+    );
+    if (!marker) throw new Error("marker projection fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({
+        markerPayload: { ...marker.markerPayload, title: "Changed payload" },
+      })
+      .where(eq(schema.executionPhaseProjectionTable.id, marker.id));
+
+    const preparation = await db.transaction((tx) =>
+      lockProjectionProjectsAndTasks(tx, discovery),
+    );
+    expect(preparation.drifted).toBe(1);
+  });
+
+  it("preserves projection error code when the post-rollback snapshot query fails", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    await completeFullRunAndReportInReview(fixture, "v34-null-snapshot");
+    const childTaskId = fixture.receipt.phaseCards[0]?.childTaskId;
+    if (!childTaskId) throw new Error("phase child fixture missing");
+    await db
+      .update(schema.executionPhaseProjectionTable)
+      .set({ state: "applied", appliedAt: new Date() })
+      .where(eq(schema.executionPhaseProjectionTable.fullTaskId, fullTaskId));
+    await db.insert(schema.executionPhaseProjectionTable).values({
+      fullTaskId,
+      phaseId: "v34-terminal-with-query-failure",
+      projectionKind: "kanban_column",
+      ledgerVersion: 9999,
+      childTaskId,
+      desiredColumnSlug: "to-do",
+      markerPayload: {},
+      markerHash: "v34-terminal-with-query-failure",
+      state: "failed",
+      attempts: 5,
+      lastError: "fixture terminal failure",
+    });
+    const database = getDatabase();
+    const realSelect = database.select.bind(database) as (
+      ...args: unknown[]
+    ) => unknown;
+    vi.spyOn(database, "select").mockImplementation(((fields?: unknown) => {
+      if (
+        fields &&
+        typeof fields === "object" &&
+        Object.hasOwn(fields, "count")
+      ) {
+        throw new Error(
+          "injected post-rollback projection snapshot query failure",
+        );
+      }
+      return realSelect(fields);
+    }) as typeof database.select);
+
+    const response = await fixture.app.request(
+      `/api/execution/task/${fullTaskId}/runs/${fixture.run.id}/review`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: "Bearer parent-token",
+          "Idempotency-Key": "v34-null-snapshot-review",
+        },
+        body: JSON.stringify({
+          decision: "approve",
+          action: "merge",
+          reviewHeadSha: sha40("b3"),
+          verification: {
+            verificationProfile: "kaneo-api-test",
+            baseSha: SHA_A,
+            commitSha: sha40("b3"),
+            changedFiles: UNION_FILES,
+            commands: ["pnpm test"],
+            diffWithinScope: true,
+            branchValid: true,
+            testsPassed: true,
+          },
+          prResult: {
+            status: "PASS",
+            operation: "merge",
+            prNumber: 42,
+            prUrl: "https://github.com/owner/repository/pull/42",
+            prState: "merged",
+            mergeCommitSha: sha40("c9"),
+          },
+        }),
+      },
+    );
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      code: "projection_terminal_failed",
+      message: expect.any(String),
+      snapshot: { eligible: null, terminalFailed: null },
+    });
+  });
+
+  it("barriers a phase-progress idempotency reservation against full-task deletion", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const blockerReady = deferred<number>();
+    const releaseProject = deferred<void>();
+    const blocker = db.transaction(async (tx) => {
+      await tx
+        .select({ id: schema.projectTable.id })
+        .from(schema.projectTable)
+        .where(eq(schema.projectTable.id, fixture.project.id))
+        .for("update");
+      blockerReady.resolve(await transactionBackendPid(tx));
+      await releaseProject.promise;
+    });
+    const blockerPid = await blockerReady.promise;
+    const pending: Promise<Response>[] = [];
+    try {
+      const phaseProgress = postPhaseProgress(
+        fixture,
+        { phaseId: "P1", action: "begin" },
+        `phase-delete-barrier-${randomUUID()}`,
+      );
+      pending.push(phaseProgress);
+      await waitForProjectLockWaiters(blockerPid, 1);
+      const deleteTask = fixture.app.request(`/api/task/${fullTaskId}`, {
+        method: "DELETE",
+        headers: { Authorization: "Bearer parent-token" },
+      });
+      pending.push(deleteTask);
+      await waitForProjectLockWaiters(blockerPid, 2);
+      releaseProject.resolve(undefined);
+      const [progressResponse, deleteResponse] = await Promise.all(pending);
+      expect(progressResponse.status).toBe(200);
+      expect(deleteResponse.status).toBe(409);
+    } finally {
+      releaseProject.resolve(undefined);
+      await blocker;
+      await Promise.allSettled(pending);
+    }
+
+    const [ledger] = await db
+      .select({ state: schema.executionPhaseProgressTable.state })
+      .from(schema.executionPhaseProgressTable)
+      .where(
+        and(
+          eq(schema.executionPhaseProgressTable.fullTaskId, fullTaskId),
+          eq(schema.executionPhaseProgressTable.phaseId, "P1"),
+        ),
+      );
+    expect(ledger?.state).toBe("in_progress");
+    const [task] = await db
+      .select({ id: schema.taskTable.id })
+      .from(schema.taskTable)
+      .where(eq(schema.taskTable.id, fullTaskId));
+    expect(task?.id).toBe(fullTaskId);
+  });
+
+  it("serializes concurrent phase-progress same-key replay and blocks a body mismatch", async () => {
+    const fixture = await buildFullRunFixture();
+    const fullTaskId = fixture.receipt.fullTaskId;
+    const [before] = await db
+      .select({
+        ledgerVersion: schema.executionPhaseProgressTable.ledgerVersion,
+      })
+      .from(schema.executionPhaseProgressTable)
+      .where(
+        and(
+          eq(schema.executionPhaseProgressTable.fullTaskId, fullTaskId),
+          eq(schema.executionPhaseProgressTable.phaseId, "P1"),
+        ),
+      );
+    if (!before) throw new Error("phase ledger fixture missing");
+
+    const key = `phase-begin-concurrent-v34-${randomUUID()}`;
+    const blockerReady = deferred<number>();
+    const releaseProject = deferred<void>();
+    const blocker = db.transaction(async (tx) => {
+      await tx
+        .select({ id: schema.projectTable.id })
+        .from(schema.projectTable)
+        .where(eq(schema.projectTable.id, fixture.project.id))
+        .for("update");
+      blockerReady.resolve(await transactionBackendPid(tx));
+      await releaseProject.promise;
+    });
+    const blockerPid = await blockerReady.promise;
+    let sameResponses: [Response, Response] | null = null;
+    try {
+      const responses = Promise.all([
+        postPhaseProgress(fixture, { phaseId: "P1", action: "begin" }, key),
+        postPhaseProgress(fixture, { phaseId: "P1", action: "begin" }, key),
+      ]);
+      await waitForProjectLockWaiters(blockerPid, 2);
+      releaseProject.resolve(undefined);
+      sameResponses = await responses;
+    } finally {
+      releaseProject.resolve(undefined);
+      await blocker;
+    }
+    if (!sameResponses)
+      throw new Error("phase-progress barrier did not settle");
+    const [first, second] = sameResponses;
+    expect([first.status, second.status]).toEqual([200, 200]);
+    expect(await first.json()).toEqual(await second.json());
+
+    const [afterReplay] = await db
+      .select({
+        state: schema.executionPhaseProgressTable.state,
+        ledgerVersion: schema.executionPhaseProgressTable.ledgerVersion,
+      })
+      .from(schema.executionPhaseProgressTable)
+      .where(
+        and(
+          eq(schema.executionPhaseProgressTable.fullTaskId, fullTaskId),
+          eq(schema.executionPhaseProgressTable.phaseId, "P1"),
+        ),
+      );
+    expect(afterReplay).toEqual({
+      state: "in_progress",
+      ledgerVersion: before.ledgerVersion + 1,
+    });
+
+    const mismatchedBody = await postPhaseProgress(
+      fixture,
+      {
+        phaseId: "P1",
+        action: "block",
+        failureKind: "malformed_phase_map",
+        reason: "different body under the same key",
+      },
+      key,
+    );
+    expect(mismatchedBody.status).toBe(409);
+    const [afterMismatch] = await db
+      .select({
+        state: schema.executionPhaseProgressTable.state,
+        ledgerVersion: schema.executionPhaseProgressTable.ledgerVersion,
+      })
+      .from(schema.executionPhaseProgressTable)
+      .where(
+        and(
+          eq(schema.executionPhaseProgressTable.fullTaskId, fullTaskId),
+          eq(schema.executionPhaseProgressTable.phaseId, "P1"),
+        ),
+      );
+    expect(afterMismatch).toEqual(afterReplay);
   });
 });
