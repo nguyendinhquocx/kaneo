@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "spec": "SPEC-2026-12-21-kaneo-board-lane-reorder-contract",
+  "wave": "lane-reorder-r1",
+  "source_sha": "ed12ead72b3800d38ccc2b121435d8142b805de5",
+  "base_source_sha": "40799d79fd0b25df71be2d5bffcebcf3a2f35be4",
+  "candidate_image": "ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-ed12ead7-lane-reorder-r1@sha256:db7835f85e0e78aba3d3f4e14f8e454f2235fb6d060bcd2ba691cae8432caee4",
+  "candidate_manifest_digest": "sha256:db7835f85e0e78aba3d3f4e14f8e454f2235fb6d060bcd2ba691cae8432caee4",
+  "candidate_compose_sha256": "e4a3fb0be1fd753cb4226c277e26ff07b2ec3155e27226432996162f0f37c1d0",
+  "platform": "linux/amd64",
+  "dockerfile": "Dockerfile.kaneo",
+  "dirty_state": "Candidate built on ProDesk from git archive of committed source ed12ead7; archive sha256 1bc0fc78c38fd8aa72cffe77a09fb9326a2fb6babf2346bfae2969a2894d6078.",
+  "verify": [
+    "T5 parent gate: api build/tsc, web build/typecheck, web tests 362/362, libs 6/6, i18n PASS, biome errors 0 on changed files",
+    "Full integration 622/623 PASS (1 pre-existing baseline failure in agent-session-message-attempts, proven identical at HEAD 0b10e617 via clean worktree)",
+    "Terra Wave 5 two-lens review findings (8) fixed and parent-reverified; claim-vs-isFinal barrier green after gate lock mitigation"
+  ],
+  "migration_head_before": {
+    "id": 66,
+    "count": 66,
+    "tag": "0063_broken_hellion",
+    "hash": "94c2ceed1a4b828546f10d9d6ad926b20b88cdc35a54187fe002587772cb2bfd"
+  },
+  "migration_head_after": {
+    "id": 66,
+    "count": 66,
+    "tag": "0063_broken_hellion",
+    "hash": "94c2ceed1a4b828546f10d9d6ad926b20b88cdc35a54187fe002587772cb2bfd"
+  },
+  "deployment_lane": "fixed .wave-lane-reorder-r1 bundle; pre/post encrypted snapshot (R2 mirror separate gate); hash-pinned adapters; guarded digest compose flip; read-only migration verifier.",
+  "rollback": "previous wake-r4 image ghcr.io/nguyendinhquocx/kaneo-vi-mcp:2.14.1-candidate-40799d79-wake-r4@sha256:5a8c785937d9520a3d19610f78a3e507a44d5e0f703d9305857fd61848a18599; no migrations in this wave; restore only via verified fresh-target workflow."
+}
